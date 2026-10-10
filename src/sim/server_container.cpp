@@ -439,6 +439,14 @@ bool interiorWorldBox(const ScriptObject* object, Point3F& min, Point3F& max) {
     return true;
 }
 
+bool interiorObjectBox(const ScriptObject* object, Point3F& min, Point3F& max) {
+    const Hulls* dif = interiorHulls(object);
+    if (!dif || !dif->loaded) return false;
+    min = {dif->boundsMin[0], dif->boundsMin[1], dif->boundsMin[2]};
+    max = {dif->boundsMax[0], dif->boundsMax[1], dif->boundsMax[2]};
+    return true;
+}
+
 bool interiorHasAlarmState(const std::string& interiorFile) {
     ensureBuilt();
     std::string file = interiorFile;

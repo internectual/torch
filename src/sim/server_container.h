@@ -47,6 +47,8 @@ bool terrainHeight(const Point2F& pos, float* height, Point3F* normal = nullptr,
 // An InteriorInstance's world box: its interior's mBoundingBox, scaled,
 // through its transform; false when the interior is not loaded.
 bool interiorWorldBox(const ScriptObject* object, Point3F& min, Point3F& max);
+// The interior's mObjBox: its DIF bounds in object space.
+bool interiorObjectBox(const ScriptObject* object, Point3F& min, Point3F& max);
 // Interior::mHasAlarmState of a loaded interior file (setAlarmMode needs it).
 bool interiorHasAlarmState(const std::string& interiorFile);
 

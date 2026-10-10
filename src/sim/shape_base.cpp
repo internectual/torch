@@ -1487,6 +1487,13 @@ void registerShapeBaseNatives(TorqueScript& ts) {
             : ScriptEngine::instance().findObject(s.controllingClient.c_str());
         return VMValue(client ? ScriptEngine::instance().objectId(client) : 0);
     });
+    // ShapeBase::getControllingObject: the player this object is the control
+    // object of, 0 when none.
+    method("getControllingObject", [](ShapeBase& s, const Args&) {
+        ScriptObject* owner = s.controllingObject.empty() ? nullptr
+            : ScriptEngine::instance().findObject(s.controllingObject.c_str());
+        return VMValue(owner ? ScriptEngine::instance().objectId(owner) : 0);
+    });
     method("setEnergyLevel", [arg](ShapeBase& s, const Args& a) { s.setEnergyLevel(arg(a, 1).toFloat()); return VMValue(""); });
     method("getEnergyLevel", [](ShapeBase& s, const Args&) { return VMValue(s.getEnergyLevel()); });
     method("getEnergyPercent", [](ShapeBase& s, const Args&) { return VMValue(s.getEnergyValue()); });
@@ -1541,6 +1548,18 @@ void registerShapeBaseNatives(TorqueScript& ts) {
         return VMValue(field ? ScriptEngine::instance().objectId(field) : 0);
     });
     method("getLockedTarget", [](ShapeBase& s, const Args&) { return VMValue(s.lockedTargetId()); });
+    // ShapeBase::setLockedTarget: 0 unlocks (true); an unknown shape also
+    // unlocks, and answers false.
+    method("setLockedTarget", [arg](ShapeBase& s, const Args& a) {
+        const int id = arg(a, 1).toInt();
+        if (id == 0) {
+            s.setLockedTarget(nullptr);
+            return VMValue(1);
+        }
+        auto* target = EngineObjects::get<ShapeBase>(std::to_string(id));
+        s.setLockedTarget(target);
+        return VMValue(target ? 1 : 0);
+    });
     method("getLockedPosition", [](ShapeBase& s, const Args&) {
         char buffer[128];
         std::snprintf(buffer, sizeof(buffer), "%f %f %f", s.lockPosition.x, s.lockPosition.y, s.lockPosition.z);

@@ -571,6 +571,33 @@ void registerContainerNatives(TorqueScript& ts) {
         worldBox(object, lo, hi);
         return VMValue(format({lo.x, lo.y, lo.z, hi.x, hi.y, hi.z}));
     });
+    // SceneObject::getObjectBox: mObjBox, "%g" each. A player's is its
+    // datablock box over its feet, a shape's its TSShape bounds, an
+    // interior's its DIF bounds; the default box is the origin.
+    ts.registerNative("SceneObject::getObjectBox", [arg](const Args& args) -> VMValue {
+        ScriptObject* object = ScriptEngine::instance().findObject(arg(args, 0).c_str());
+        auto* engine = object ? object->engine.get() : nullptr;
+        if (!dynamic_cast<SceneObject*>(engine)) return VMValue("");
+        Point3F lo{0, 0, 0}, hi{0, 0, 0};
+        if (strcasecmp(object->className.c_str(), "InteriorInstance") == 0) {
+            ServerContainer::interiorObjectBox(object, lo, hi);
+        } else if (dynamic_cast<PlayerObject*>(engine)) {
+            const std::string block = ScriptEngine::instance().objectDataBlock(object);
+            const auto size = Fields::point(ScriptEngine::instance().findObject(block.c_str()), "boxSize", {1, 1, 2});
+            lo = {-size[0] * 0.5f, -size[1] * 0.5f, 0.0f};
+            hi = {size[0] * 0.5f, size[1] * 0.5f, size[2]};
+        } else if (auto* shape = dynamic_cast<ShapeBase*>(engine)) {
+            float blo[3], bhi[3];
+            if (shapeFileBounds(shapeFileOf(*shape), blo, bhi)) {
+                lo = {blo[0], blo[1], blo[2]};
+                hi = {bhi[0], bhi[1], bhi[2]};
+            }
+        } else if (float blo[3], bhi[3]; static_cast<SceneObject*>(engine)->objectBox(blo, bhi)) {
+            lo = {blo[0], blo[1], blo[2]};
+            hi = {bhi[0], bhi[1], bhi[2]};
+        }
+        return VMValue(format({lo.x, lo.y, lo.z, hi.x, hi.y, hi.z}));
+    });
     ts.registerNative("SceneObject::getWorldBoxCenter", [arg](const Args& args) -> VMValue {
         ScriptObject* object = ScriptEngine::instance().findObject(arg(args, 0).c_str());
         if (!object) return VMValue("");

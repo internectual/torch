@@ -1752,6 +1752,20 @@ int main() {
         }
         script.ts()->execute("$isLocked = LockShooter.isLocked();");
         assert(script.ts()->getGlobal("$isLocked").toInt() == 0);
+        // ShapeBase::setLockedTarget: a shape locks (true), an unknown id
+        // unlocks (false), 0 unlocks (true).
+        script.ts()->execute("$set = LockShooter.setLockedTarget(LockHot.getId()); $lockedOn = LockShooter.getLockedTarget();");
+        assert(script.ts()->getGlobal("$set").toInt() == 1);
+        assert(script.ts()->getGlobal("$lockedOn").toInt() == script.ts()->getGlobal("$hotId").toInt());
+        script.ts()->execute("$set = LockShooter.setLockedTarget(999999); $isLocked = LockShooter.isLocked();");
+        assert(script.ts()->getGlobal("$set").toInt() == 0 && script.ts()->getGlobal("$isLocked").toInt() == 0);
+        script.ts()->execute("$set = LockShooter.setLockedTarget(0);");
+        assert(script.ts()->getGlobal("$set").toInt() == 1);
+        // SceneObject::getObjectBox: a player's box stands on its feet;
+        // ShapeBase::getControllingObject: 0 for an object nobody controls.
+        script.ts()->execute("$box = LockShooter.getObjectBox(); $owner = LockShooter.getControllingObject();");
+        assert(script.ts()->getGlobal("$box").toString() == "-0.6 -0.6 0 0.6 0.6 2.3");
+        assert(script.ts()->getGlobal("$owner").toInt() == 0);
         for (const char* name : {"LockShooter", "LockHot"}) ScriptEngine::instance().deleteScriptObject(name);
     }
     {
