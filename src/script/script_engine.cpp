@@ -1,4 +1,5 @@
 #include "script/script_engine.h"
+#include "sim/client_targets.h"
 #include "render/commander_map.h"
 #include "sim/game_connection.h"
 #include "sim/engine_classes.h"
@@ -4520,6 +4521,39 @@ bool ScriptEngine::init() {
             ctl = g.soToGui(name, nullptr);
         return ctl;
     };
+    // HudNavDisplay marker types by name (case-insensitive), -1 otherwise.
+    auto navMarkerType = [](const std::string& name) -> int {
+        static const std::pair<const char*, int> types[] = {
+            {"ClientWaypoint", GuiControl::NavClientWaypoint}, {"MissionWaypoint", GuiControl::NavMissionWaypoint},
+            {"PotentialTask", GuiControl::NavPotentialTask}, {"AssignedTask", GuiControl::NavAssignedTask},
+            {"Target", GuiControl::NavTarget}};
+        for (const auto& [typeName, type] : types)
+            if (strcasecmp(name.c_str(), typeName) == 0) return type;
+        return -1;
+    };
+    tsInstance->registerNative("HudNavDisplay::setMarkerTypeVisible",
+                               [getListCtrl, navMarkerType](const auto& args) -> VMValue {
+        auto* ctl = args.size() >= 3 ? getListCtrl(args[0].toString()) : nullptr;
+        const int type = args.size() >= 3 ? navMarkerType(args[1].toString()) : -1;
+        if (ctl && type != -1) ctl->navMarkerVisible[type] = args[2].toBool();
+        return VMValue("");
+    });
+    tsInstance->registerNative("HudNavDisplay::isMarkerTypeVisible",
+                               [getListCtrl, navMarkerType](const auto& args) -> VMValue {
+        auto* ctl = args.size() >= 2 ? getListCtrl(args[0].toString()) : nullptr;
+        const int type = args.size() >= 2 ? navMarkerType(args[1].toString()) : -1;
+        return VMValue(ctl && type != -1 && ctl->navMarkerVisible[type] ? 1 : 0);
+    });
+    // Only a potential task is kept; anything else clears the kept target.
+    tsInstance->registerNative("HudNavDisplay::keepClientTargetAlive", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = args.size() >= 2 ? getListCtrl(args[0].toString()) : nullptr;
+        if (!ctl) return VMValue("");
+        ScriptObject* object = ScriptEngine::instance().findObject(args[1].toString().c_str());
+        auto* target = object ? dynamic_cast<ClientTargetObject*>(object->engine.get()) : nullptr;
+        ctl->navKeptTarget = target && target->type == ClientTargetObject::PotentialTask
+            ? std::to_string(ScriptEngine::instance().objectId(object)) : std::string();
+        return VMValue("");
+    });
     // GuiVoteCtrl: the setters clamp to [0, 1]; the getters print "%f".
     {
         using VoteField = float GuiControl::VoteValues::*;

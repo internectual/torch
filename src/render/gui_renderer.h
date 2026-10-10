@@ -121,6 +121,13 @@ struct GuiControl {
     struct VoteValues {
         float no = 0.0f, yes = 0.0f, quorum = 0.5f, pass = 0.25f;
     } vote;
+    // HudNavDisplay: which marker types draw (MissionWaypoint, PotentialTask,
+    // AssignedTask, ClientWaypoint, Target), and the potential task it keeps
+    // from timing out (keepClientTargetAlive), by script object id.
+    enum NavMarkerType { NavMissionWaypoint, NavPotentialTask, NavAssignedTask, NavClientWaypoint, NavTarget,
+                         NumNavMarkerTypes };
+    bool navMarkerVisible[NumNavMarkerTypes] = {true, true, true, true, true};
+    std::string navKeptTarget;
     struct HudSlot {
         std::string bitmap;
         std::string name;

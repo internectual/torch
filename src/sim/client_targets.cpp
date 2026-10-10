@@ -195,6 +195,15 @@ int entryByTarget(const ClientTargetObject* target) {
     return -1;
 }
 
+bool keepAlive(const ClientTargetObject* target) {
+    const int index = entryByTarget(target);
+    if (index == -1) return false;
+    Entry& e = targetList().list[index];
+    e.canTimeout = true;
+    e.doneTime = simTimeMs() + targetTimeout();
+    return true;
+}
+
 void removeEntryByTarget(const ClientTargetObject* target) {
     const int index = entryByTarget(target);
     if (index != -1) removeEntry(index);

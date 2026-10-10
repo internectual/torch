@@ -1,5 +1,6 @@
 #include "sim/static_shapes.h"
 #include "sim/target_name.h"
+#include "sim/client_targets.h"
 #include <strings.h>
 #include "render/gui_renderer.h"
 #include "game/observer_parity.h"
@@ -4217,7 +4218,15 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     if (renderText && hf && !label.empty())
                         hf->render(label.c_str(), markerX + 7, markerY - 6, color, 0.8f);
                 };
-                if (Engine::instance().game().isDemoPlaying()) {
+                // The kept potential task stays alive while it is in the
+                // HUD target list; once it leaves the list it is dropped.
+                if (!ctl->navKeptTarget.empty()) {
+                    auto* kept = EngineObjects::get<ClientTargetObject>(ctl->navKeptTarget);
+                    if (!kept || !HUDTargetList::keepAlive(kept)) ctl->navKeptTarget.clear();
+                }
+                // Sensor targets are Target markers.
+                if (!ctl->navMarkerVisible[GuiControl::NavTarget]) {
+                } else if (Engine::instance().game().isDemoPlaying()) {
                     if (auto* parser = Engine::instance().game().getDemoParser()) {
                         // The control object never marks itself.
                         const int control = Engine::instance().game().getControlGhostIndex();

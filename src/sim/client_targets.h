@@ -59,6 +59,9 @@ void removeEntry(int entry);
 void removeTargetsOfType(uint32_t type);
 // mHandle[handle - TargetManager::MaxTargets]: the entry of a list id.
 int handleIndex(int id);
+// HudNavDisplay::onRender for its kept target: the target's entry can time
+// out, a timeout from now. False when the target is not in the list.
+bool keepAlive(const ClientTargetObject* target);
 uint32_t count();
 Entry* entry(uint32_t index);
 // TargetManager notifications.
