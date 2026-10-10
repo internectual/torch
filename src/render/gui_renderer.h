@@ -117,6 +117,10 @@ struct GuiControl {
     std::string bitmap;
     float hudValue = 0.0f;
     bool hudValueSet = false;
+    // GuiVoteCtrl: vote progress and thresholds, each clamped to [0, 1].
+    struct VoteValues {
+        float no = 0.0f, yes = 0.0f, quorum = 0.5f, pass = 0.25f;
+    } vote;
     struct HudSlot {
         std::string bitmap;
         std::string name;

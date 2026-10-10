@@ -2767,6 +2767,41 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, bg);
         const float progress = std::clamp(ctl->hudValueSet ? ctl->hudValue : 0.0f, 0.0f, 1.0f);
         r.drawRectFill({x, y, 0}, {x + ctl->extentX * progress, y + ctl->extentY, 0}, fg);
+    } else if (cn == "GuiVoteCtrl") {
+        // GuiVoteCtrl::onRender: the yes share in green from the left, the no
+        // share in red after it, each blinking over 500 ms once past the pass
+        // hash. Each rect is the control's rect moved down 10 and shortened
+        // by 20, drawn under the control's clip rect.
+        const GuiControl::VoteValues& v = ctl->vote;
+        const int w = (int)ctl->extentX;
+        const float blink = [] {
+            const int time = (int)(uint32_t)(uint64_t)(Timer::now() * 1000.0); // Platform::getVirtualMilliseconds
+            const float alpha = float(time % 500) / 250.0f;
+            return alpha > 1.0f ? 1.0f - (alpha - 1.0f) : alpha;
+        }();
+        // dglDrawRectFill(RectI): glRecti from the point to point + extent - 1.
+        auto fill = [&](int px, int pw, int alpha, float red, float green) {
+            float x0 = (float)px, x1 = (float)(px + pw - 1);
+            float y0 = y + 10.0f, y1 = y + 10.0f + (ctl->extentY - 20.0f) - 1.0f;
+            if (x1 < x0) std::swap(x0, x1);
+            if (y1 < y0) std::swap(y0, y1);
+            x0 = std::max(x0, x); x1 = std::min(x1, x + ctl->extentX);
+            y0 = std::max(y0, y); y1 = std::min(y1, y + ctl->extentY);
+            if (x1 > x0 && y1 > y0)
+                r.drawRectFill({x0, y0, 0}, {x1, y1, 0}, {red, green, 0.0f, alpha / 255.0f});
+        };
+        const int yesWidth = v.yes < 1.0f ? (int)((float)w * (1.0f - v.yes)) : w;
+        if (yesWidth > 0) {
+            int alpha = 255;
+            if (v.yes >= v.pass) alpha = (int)(alpha * blink);
+            fill((int)x, v.yes < 1.0f ? w - yesWidth : w, alpha, 0.0f, 1.0f);
+        }
+        const int noWidth = (int)((float)w * v.no);
+        if (noWidth > 0) {
+            int alpha = 255;
+            if (v.no >= 1.0f - v.pass) alpha = (int)(alpha * blink);
+            fill((int)x + (int)((float)w * v.yes), noWidth, alpha, 1.0f, 0.0f);
+        }
     } else if (cn == "GuiConsoleVariableCtrl") {
         std::string expression;
         auto ei = ctl->fields.find("expression");

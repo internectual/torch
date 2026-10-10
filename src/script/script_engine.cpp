@@ -4520,6 +4520,29 @@ bool ScriptEngine::init() {
             ctl = g.soToGui(name, nullptr);
         return ctl;
     };
+    // GuiVoteCtrl: the setters clamp to [0, 1]; the getters print "%f".
+    {
+        using VoteField = float GuiControl::VoteValues::*;
+        const std::pair<const char*, VoteField> voteFields[] = {
+            {"Quorum", &GuiControl::VoteValues::quorum}, {"Pass", &GuiControl::VoteValues::pass},
+            {"Yes", &GuiControl::VoteValues::yes}, {"No", &GuiControl::VoteValues::no}};
+        for (const auto& [suffix, field] : voteFields) {
+            const VoteField member = field;
+            tsInstance->registerNative(std::string("GuiVoteCtrl::set") + suffix + "Value",
+                                       [getListCtrl, member](const auto& args) -> VMValue {
+                auto* ctl = args.size() >= 2 ? getListCtrl(args[0].toString()) : nullptr;
+                if (ctl) ctl->vote.*member = std::clamp((float)std::atof(args[1].toString().c_str()), 0.0f, 1.0f);
+                return VMValue("");
+            });
+            tsInstance->registerNative(std::string("GuiVoteCtrl::get") + suffix + "Value",
+                                       [getListCtrl, member](const auto& args) -> VMValue {
+                auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString());
+                char buffer[64];
+                std::snprintf(buffer, sizeof buffer, "%f", ctl ? (double)(ctl->vote.*member) : 0.0);
+                return VMValue(std::string(buffer));
+            });
+        }
+    }
     tsInstance->registerNative("clear", [getListCtrl](const auto& args) -> VMValue {
         std::string cname = args.empty() ? "" : args[0].toString();
         auto* ctl = getListCtrl(cname);
