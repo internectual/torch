@@ -233,7 +233,7 @@ public:
 // interiorInstance.cc
 class InteriorInstanceObject : public SceneObject {
 public:
-    enum InteriorMasks : uint32_t { AlarmMask = 1u << 1 };
+    enum InteriorMasks : uint32_t { AlarmMask = 1u << 1, SkinBaseMask = 1u << 11 };
     InteriorInstanceObject() { scopeAlways = true; ServerContainer::invalidate(); }
     ~InteriorInstanceObject() override { ServerContainer::invalidate(); }
     const char* netClassName() const override { return "InteriorInstance"; }
@@ -249,6 +249,13 @@ public:
         if (alarmState == alarm) return;
         alarmState = alarm;
         setMaskBits(AlarmMask);
+    }
+    // InteriorInstance::setSkinBase: a new base (compared without case)
+    // goes to the clients.
+    void setSkinBase(const std::string& base) {
+        if (strcasecmp(Fields::string(script, "skinBase").c_str(), base.c_str()) == 0) return;
+        if (script) script->fields["skinBase"] = VMValue(base);
+        setMaskBits(SkinBaseMask);
     }
     // The audioProfile / audioEnvironment datablock, if any.
     static void writeDataBlockRef(TorqueBitWriter& w, const std::string& name) {
@@ -272,7 +279,7 @@ public:
             // state, then skin and audio changes.
             w.writeFlag(false); // transform
             w.writeFlag(alarmState);
-            w.writeFlag(false); // skin
+            if (w.writeFlag(mask & SkinBaseMask)) w.writeString(Fields::string(script, "skinBase"));
             w.writeFlag(false); // audio
         }
         return 0;
@@ -650,6 +657,41 @@ void registerSceneObjectNatives(TorqueScript& ts) {
         if (interior) interior->setAlarmMode(args.size() > 1 && strcasecmp(args[1].toString().c_str(), "On") == 0);
         return VMValue("");
     });
+    auto interiorOf = [](const std::vector<VMValue>& args) {
+        return args.empty() ? nullptr : EngineObjects::get<InteriorInstanceObject>(args[0].toString());
+    };
+    ts.registerNative("InteriorInstance::setSkinBase", [interiorOf](const std::vector<VMValue>& args) -> VMValue {
+        if (auto* interior = interiorOf(args); interior && args.size() > 1) interior->setSkinBase(args[1].toString());
+        return VMValue("");
+    });
+    ts.registerNative("InteriorInstance::getNumDetailLevels", [interiorOf](const std::vector<VMValue>& args) -> VMValue {
+        auto* interior = interiorOf(args);
+        return VMValue(interior ? (int)ServerContainer::interiorDetailLevels(interior->script) : 0);
+    });
+    // InteriorInstance::echoTriggerableLights: the highest detail's
+    // triggerable lights (the non-ambient ones, first in the list).
+    ts.registerNative("InteriorInstance::echoTriggerableLights", [interiorOf](const std::vector<VMValue>& args) -> VMValue {
+        auto* interior = interiorOf(args);
+        const auto* lights = interior ? ServerContainer::interiorLights(interior->script) : nullptr;
+        if (!lights) return VMValue("");
+        int triggerable = 0;
+        for (const auto& light : *lights) triggerable += (light.flags & 1) == 0;
+        auto& console = Console::instance();
+        console.printf(LogLevel::Info, "Interior: %s", Fields::string(interior->script, "interiorFile").c_str());
+        console.printf(LogLevel::Info, "  %d Triggerable lights:", triggerable);
+        // Interior::getLightTypeString by flags & 7.
+        static const char* const typeNames[] = {"TriggerableRamp", "<UNKNOWN>", "TriggerableLoop", "AmbientLooping",
+                                                "TriggerableFlicker", "AmbientFlicker"};
+        for (int i = 0; i < triggerable; ++i) {
+            const auto& light = (*lights)[i];
+            const int type = light.flags & 7;
+            console.printf(LogLevel::Info, "  - %s [%s, Duration: %f, NumStates: %d]", light.name.c_str(),
+                           type <= 5 ? typeNames[type] : "<UNKNOWN>", (double)light.duration, (int)light.stateCount);
+        }
+        return VMValue("");
+    });
+    // InteriorInstance::magicButton: addChildren, empty in the shipped engine.
+    ts.registerNative("InteriorInstance::magicButton", [](const std::vector<VMValue>&) -> VMValue { return VMValue(""); });
     // MissionArea::getArea: "x y width height" (768 768 512 512 unset).
     ts.registerNative("MissionArea::getArea", [](const std::vector<VMValue>& args) -> VMValue {
         auto* area = args.empty() ? nullptr : EngineObjects::get<NetObject>(args[0].toString());

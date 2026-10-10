@@ -20,6 +20,13 @@ struct DIFLoadResult {
     bool hasAlarmState = false;
     // Animated lights of the highest detail and their relight plans.
     DIFLightingData lighting;
+    // The highest detail's animated lights as read (even when their tables
+    // leave `lighting` without them) and their names (Interior::getName);
+    // the triggerable (non-ambient) lights come first.
+    std::vector<DIFAnimatedLight> animatedLights;
+    std::vector<std::string> lightNames;
+    // InteriorResource::getNumDetailLevels.
+    uint32_t numDetailLevels = 0;
     // Interior::mBaseAmbientColor / mAlarmAmbientColor (RGBA).
     uint8_t baseAmbient[4] = {0, 0, 0, 0}, alarmAmbient[4] = {0, 0, 0, 0};
     // Interior::mBoundingBox of the highest detail (interior space).

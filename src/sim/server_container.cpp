@@ -125,6 +125,8 @@ struct Hulls {
     float boundsMin[3] = {0, 0, 0}, boundsMax[3] = {0, 0, 0};
     std::vector<float> hullCollisionVerts;
     std::vector<uint32_t> hullCollisionIndices;
+    uint32_t numDetailLevels = 0;
+    std::vector<InteriorLight> lights;
 };
 std::unordered_map<std::string, Hulls>& interiorCache() {
     static std::unordered_map<std::string, Hulls> cache;
@@ -154,6 +156,12 @@ const Hulls* interiorHulls(const ScriptObject* object) {
             }
             hulls.hullCollisionVerts = std::move(loaded.hullCollisionVerts);
             hulls.hullCollisionIndices = std::move(loaded.hullCollisionIndices);
+            hulls.numDetailLevels = loaded.numDetailLevels;
+            for (size_t i = 0; i < loaded.animatedLights.size(); ++i) {
+                const DIFAnimatedLight& light = loaded.animatedLights[i];
+                hulls.lights.push_back({i < loaded.lightNames.size() ? loaded.lightNames[i] : std::string(),
+                                        light.flags, light.stateCount, light.duration});
+            }
         }
         cached = cache.emplace(lower(file), std::move(hulls)).first;
     }
@@ -437,6 +445,16 @@ bool interiorWorldBox(const ScriptObject* object, Point3F& min, Point3F& max) {
         max = {std::max(max.x, w.x), std::max(max.y, w.y), std::max(max.z, w.z)};
     }
     return true;
+}
+
+uint32_t interiorDetailLevels(const ScriptObject* object) {
+    const Hulls* dif = interiorHulls(object);
+    return dif && dif->loaded ? dif->numDetailLevels : 0;
+}
+
+const std::vector<InteriorLight>* interiorLights(const ScriptObject* object) {
+    const Hulls* dif = interiorHulls(object);
+    return dif && dif->loaded ? &dif->lights : nullptr;
 }
 
 bool interiorObjectBox(const ScriptObject* object, Point3F& min, Point3F& max) {

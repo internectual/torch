@@ -236,6 +236,9 @@ struct DIFInterior {
     // Solid leaf surfaces
     std::vector<uint32_t> solidLeafSurfaces;
 
+    // Interior::mNameBuffer (light names by offset)
+    std::vector<char> nameBuffer;
+
     // Animated lights
     std::vector<DIFAnimatedLight> animatedLights;
     std::vector<DIFLightState> lightStates;
@@ -540,6 +543,7 @@ static bool readInterior(const uint8_t*& ptr, size_t& rem, DIFInterior& out) {
     // ── Name buffer ──
     uint32_t nameBufSize = readU32(ptr, rem);
     if (nameBufSize > rem) nameBufSize = (uint32_t)rem;
+    out.nameBuffer.assign(ptr, ptr + nameBufSize);
     ptr += nameBufSize; rem -= nameBufSize;
 
     // ── Sub-objects ──
@@ -1165,6 +1169,15 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
 
 
     if (interiors.empty()) return result;
+    result.numDetailLevels = numDetailLevels;
+    result.animatedLights = interiors[0].animatedLights;
+    // Interior::getName: the NUL-terminated name at the light's offset.
+    for (const DIFAnimatedLight& light : interiors[0].animatedLights) {
+        const std::vector<char>& names = interiors[0].nameBuffer;
+        std::string name;
+        for (size_t i = light.nameIndex; i < names.size() && names[i]; ++i) name += names[i];
+        result.lightNames.push_back(std::move(name));
+    }
     result.hasAlarmState = interiors[0].hasAlarmState;
     for (int i = 0; i < 3; ++i) {
         result.boundsMin[i] = interiors[0].bbox[i];

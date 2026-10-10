@@ -47,6 +47,17 @@ bool terrainHeight(const Point2F& pos, float* height, Point3F* normal = nullptr,
 // An InteriorInstance's world box: its interior's mBoundingBox, scaled,
 // through its transform; false when the interior is not loaded.
 bool interiorWorldBox(const ScriptObject* object, Point3F& min, Point3F& max);
+// An animated light of an interior's highest detail.
+struct InteriorLight {
+    std::string name;
+    uint16_t flags = 0;      // the type is flags & 7; ambient lights have bit 0
+    uint16_t stateCount = 0;
+    uint32_t duration = 0;   // ms
+};
+// InteriorResource::getNumDetailLevels; 0 when the interior did not load.
+uint32_t interiorDetailLevels(const ScriptObject* object);
+// The highest detail's animated lights, null when the interior did not load.
+const std::vector<InteriorLight>* interiorLights(const ScriptObject* object);
 // The interior's mObjBox: its DIF bounds in object space.
 bool interiorObjectBox(const ScriptObject* object, Point3F& min, Point3F& max);
 // Interior::mHasAlarmState of a loaded interior file (setAlarmMode needs it).
