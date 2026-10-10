@@ -103,6 +103,11 @@ public:
     // drive, and its scope object.
     void setControlObject(const std::string& object);
     const std::string& controlObject() const { return controlObject_; }
+    // GameConnection::setControlCameraFov: the fov (1..179) of the last
+    // object in the control chain; a change of a whole degree goes to the
+    // client. False with no control object.
+    bool setControlCameraFov(float fov);
+    bool getControlCameraFov(float& fov) const;
     void setControlObjectDirty() { ++controlObjectModifyKey; }
     int ghostIndex(const std::string& object) const;
     bool isGhosting() const { return ghosting; }
@@ -194,6 +199,8 @@ private:
     std::map<uint32_t, std::vector<std::shared_ptr<NetEventOut>>> inFlight;
     std::map<int, std::string> weaponHudItemNames_;
     std::string controlObject_;
+    float cameraFov = 90.0f;      // mCameraFov
+    bool updateCameraFov = false; // mUpdateCameraFov
     uint32_t controlObjectModifyKey = 0, ackedControlObjectModifyKey = 0;
     int controlStateSkipCount = 0;
     std::map<uint32_t, uint32_t> controlKeyInFlight; // packet -> modify key written

@@ -7607,6 +7607,9 @@ void Game::update(float dt) {
                         damageFlash = pd.gameState.damageFlash;
                     if (pd.gameState.hasWhiteOut)
                         whiteOut = pd.gameState.whiteOut;
+                    // The server forcing a fov change (GameSetCameraFov).
+                    if (pd.gameState.cameraFov >= 0.0f)
+                        demoCameraFov = pd.gameState.cameraFov;
 
                     // Consume pending explosions from projectile parsers
                     auto explosions = demoParser->consumeExplosions();

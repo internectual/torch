@@ -422,7 +422,11 @@ void GameConnection::writePacket(TorqueBitWriter& w, std::vector<std::shared_ptr
         w.writeFlag(false);
         visibleXorInFlight[protocol.lastSent()] = changed;
     }
-    w.writeFlag(false); // camera fov
+    // The server forcing a fov change, in whole degrees (1..179).
+    if (w.writeFlag(updateCameraFov)) {
+        w.writeInt(std::clamp((int)cameraFov, 1, 179), 8);
+        updateCameraFov = false;
+    }
     writeEvents(w, sent);
 }
 
@@ -544,6 +548,38 @@ void GameConnection::writeClientPacket(TorqueBitWriter& w, std::vector<std::shar
     }
     w.writeFlag(false); // camera fov
     writeEvents(w, sent);
+}
+
+namespace {
+// The last object in the control chain (client -> player -> turret ...).
+ShapeBase* lastControlObject(const std::string& control) {
+    ShapeBase* object = control.empty() ? nullptr : EngineObjects::get<ShapeBase>(control);
+    while (auto* player = dynamic_cast<PlayerObject*>(object)) {
+        auto* next = player->controlObject.empty() ? nullptr : EngineObjects::get<ShapeBase>(player->controlObject);
+        if (!next) break;
+        object = next;
+    }
+    return object;
+}
+constexpr float MinCameraFov = 1.0f, MaxCameraFov = 179.0f;
+} // namespace
+
+bool GameConnection::setControlCameraFov(float fov) {
+    ShapeBase* object = lastControlObject(controlObject_);
+    if (!object) return false;
+    object->setCameraFov(std::clamp(fov, MinCameraFov, MaxCameraFov));
+    const float set = object->cameraFov;
+    // The server knows the client's fov to a degree.
+    if ((int)set != (int)cameraFov) updateCameraFov = true;
+    cameraFov = set;
+    return true;
+}
+
+bool GameConnection::getControlCameraFov(float& fov) const {
+    ShapeBase* object = lastControlObject(controlObject_);
+    if (!object) return false;
+    fov = object->cameraFov;
+    return true;
 }
 
 bool GameConnection::pushMove(const ClientMoveIn& move) {
@@ -689,7 +725,13 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
         moves.push_back(move);
         ++lastMoveAck;
     }
-    if (stream.readFlag()) stream.readUnsigned(8); // camera fov
+    // The client's fov, a degree at a time; forced back if it is not valid.
+    if (stream.readFlag()) {
+        const int fov = std::clamp((int)stream.readUnsigned(8), (int)MinCameraFov, (int)MaxCameraFov);
+        setControlCameraFov((float)fov);
+        float set = 0.0f;
+        if (getControlCameraFov(set) && (int)set == fov) updateCameraFov = false;
+    }
     if (stream.failed()) return;
     stream.setStringBuffer(true);
     std::vector<V12::ServerEvent> events;
@@ -1226,6 +1268,10 @@ void registerGameConnectionNatives(TorqueScript& ts) {
             w.writeRangedU32(slot, 0, ShapeBase::MaxMountedImages);
         };
         c->postEvent(event);
+        return VMValue("");
+    });
+    ts.registerNative("GameConnection::setControlCameraFov", [conn](const Args& args) -> VMValue {
+        if (auto* c = conn(args, 0); c && args.size() > 1) c->setControlCameraFov((float)std::atoi(args[1].toString().c_str()));
         return VMValue("");
     });
     ts.registerNative("GameConnection::scopeCommanderMap", [conn](const Args& args) -> VMValue {

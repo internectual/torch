@@ -1591,6 +1591,23 @@ int main() {
         assert(std::abs(lastCamera.cameraPosition.x - 10.0f) < 1e-3f);
         assert(std::abs(lastCamera.cameraPosition.y - camera->transform[7]) < 1e-3f);
         assert(std::abs(lastCamera.cameraPosition.z - 30.0f) < 1e-3f);
+        // GameConnection::setControlCameraFov: the control object takes the
+        // fov (in its datablock's range) and the server forces it on the
+        // client once, in whole degrees.
+        float forcedFov = -1.0f;
+        int forcedCount = 0;
+        client.onServerPacket = [&](const std::vector<uint8_t>& p) {
+            PacketData pd = parser.parsePacket(p.data(), p.size(), packets++);
+            if (pd.gameState.cameraFov >= 0.0f) { forcedFov = pd.gameState.cameraFov; ++forcedCount; }
+        };
+        script.ts()->execute("CamLinkClient.setControlCameraFov(60);");
+        assert(std::abs(camera->cameraFov - 60.0f) < 1e-3f);
+        for (int i = 0; i < 4; ++i, now += 0.2) {
+            server->checkPacketSend(now);
+            client.checkPacketSend(now + 0.1);
+        }
+        assert(parser.getParseFault().empty());
+        assert(forcedCount == 1 && forcedFov == 60.0f);
     }
     {
         // A StaticShape running a script thread ghosts in the shipped layout

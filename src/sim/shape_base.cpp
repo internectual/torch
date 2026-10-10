@@ -1618,7 +1618,7 @@ void registerShapeBaseNatives(TorqueScript& ts) {
     method("isHidden", [](ShapeBase& s, const Args&) { return VMValue(s.hidden ? 1 : 0); });
     method("getCameraFov", [](ShapeBase& s, const Args&) { return VMValue(s.cameraFov); });
     method("setCameraFov", [arg](ShapeBase& s, const Args& a) {
-        s.cameraFov = std::clamp(arg(a, 1).toFloat(), s.dataFloat("cameraMinFov", 5.0f), s.dataFloat("cameraMaxFov", 120.0f));
+        s.setCameraFov(arg(a, 1).toFloat());
         return VMValue("");
     });
 
@@ -1962,6 +1962,10 @@ void ShapeBase::thinkAboutLocking() {
     } else {
         setLockedTarget(nullptr);
     }
+}
+
+void ShapeBase::setCameraFov(float fov) {
+    cameraFov = std::clamp(fov, dataFloat("cameraMinFov", 5.0f), dataFloat("cameraMaxFov", 120.0f));
 }
 
 void ShapeBase::setLockedTarget(ShapeBase* target) {

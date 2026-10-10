@@ -143,6 +143,8 @@ public:
     bool jammerFX = false;
     bool hidden = false;
     float cameraFov = 90.0f;
+    // ShapeBase::setCameraFov: clamped to the datablock's cameraMinFov/MaxFov.
+    void setCameraFov(float fov);
     bool trigger[MaxTriggerKeys]{}; // mTrigger: the last move's trigger states
     float waterCoverage = 0.0f;     // mWaterCoverage (0..1 of the object's box)
     // ShapeBase::updateContainer: water drag and buoyancy over the world
