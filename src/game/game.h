@@ -961,6 +961,11 @@ public:
     // The one Player/Item gravity (setGravity, GravityEvent).
     void setGravity(float value);
     float getGravity() const;
+    // GameConnection::chaseCam: out of first person, the camera trails by
+    // size - 1 frames. True when a new queue was made.
+    bool setChaseQueueSize(int size);
+    // GameConnection::sendLOSTarget: true when the eye's ray hit something.
+    bool sendLOSTarget();
     void setTimeScale(float value);
     float getTimeScale() const { return timeScale; }
 
@@ -1267,6 +1272,16 @@ private:
     float damageFlash = -1.0f;  // red screen flash during demo playback
     float whiteOut = -1.0f;     // white screen flash during demo playback
     float demoCameraFov = -1.0f; // FOV from demo stream
+    // The chase camera's frames (position, target), as a ring.
+    struct ChaseQueue {
+        std::vector<std::pair<Point3F, Point3F>> frames;
+        int head = 0, tail = 0;
+    } chaseQueue;
+    // The control object's eye as last drawn (Torque space).
+    struct ControlEye {
+        bool valid = false;
+        Point3F position{}, forward{};
+    } controlEye;
     bool demoAuthoredCamera = false;
     // The recorded Camera control object's mode and orbit (Torque space).
     int demoCameraMode = -1;

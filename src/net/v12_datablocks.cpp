@@ -452,7 +452,11 @@ void shapeBase(Stream& s) {
         activeDecoded->shapeUnderwaterExplosionRef = underwaterExplosion;
         activeDecoded->shapeDebrisRef = debris;
     }
-    for (int i = 0; i < 3; ++i) s.readFlag();
+    // inheritEnergyFromMount, firstPersonOnly, useEyePoint.
+    s.readFlag();
+    const bool firstPersonOnly = s.readFlag();
+    if (activeDecoded) activeDecoded->shapeFirstPersonOnly = firstPersonOnly;
+    s.readFlag();
     s.readUnsigned(32);
     if (s.readFlag()) f32s(s, 3);
     for (int i = 0; i < 8; ++i) {

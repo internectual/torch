@@ -297,6 +297,19 @@ void removeTargetsOfType(uint32_t type) {
     if (type < ClientTargetObject::NumTypes) HUDTargetList::removeTargetsOfType(type);
 }
 
+void sendTargetToServer(GameConnection& connection, int targetId, const float target[3]) {
+    const float pos[3] = {target[0], target[1], target[2]};
+    auto event = std::make_shared<NetEventOut>();
+    event->classIndex = SetServerTargetEventClass;
+    event->pack = [targetId, pos](TorqueBitWriter& w) {
+        if (w.writeFlag(targetId != -1)) w.writeInt(targetId, TargetIdBitSize);
+        w.writeF32(pos[0]);
+        w.writeF32(pos[1]);
+        w.writeF32(pos[2]);
+    };
+    connection.postEvent(event);
+}
+
 void reset(bool) {
     // Both a full reset (TargetManager::resetClient notifies the list) and a
     // tasks-only reset clear the HUD list.
@@ -316,17 +329,7 @@ void registerClientTargetNatives(TorqueScript& ts) {
         auto* target = clientTarget(args);
         auto* connection = EngineObjects::get<GameConnection>("ServerConnection");
         if (!target || !connection || connection->isServer) return VMValue("");
-        const int targetId = target->targetId;
-        const float pos[3] = {target->lastTargetPos[0], target->lastTargetPos[1], target->lastTargetPos[2]};
-        auto event = std::make_shared<NetEventOut>();
-        event->classIndex = SetServerTargetEventClass;
-        event->pack = [targetId, pos](TorqueBitWriter& w) {
-            if (w.writeFlag(targetId != -1)) w.writeInt(targetId, TargetIdBitSize);
-            w.writeF32(pos[0]);
-            w.writeF32(pos[1]);
-            w.writeF32(pos[2]);
-        };
-        connection->postEvent(event);
+        ClientTargets::sendTargetToServer(*connection, target->targetId, target->lastTargetPos);
         return VMValue("");
     });
     // Waypoints are made by the client, from untyped targets only.

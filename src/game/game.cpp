@@ -8301,6 +8301,8 @@ void Game::render(float dt) {
                 camTarget = {camPos.x + forward.x * 10.0f, camPos.y + forward.y * 10.0f,
                              camPos.z + forward.z * 10.0f};
                 cameraCoordinatesConverted = true;
+                // A Camera's eye is its own (interpolated) transform.
+                controlEye = {true, {camPos.x, -camPos.z, camPos.y}, {forwardT.x, forwardT.y, forwardT.z}};
             } else {
                 camPos = pl ? pl->cameraPos() : Point3F{0, 6, 0};
                 camTarget = pl ? pl->cameraTarget() : Point3F{0, 6, 1};
@@ -8320,6 +8322,9 @@ void Game::render(float dt) {
                                      position.y + std::cos(yaw) * std::cos(pitch) * 10.0f,
                                      position.z - std::sin(pitch) * 10.0f};
                         cameraGhostUsed = true;
+                        if (fpIdx == controlGhostIndex && spectateGhostIndex < 0)
+                            controlEye = {true, camPos, {std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch),
+                                                         -std::sin(pitch)}};
                     } else {
                         // The player's eye (t2-mapper DEFAULT_EYE_HEIGHT) looking along
                         // body yaw + head yaw and head pitch.
@@ -8377,6 +8382,10 @@ void Game::render(float dt) {
                         }
                         camTarget = {camPos.x + aim.x * 10.0f, camPos.y + aim.y * 10.0f, camPos.z + aim.z * 10.0f};
                         cameraGhostUsed = true;
+                        // The control object's eye (getEyeTransform), before
+                        // any third-person camera offset.
+                        if (fpIdx == controlGhostIndex && spectateGhostIndex < 0)
+                            controlEye = {true, camPos, aim};
                         // ShapeBase::getCameraTransform at camera position 1
                         // (third person): (cameraMaxDist - cameraMinDist)
                         // behind the camera node along the eye's forward, cut
@@ -8537,6 +8546,29 @@ void Game::render(float dt) {
     if (demoPlaying && !cameraOverride && !cameraCoordinatesConverted) {
         finalCam = Math::torquePointToYUp(finalCam);
         camTarget = Math::torquePointToYUp(camTarget);
+    }
+    // GameConnection::getControlCameraTransform: out of first person (and
+    // not on a first-person-only object), the view is the oldest frame of
+    // the chase queue; the queue moves on only when time passes.
+    if (demoPlaying && !cameraOverride && !chaseQueue.frames.empty() && !demoRecordedFirstPerson) {
+        bool firstPersonOnly = false;
+        if (const GhostEntry* control = demoParser && controlGhostIndex >= 0
+                ? demoParser->getGhostTracker().getGhost(controlGhostIndex) : nullptr;
+            control && control->hasDatablock) {
+            const auto& blocks = demoParser->getInitialBlock().dataBlocks;
+            auto data = blocks.find((uint32_t)control->datablockId);
+            firstPersonOnly = data != blocks.end() && data->second.decoded.shapeFirstPersonOnly;
+        }
+        if (!firstPersonOnly) {
+            const int size = (int)chaseQueue.frames.size();
+            chaseQueue.frames[chaseQueue.head] = {finalCam, camTarget};
+            finalCam = chaseQueue.frames[chaseQueue.tail].first;
+            camTarget = chaseQueue.frames[chaseQueue.tail].second;
+            if (dt != 0.0f) {
+                if (++chaseQueue.head >= size) chaseQueue.head = 0;
+                if (chaseQueue.head == chaseQueue.tail && ++chaseQueue.tail >= size) chaseQueue.tail = 0;
+            }
+        }
     }
     // Apply FOV from demo stream if available
     float savedFov = r.config().fov;
@@ -12803,6 +12835,107 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
 
 // GameConnection::handleRecordedBlock info block: $firstPerson (byte 0) and
 // the camera FOV (F32 at +4).
+// GameConnection::sendLOSTarget: a ray of 1000 along the control object's
+// eye through the client's terrain, interiors and target-bearing shapes
+// (targetCollisionMask), the control object itself left out; a hit sends
+// the hit object's target (-1 for the static world) and the hit point.
+bool Game::sendLOSTarget() {
+    auto* connection = EngineObjects::get<GameConnection>("ServerConnection");
+    if (!connection || connection->isServer || !controlEye.valid || !w) return false;
+    const Point3F start = controlEye.position;
+    const Point3F end{start.x + controlEye.forward.x * 1000.0f, start.y + controlEye.forward.y * 1000.0f,
+                      start.z + controlEye.forward.z * 1000.0f};
+    float best = 2.0f;
+    int target = -1;
+    ProjectilePhysics::RayHit hit;
+    if (castStaticRay(*w, Math::torquePointToYUp(start), Math::torquePointToYUp(end), hit)) best = hit.t;
+    // Slab test of start..end against the box [lo, hi]; the entry fraction.
+    auto castBox = [](const Point3F& a, const Point3F& b, const Point3F& lo, const Point3F& hi, float& t) {
+        const float as[3] = {a.x, a.y, a.z}, bs[3] = {b.x, b.y, b.z};
+        const float los[3] = {lo.x, lo.y, lo.z}, his[3] = {hi.x, hi.y, hi.z};
+        float first = 0.0f, last = 1.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float d = bs[i] - as[i];
+            if (std::abs(d) < 1e-9f) {
+                if (as[i] < los[i] || as[i] > his[i]) return false;
+                continue;
+            }
+            float t0 = (los[i] - as[i]) / d, t1 = (his[i] - as[i]) / d;
+            if (t0 > t1) std::swap(t0, t1);
+            first = std::max(first, t0);
+            last = std::min(last, t1);
+            if (last < first) return false;
+        }
+        t = first;
+        return true;
+    };
+    const auto* blocks = demoParser ? &demoParser->getInitialBlock().dataBlocks : nullptr;
+    auto testGhost = [&](int index, const GhostEntry* g) {
+        if (!g || index == controlGhostIndex || !ObserverParity::isPositionReady(g->hasPosition)) return;
+        const std::string& cn = g->className;
+        const bool player = ObserverParity::isPlayerClass(cn);
+        if (!player && !ObserverParity::isVehicleClass(cn) && !ghostClassIs(cn, "StaticShape") &&
+            !ghostClassIs(cn, "Turret"))
+            return;
+        const Vec3& p = g->hasRendered ? g->renderPos : g->position;
+        float t = 0.0f;
+        if (player) {
+            // Player::castRay: its box while enabled, in its yawed frame.
+            if (g->damageState != 0) return;
+            if (!blocks || !g->hasDatablock) return;
+            auto data = blocks->find((uint32_t)g->datablockId);
+            if (data == blocks->end()) return;
+            const float* size = data->second.decoded.playerBoxSize;
+            const float yaw = 2.0f * std::atan2(g->renderRotation.z, g->renderRotation.w);
+            const float c = std::cos(yaw), s = std::sin(yaw);
+            auto local = [&](const Point3F& q) {
+                const float x = q.x - p.x, y = q.y - p.y;
+                return Point3F{c * x + s * y, -s * x + c * y, q.z - p.z};
+            };
+            if (!castBox(local(start), local(end), {-size[0] * 0.5f, -size[1] * 0.5f, 0.0f},
+                         {size[0] * 0.5f, size[1] * 0.5f, size[2]}, t))
+                return;
+        } else {
+            // The shape's bounds through its drawn transform (world box).
+            if (!g->shape || !g->shape->hasHeaderBounds || !g->hasRenderModel) return;
+            const Point3F& lo = g->shape->headerBoundsMin;
+            const Point3F& hi = g->shape->headerBoundsMax;
+            Point3F wlo{1e30f, 1e30f, 1e30f}, whi{-1e30f, -1e30f, -1e30f};
+            for (int k = 0; k < 8; ++k) {
+                const Point3F yUp = g->renderModel.transform(
+                    {(k & 1) ? hi.x : lo.x, (k & 2) ? hi.y : lo.y, (k & 4) ? hi.z : lo.z});
+                const Point3F q{yUp.x, -yUp.z, yUp.y}; // Y-up to Torque
+                wlo = {std::min(wlo.x, q.x), std::min(wlo.y, q.y), std::min(wlo.z, q.z)};
+                whi = {std::max(whi.x, q.x), std::max(whi.y, q.y), std::max(whi.z, q.z)};
+            }
+            if (!castBox(start, end, wlo, whi, t)) return;
+        }
+        if (t < best) {
+            best = t;
+            target = g->targetId;
+        }
+    };
+    if (demoParser) {
+        for (int index : demoParser->getGhostTracker().getAllIndices())
+            testGhost(index, demoParser->getGhostTracker().getGhost(index));
+    } else {
+        for (int index : liveGhosts.getAllIndices()) testGhost(index, liveGhosts.getGhost(index));
+    }
+    if (best > 1.0f) return false;
+    const float pos[3] = {start.x + (end.x - start.x) * best, start.y + (end.y - start.y) * best,
+                          start.z + (end.z - start.z) * best};
+    ClientTargets::sendTargetToServer(*connection, target, pos);
+    return true;
+}
+
+bool Game::setChaseQueueSize(int size) {
+    if (size == (int)chaseQueue.frames.size()) return false;
+    chaseQueue = {};
+    if (size <= 0) return false;
+    chaseQueue.frames.resize((size_t)size);
+    return true;
+}
+
 void Game::applyDemoInfoBlock(const DemoBlock& block) {
     if (block.type != T2Demo::BlockTypeInfo || block.data.size() < 8) return;
     demoRecordedFirstPerson = block.data[0] != 0;

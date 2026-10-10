@@ -2572,6 +2572,14 @@ bool ScriptEngine::init() {
     auto cameraObject = [](const auto&) -> VMValue {
         return VMValue(ScriptEngine::instance().cameraObjectId());
     };
+    tsInstance->registerNative("GameConnection::sendLOSTarget", [](const auto&) -> VMValue {
+        return VMValue(Engine::instance().game().sendLOSTarget() ? 1 : 0);
+    });
+    // GameConnection::chaseCam(size): the client's chase camera queue.
+    tsInstance->registerNative("GameConnection::chaseCam", [](const auto& args) -> VMValue {
+        const int size = args.size() > 1 ? std::atoi(args[1].toString().c_str()) : 0;
+        return VMValue(Engine::instance().game().setChaseQueueSize(size) ? 1 : 0);
+    });
     tsInstance->registerNative("getControlObject", controlObject);
     tsInstance->registerNative("getControlObjectId", controlObject);
     tsInstance->registerNative("ServerConnection::getControlObject", controlObject);

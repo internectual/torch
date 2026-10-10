@@ -215,6 +215,7 @@ struct DecodedDataBlock {
     // ShapeBaseData::renderWhenDestroyed, explosion, underwaterExplosion,
     // debris (ShapeBase::blowUp).
     bool shapeRenderWhenDestroyed = true;
+    bool shapeFirstPersonOnly = false; // ShapeBaseData::firstPersonOnly
     uint32_t shapeExplosionRef = 0, shapeUnderwaterExplosionRef = 0, shapeDebrisRef = 0;
     std::string cmdCategory;      // ShapeBaseData::cmdCategory
     std::string cmdMiniIconName;  // ShapeBaseData::cmdMiniIconName

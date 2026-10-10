@@ -9,6 +9,7 @@
 #include <string>
 
 class TorqueScript;
+class GameConnection;
 
 class ClientTargetObject : public EngineObject {
 public:
@@ -77,6 +78,9 @@ void update(uint32_t newTime, const std::function<bool(int targetId, float out[3
 namespace ClientTargets {
 // new ClientTarget(-1, targetId, pos) registered in the server connection.
 ClientTargetObject* create(int targetId, const float pos[3]);
+// GameConnection::sendTargetToServer: a SetServerTargetEvent with the
+// target id (-1 for none) and position.
+void sendTargetToServer(GameConnection& connection, int targetId, const float pos[3]);
 // TargetToEvent::process: a task from the server.
 void targetTo(int targetId, const float pos[3], bool assign);
 // RemoveClientTargetTypeEvent / ResetClientTargetsEvent.

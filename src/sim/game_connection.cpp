@@ -2,6 +2,7 @@
 #include "sim/sim_state.h"
 #include "sim/engine_classes.h"
 #include "sim/target_manager.h"
+#include "sim/client_targets.h"
 #include "sim/net_string_table.h"
 #include "sim/net_object.h"
 #include "sim/datablock_pack.h"
@@ -1268,6 +1269,28 @@ void registerGameConnectionNatives(TorqueScript& ts) {
             w.writeRangedU32(slot, 0, ShapeBase::MaxMountedImages);
         };
         c->postEvent(event);
+        return VMValue("");
+    });
+    // GameConnection::getHomingCount: -1 on the connection to the server;
+    // otherwise its homing flag, which only the client's packet reader sets
+    // (so 0 for a server's client connection).
+    ts.registerNative("GameConnection::getHomingCount", [conn](const Args& args) -> VMValue {
+        auto* c = conn(args, 0);
+        return VMValue(c && !c->isServer ? -1 : 0);
+    });
+    // GameConnection::sendTargetToServer(id, pos): id in -1..MaxTargets-1.
+    ts.registerNative("GameConnection::sendTargetToServer", [conn](const Args& args) -> VMValue {
+        auto* c = conn(args, 0);
+        if (!c || args.size() < 3) return VMValue("");
+        const int targetId = std::atoi(args[1].toString().c_str());
+        if (targetId < -1 || targetId >= ServerTargets::MaxTargets) {
+            Console::instance().printf(LogLevel::Error, "GameConnection::sendTargetToServer: invalid target id [%s]",
+                                       args[1].toString().c_str());
+            return VMValue("");
+        }
+        float pos[3] = {0, 0, 0};
+        std::sscanf(args[2].toString().c_str(), "%f %f %f", &pos[0], &pos[1], &pos[2]);
+        ClientTargets::sendTargetToServer(*c, targetId, pos);
         return VMValue("");
     });
     ts.registerNative("GameConnection::setControlCameraFov", [conn](const Args& args) -> VMValue {
