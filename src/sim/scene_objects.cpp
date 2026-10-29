@@ -9,6 +9,8 @@
 #include "sim/engine_crc.h"
 #include "sim/server_container.h"
 #include "sim/datablock_pack.h"
+#include "render/renderer.h"
+#include "game/wind.h"
 #include "script/torquescript.h"
 #include "core/engine.h"
 #include "script/script_engine.h"
@@ -21,6 +23,26 @@
 namespace {
 
 enum { InitMask = 1u << 0 };
+constexpr uint32_t SimpleMessageMask = 1u << 1;
+
+class SimpleNetObjectObject final : public NetObject {
+public:
+    SimpleNetObjectObject() { scopeAlways = true; }
+    const char* netClassName() const override { return "SimpleNetObject"; }
+    void readFields() override { message = Fields::string(script, "message"); }
+    uint32_t packUpdate(GameConnection&, uint32_t mask, TorqueBitWriter& writer) override {
+        if (mask & (InitMask | SimpleMessageMask)) writer.writeString(message);
+        return 0;
+    }
+    void setMessage(const std::string& value) {
+        message = value;
+        if (script) script->fields["message"] = VMValue(value);
+        setMaskBits(SimpleMessageMask);
+    }
+
+private:
+    std::string message;
+};
 
 uint32_t fileCrc(const std::string& path) {
     if (!Engine::instance().filesys) return 0;
@@ -147,15 +169,18 @@ public:
 
     void stormCloudsShow(bool show) {
         stormCloudsOn = show;
+        if (::Sky* sky=renderSky()) sky->cloudLayersVisible=show;
         setMaskBits(StormCloudsOnMask);
     }
     void stormFogShow(bool show) {
         stormFogOn = show;
+        if (::Sky* sky=renderSky()) sky->stormFogShow(show);
         setMaskBits(StormFogOnMask);
     }
     void stormClouds(int32_t state, float time) {
         cloudState = state ? comingIn : goingOut;
         cloudTime = time;
+        if (::Sky* sky=renderSky()) sky->setCloudStorm(state!=0,time,weatherTime());
         setMaskBits(StormCloudMask);
     }
     void stormFog(float percentage, float time) {
@@ -167,6 +192,7 @@ public:
             fogState = fogPercentage > percentage ? goingOut : comingIn;
         }
         fogEndPercentage = percentage;
+        if (::Sky* sky=renderSky()) sky->setStormFog(percentage,time,weatherTime());
         setMaskBits(StormFogMask);
     }
     void stormRealFog(int32_t value, float max, float min, float speed) {
@@ -174,15 +200,25 @@ public:
         realFogMax = max;
         realFogMin = min;
         realFogSpeed = speed;
+        if (::Sky* sky=renderSky()) sky->setRealFog(value,max,min,speed);
         setMaskBits(StormRealFogMask);
     }
     void setWindVelocity(const Point3F& velocity) {
+        if (Engine::instance().hasGame()&&Engine::instance().game().isLiveClient()) return;
         wind = velocity;
         setMaskBits(WindMask);
+        setTorchWindVelocity(Math::torquePointToYUp({velocity.x,velocity.y,velocity.z}));
     }
     Point3F wind{1, 0, 0};
 
 private:
+    ::Sky* renderSky() const {
+        if (!Engine::instance().hasRenderer()) return nullptr;
+        return Engine::instance().renderer().getSky();
+    }
+    double weatherTime() const {
+        return Engine::instance().hasGame()?Engine::instance().game().gameTime():SimState::simTime();
+    }
     static uint32_t currentTimeMS() { return (uint32_t)(SimState::simTime() * 1000.0); }
     bool stormCloudsOn = true, stormFogOn = false;
     int32_t cloudState = isDone;
@@ -239,9 +275,11 @@ public:
     const char* netClassName() const override { return "InteriorInstance"; }
     uint32_t crc = 0;
     bool alarmState = false; // mAlarmState
+    int detailLevel = 0;
     void readFields() override {
         SceneObject::readFields();
         crc = fileCrc("interiors/" + Fields::string(script, "interiorFile"));
+        if (script&&!Fields::present(script,"skinBase")) script->fields["skinBase"]=VMValue("base");
     }
     // InteriorInstance::setAlarmMode: only an interior with alarm lighting.
     void setAlarmMode(bool alarm) {
@@ -253,8 +291,10 @@ public:
     // InteriorInstance::setSkinBase: a new base (compared without case)
     // goes to the clients.
     void setSkinBase(const std::string& base) {
-        if (strcasecmp(Fields::string(script, "skinBase").c_str(), base.c_str()) == 0) return;
+        if (strcasecmp(Fields::string(script, "skinBase","base").c_str(), base.c_str()) == 0) return;
         if (script) script->fields["skinBase"] = VMValue(base);
+        if (Engine::instance().hasGame())
+            Engine::instance().game().world().setMissionObjectSkinBase(script?script->name:std::string(),base);
         setMaskBits(SkinBaseMask);
     }
     // The audioProfile / audioEnvironment datablock, if any.
@@ -652,6 +692,12 @@ void registerSceneObjectNatives(TorqueScript& ts) {
         std::snprintf(buffer, sizeof(buffer), "%f %f %f", w.x, w.y, w.z);
         return VMValue(buffer);
     });
+    ts.registerNative("SimpleNetObject::setMessage", [](const std::vector<VMValue>& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        if (auto* object = EngineObjects::get<SimpleNetObjectObject>(args[0].toString()))
+            object->setMessage(args[1].toString());
+        return VMValue("");
+    });
     ts.registerNative("InteriorInstance::setAlarmMode", [](const std::vector<VMValue>& args) -> VMValue {
         auto* interior = args.empty() ? nullptr : EngineObjects::get<InteriorInstanceObject>(args[0].toString());
         if (interior) interior->setAlarmMode(args.size() > 1 && strcasecmp(args[1].toString().c_str(), "On") == 0);
@@ -668,9 +714,41 @@ void registerSceneObjectNatives(TorqueScript& ts) {
         auto* interior = interiorOf(args);
         return VMValue(interior ? (int)ServerContainer::interiorDetailLevels(interior->script) : 0);
     });
+    ts.registerNative("InteriorInstance::activateLight", [](const std::vector<VMValue>& args) -> VMValue {
+        if (args.size()>1&&Engine::instance().hasGame())
+            Engine::instance().game().world().setMissionObjectInteriorLight(args[0].toString(),args[1].toString(),true);
+        return VMValue("");
+    });
+    ts.registerNative("InteriorInstance::deactivateLight", [](const std::vector<VMValue>& args) -> VMValue {
+        if (args.size()>1&&Engine::instance().hasGame())
+            Engine::instance().game().world().setMissionObjectInteriorLight(args[0].toString(),args[1].toString(),false);
+        return VMValue("");
+    });
+    ts.registerNative("InteriorInstance::setDetailLevel", [interiorOf](const std::vector<VMValue>& args) -> VMValue {
+        auto* interior=interiorOf(args);
+        if (!interior||args.size()<2) return VMValue("");
+        const int level=std::atoi(args[1].toString().c_str());
+        const int count=(int)ServerContainer::interiorDetailLevels(interior->script);
+        if (level<0||level>=count) return VMValue("");
+        interior->detailLevel=level;
+        if (Engine::instance().hasGame())
+            Engine::instance().game().world().setMissionObjectDetailLevel(args[0].toString(),level);
+        return VMValue("");
+    });
+    ts.registerNative("WaterBlock::toggleWireFrame", [](const std::vector<VMValue>& args) -> VMValue {
+        if (!args.empty()&&Engine::instance().hasGame())
+            Engine::instance().game().world().toggleWaterWireframe(args[0].toString());
+        return VMValue("");
+    });
     // InteriorInstance::echoTriggerableLights: the highest detail's
     // triggerable lights (the non-ambient ones, first in the list).
     ts.registerNative("InteriorInstance::echoTriggerableLights", [interiorOf](const std::vector<VMValue>& args) -> VMValue {
+        if (const auto* connection=EngineObjects::get<GameConnection>("ServerConnection");
+            connection&&!connection->isServer) {
+            Console::instance().printf(LogLevel::Warn,
+                "InteriorInstance: client objects may not receive console commands.  Ignored");
+            return VMValue("");
+        }
         auto* interior = interiorOf(args);
         const auto* lights = interior ? ServerContainer::interiorLights(interior->script) : nullptr;
         if (!lights) return VMValue("");
@@ -710,12 +788,21 @@ void registerSceneObjectNatives(TorqueScript& ts) {
                       std::atoi(args[2].toString().c_str()), std::atoi(args[3].toString().c_str()),
                       std::atoi(args[4].toString().c_str()));
         ScriptEngine::instance().setObjectField(area->script, "area", VMValue(buffer));
+        if (Engine::instance().hasGame()) {
+            auto& missionArea=Engine::instance().game().world().missionArea;
+            missionArea.valid=true;
+            missionArea.x=(float)std::atoi(args[1].toString().c_str());
+            missionArea.z=-(float)std::atoi(args[2].toString().c_str());
+            missionArea.width=(float)std::atoi(args[3].toString().c_str());
+            missionArea.height=(float)std::atoi(args[4].toString().c_str());
+        }
         area->setMaskBits(InitMask);
         return VMValue("");
     });
 }
 
 void registerSceneObjectClasses() {
+    EngineObjects::registerClass("SimpleNetObject", [] { return std::make_shared<SimpleNetObjectObject>(); });
     EngineObjects::registerClass("TerrainBlock", [] { return std::make_shared<TerrainBlockObject>(); });
     EngineObjects::registerClass("Sky", [] { return std::make_shared<SkyObject>(); });
     EngineObjects::registerClass("Sun", [] { return std::make_shared<SunObject>(); });

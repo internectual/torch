@@ -771,6 +771,7 @@ void CommanderMap::updateHilight() {
 }
 
 bool CommanderMap::selectControlObject() {
+    if (!Engine::instance().hasGame()) return false;
     DemoParser* parser = connection();
     const int ctrl = game().getControlGhostIndex();
     const GhostEntry* ghost = parser && ctrl >= 0 ? parser->getGhostTracker().getGhost(ctrl) : nullptr;
@@ -1595,6 +1596,7 @@ void CommanderMap::onRightMouseUp(GuiControl& ctl, const GuiEvent& ev) {
 // --- console --------------------------------------------------------------------------------
 
 void registerCommanderNatives(TorqueScript& ts) {
+    registerWorldEditorBehavior();
     GuiBehaviors::registerClass("GuiCommanderMap", [] { return std::make_shared<CommanderMap>(); });
     registerCommanderTreeNatives(ts);
     // The ids the scripts compare type tags with (set by the map's

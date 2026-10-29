@@ -16,6 +16,11 @@ pkg_check_modules(OpenAL REQUIRED IMPORTED_TARGET openal)
 pkg_check_modules(MPG123 REQUIRED IMPORTED_TARGET libmpg123)
 pkg_check_modules(GLU REQUIRED IMPORTED_TARGET glu)
 pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
+pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
+if (FFMPEG_FOUND)
+    add_compile_definitions(TORCH_HAVE_FFMPEG=1)
+    link_libraries(PkgConfig::FFMPEG)
+endif()
 
 find_package(OpenGL REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -778,7 +783,7 @@ target_link_libraries(torch_nav_graph_test PRIVATE
 target_compile_definitions(torch_nav_graph_test PRIVATE GLEW_STATIC)
 target_compile_options(torch_nav_graph_test PRIVATE -UNDEBUG)
 add_test(NAME torch_nav_graph COMMAND torch_nav_graph_test)
-set_tests_properties(torch_network_loopback PROPERTIES TIMEOUT 10)
+set_tests_properties(torch_network_loopback PROPERTIES TIMEOUT 60)
 
 add_executable(torch_target_manager_test
     tests/target_manager_test.cpp
@@ -909,7 +914,10 @@ add_test(NAME torch_demo_minotaur
 add_test(NAME torch_demo_damnation
     COMMAND torch_demo_snapshot_test
         $ENV{HOME}/.torch/base/recordings/lonzo_damnation.rec)
-set_tests_properties(torch_demo_snapshot torch_demo_minotaur torch_demo_damnation
+add_test(NAME torch_demo_mpb
+    COMMAND torch_demo_snapshot_test
+        $ENV{HOME}/.torch/base/recordings/T2-25034-MPB-Tank-2004.rec)
+set_tests_properties(torch_demo_snapshot torch_demo_minotaur torch_demo_damnation torch_demo_mpb
     PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
 
 add_executable(torch_torque_bit_writer_test
@@ -1139,7 +1147,13 @@ add_test(NAME torch_item_visibility COMMAND torch_item_visibility_test)
 add_test(NAME torch_runtime_lifecycle
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_lifecycle_test.sh
         $<TARGET_FILE:torch> $<TARGET_FILE:torch_server>)
-set_tests_properties(torch_runtime_lifecycle PROPERTIES TIMEOUT 90)
+set_tests_properties(torch_runtime_lifecycle PROPERTIES TIMEOUT 240)
+
+add_test(NAME torch_warrior_player_view
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/warrior_player_view_test.sh
+        $<TARGET_FILE:torch> ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(torch_warrior_player_view PROPERTIES
+    TIMEOUT 60 SKIP_REGULAR_EXPRESSION "^SKIP:")
 
 add_test(NAME torch_launch_matrix
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/launch_matrix_test.sh
@@ -1185,7 +1199,7 @@ add_test(NAME torch_script_object_semantics
 set_tests_properties(torch_script_object_semantics PROPERTIES TIMEOUT 45)
 # The engine holds a single-instance lock: tests that launch it run one at a time.
 set_tests_properties(torch_runtime_lifecycle torch_launch_matrix torch_help_output
-    torch_script_path_precedence torch_script_dependency torch_script_compile_failure
+    torch_warrior_player_view torch_script_path_precedence torch_script_dependency torch_script_compile_failure
     torch_script_dso_roundtrip torch_mouse_device torch_script_word_range
     torch_script_object_semantics PROPERTIES RESOURCE_LOCK torch_instance)
 

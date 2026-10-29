@@ -29,6 +29,7 @@ public:
 
     static Engine& instance();
     bool hasGame() const { return g != nullptr; }
+    bool hasPlatform() const { return plat != nullptr; }
     bool hasGuiRenderer() const { return gui != nullptr; }
     bool hasRenderer() const { return ren != nullptr; }
 

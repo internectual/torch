@@ -2,6 +2,8 @@
 #include "render/renderer.h"
 #include <cstdint>
 #include <map>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 // One interior instance's lighting mode and animated lightmaps (t2-mapper
@@ -18,6 +20,7 @@ public:
     // The client side of InteriorInstance::setAlarmMode: ignored for an
     // interior without an alarm state. True when the mode changed.
     bool setAlarm(const DTSShape& shape, bool alarm, double nowSec);
+    bool setLightActive(const DTSShape& shape,const std::string& lightName,bool active,double nowSec);
     bool alarm() const { return clock.alarm; }
     // Relights the current mode's animated lightmaps from the lighting clock,
     // at most once per 66 ms bucket. Call only before a visible draw.
@@ -36,5 +39,7 @@ private:
     std::vector<DIFLightSample> samples;  // per light
     std::vector<int64_t> sampleBuckets;   // per light
     std::vector<uint32_t> sampleVersions; // per light, bumped on change
+    std::unordered_map<uint32_t,bool> lightOverrides;
+    std::unordered_map<uint32_t,double> lightStartedAt;
     std::map<int, Atlas> atlases;         // by difLightingPlanKey
 };

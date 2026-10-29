@@ -19,6 +19,25 @@ inline float dtsThreadTime(float position, float duration, float elapsed,
     return std::clamp(time, 0.0f, duration);
 }
 
+// DTS wheel/steering threads are set by normalized position. Some retail
+// one-shot wheel sequences have zero wall-clock duration but multiple pose
+// frames; preserve their normalized pose domain for node sampling.
+inline float dtsPoseDuration(float duration, bool hasMultipleFrames) {
+    return std::isfinite(duration) && duration > 0.0f ? duration
+        : (hasMultipleFrames ? 1.0f : 0.0f);
+}
+
+inline float dtsKeyframeTime(int frame, int frameCount, float duration) {
+    if (frameCount <= 1) return 0.0f;
+    const float poseDuration=dtsPoseDuration(duration,true);
+    return std::clamp((float)frame/(float)(frameCount-1),0.0f,1.0f)*poseDuration;
+}
+
+inline float dtsPositionTime(float position, float duration, bool hasMultipleFrames) {
+    if (!std::isfinite(position)) position=0.0f;
+    return std::clamp(position,0.0f,1.0f)*dtsPoseDuration(duration,hasMultipleFrames);
+}
+
 struct DTSObjectSample {
     float vis = 1.0f;
     int32_t frameIndex = 0;

@@ -3278,7 +3278,7 @@ size_t TorqueScript::cancelEventsForObject(const std::string& object) {
 }
 bool TorqueScript::isEventPending(int id) const { return impl->scheduler.pending(id); }
 size_t TorqueScript::processScheduledEvents(double now) {
-    return impl->scheduler.advance(now, [this](const ScriptScheduler::Event& event) {
+    const size_t processed=impl->scheduler.advance(now, [this](const ScriptScheduler::Event& event) {
         std::vector<VMValue> args;
         for (const auto& value : event.args) args.emplace_back(value);
         if (event.onObject) {
@@ -3291,6 +3291,8 @@ size_t TorqueScript::processScheduledEvents(double now) {
         if (isFunction(event.command)) callFunction(event.command, args);
         else execute(event.command, "schedule");
     });
+    if (ScriptEngine::exists()) ScriptEngine::instance().processNetworkObjects();
+    return processed;
 }
 void TorqueScript::clearScheduledEvents() { impl->scheduler.clear(); }
 

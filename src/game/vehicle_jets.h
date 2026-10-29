@@ -60,11 +60,13 @@ inline bool backActive(int thrust) { return thrust == ThrustForward; }
 inline bool bottomActive(int thrust, bool jetting) { return jetting && thrust == ThrustDown; }
 
 // Fraction of the frame the contrail emitter receives: none at or below
-// minTrailSpeed, ramping to all of it maneuveringForce/mass above it.
-inline float contrailScale(float forwardSpeed, float minTrailSpeed, float accel) {
+// minTrailSpeed, ramping to full emission at maxForwardSpeed.
+inline float contrailScale(float forwardSpeed, float minTrailSpeed, float maxForwardSpeed) {
     if (!(forwardSpeed > minTrailSpeed)) return 0.0f;
-    if (!(accel > 0.0f)) return 1.0f;
-    return std::min(1.0f, (forwardSpeed - minTrailSpeed) / accel);
+    // FlyingVehicle::updateJet only ramps while speed is strictly below
+    // maxSpeed; at and above it the emitter receives the full frame delta.
+    if (!(forwardSpeed < maxForwardSpeed) || !(maxForwardSpeed > 0.0f)) return 1.0f;
+    return std::max(0.0f, (forwardSpeed - minTrailSpeed) / maxForwardSpeed);
 }
 
 } // namespace VehicleJets

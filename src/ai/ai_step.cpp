@@ -2,6 +2,7 @@
 #include "ai/ai_connection.h"
 #include "ai/ai_task.h"
 #include "sim/containers.h"
+#include "sim/game_base.h"
 #include "sim/nav_graph.h"
 #include "sim/player.h"
 #include "sim/projectile_aim.h"
@@ -267,7 +268,7 @@ AIStepRangeObject::AIStepRangeObject(const std::string& targetObject, const std:
         mLOSMask = TerrainObjectType | InteriorObjectType | (1u << 13) /*StaticShape*/ | ForceFieldObjectType;
     if (!projectile.empty() && strcasecmp(projectile.c_str(), "NoAmmo") != 0)
         mProjectile = ScriptEngine::instance().findObject(projectile.c_str());
-    if (!EngineObjects::get<ShapeBase>(mTargetObject) || !mProjectile) mStatus = Failed;
+    if (!EngineObjects::get<GameBase>(mTargetObject) || !mProjectile) mStatus = Failed;
 }
 
 void AIStepRangeObject::process(AIConnection* client, PlayerObject* player) {
@@ -275,7 +276,7 @@ void AIStepRangeObject::process(AIConnection* client, PlayerObject* player) {
         mStatus = Failed;
         return;
     }
-    auto* target = EngineObjects::get<ShapeBase>(mTargetObject);
+    auto* target = EngineObjects::get<GameBase>(mTargetObject);
     if (!target || !mProjectile) {
         mStatus = Failed;
         return;

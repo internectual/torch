@@ -89,6 +89,10 @@ public:
     void shutdown();
     bool processEvents();
     void swapBuffers();
+    // GuiCanvas::setRenderFront: frames draw to the front buffer and are not
+    // swapped.
+    void setRenderFront(bool front);
+    bool renderFrontEnabled() const { return renderFront; }
     bool isRunning() const;
     bool hasJoystick() const;
 
@@ -128,6 +132,7 @@ private:
     Impl* impl;
     InputState inputState;
     bool running = false;
+    bool renderFront = false;
     bool mouseEnabled = true;
     bool mouseWanted = true, softwareCursor = false;
 };

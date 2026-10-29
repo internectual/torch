@@ -39,6 +39,25 @@ inline bool guiPhysicalToLogical(const GuiViewport& viewport,
            logicalY >= 0.0f && logicalY < viewport.logicalHeight;
 }
 
+inline bool guiLogicalToPhysical(const GuiViewport& viewport,
+                                 float logicalX, float logicalY,
+                                 float& physicalX, float& physicalY) {
+    if (viewport.scale <= 0.0f || logicalX < 0.0f || logicalY < 0.0f ||
+        logicalX >= viewport.logicalWidth || logicalY >= viewport.logicalHeight)
+        return false;
+    physicalX = viewport.x + logicalX * viewport.scale;
+    physicalY = viewport.y + logicalY * viewport.scale;
+    return true;
+}
+
+// GuiBitmapCtrl::setValue recenters the bitmap in its 256-unit scrolling
+// window, then wraps offsets into that range.
+inline int guiBitmapStartOffset(int value, int bitmapExtent) {
+    if (bitmapExtent > 0) value += bitmapExtent / 2;
+    value %= 256;
+    return value < 0 ? value + 256 : value;
+}
+
 // A logical-unit rect (top-left origin) as a glScissor box in drawable pixels
 // (bottom-left origin) inside the viewport.
 inline void guiLogicalToScissor(const GuiViewport& viewport, int drawableHeight,

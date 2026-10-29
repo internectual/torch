@@ -116,7 +116,8 @@ private:
 };
 
 // GrenadeProjectile (projGrenade.cc, retail): ballistic flight under
-// gravity x gravityMod, bouncing until armed; FlareProjectile shares it.
+// datablock and PhysicalZone gravity/force, bouncing until armed;
+// FlareProjectile shares it.
 class GrenadeProjectileObject : public ProjectileObject {
 public:
     enum GPUpdateMasks : uint32_t { BounceMask = GameBase::NextFreeMask, ExplosionMask = GameBase::NextFreeMask << 1 };

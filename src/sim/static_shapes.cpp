@@ -12,6 +12,7 @@
 #include "sim/vehicle.h"
 #include "core/console.h"
 #include "core/engine.h"
+#include "game/item_physics.h"
 #include "game/player_prediction.h"
 #include "render/dts_loader.h"
 #include "ai/graph_math.h"
@@ -791,6 +792,11 @@ void ItemObject::setVelocity(const float v[3]) {
     atRestCounter = 0;
 }
 
+void ItemObject::setVelocity(const Point3F& v) {
+    const float velocity[3] = {v.x, v.y, v.z};
+    setVelocity(velocity);
+}
+
 // Item::processTick, server side.
 void ItemObject::processMove(const ClientMoveIn* move) {
     ShapeBase::processMove(move);
@@ -807,28 +813,30 @@ void ItemObject::processMove(const ClientMoveIn* move) {
 }
 
 void ItemObject::updateVelocity(float dt) {
-    const float gravityMod = dataFloat("gravityMod", 1.0f);
-    velocity[2] += SimState::server().gravity * gravityMod * dt;
-    const float maxVelocity = dataFloat("maxVelocity", -1.0f);
-    const float len = std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]);
-    if (maxVelocity > 0 && len > maxVelocity * 1.05f) {
-        const float k = (1.0f - maxVelocity / len) * 0.1f;
-        for (float& v : velocity) v -= v * k;
-    }
-    // Container buoyancy & drag
-    velocity[2] -= buoyancy * (SimState::server().gravity * gravityMod * this->gravityMod) * dt;
-    for (float& v : velocity) v -= v * drag * dt;
+    ItemPhysics::Params params;
+    params.gravityMod = dataFloat("gravityMod", 1.0f) * this->gravityMod;
+    params.maxVelocity = dataFloat("maxVelocity", -1.0f);
+    params.mass = effectiveMass;
+    params.buoyancy = buoyancy;
+    params.drag = drag;
+    params.appliedForce = Math::torquePointToYUp(appliedForce);
+    Point3F current = Math::torquePointToYUp({velocity[0],velocity[1],velocity[2]});
+    ItemPhysics::updateVelocity(current, params, SimState::server().gravity, dt);
+    velocity[0] = current.x; velocity[1] = -current.z; velocity[2] = current.y;
 }
 
 // Item::updatePos. The engine casts from the box top centre (start) to the
 // box bottom centre (end) for contact, then sweeps the box against the
-// working set; APPROXIMATION: the sweep is a ray through the box centre.
+// working set. Sample box faces and corners along the movement segment.
 void ItemObject::updatePos(float dt) {
     float pos[3] = {transform[3], transform[7], transform[11]};
     float lo[3], hi[3];
     worldBox(lo, hi);
     const float top = hi[2] - pos[2], bottom = lo[2] - pos[2], mid = (top + bottom) * 0.5f;
     const float cx = (lo[0] + hi[0]) * 0.5f - pos[0], cy = (lo[1] + hi[1]) * 0.5f - pos[1];
+    const Point3F boxCenter{cx, cy, mid};
+    const Point3F boxHalfExtents{(hi[0] - lo[0]) * 0.5f, (hi[1] - lo[1]) * 0.5f,
+                                 (hi[2] - lo[2]) * 0.5f};
     const float friction = dataFloat("friction", 0.0f), elasticity = dataFloat("elasticity", 0.0f);
     const bool sticky = dataBool("sticky", false);
     bool contact = false, stickyNotify = false;
@@ -866,15 +874,19 @@ void ItemObject::updatePos(float dt) {
         int count = 0;
         for (; count < 3; ++count) {
             const float end[3] = {pos[0] + velocity[0] * time, pos[1] + velocity[1] * time, pos[2] + velocity[2] * time};
-            if (!Nav::castRay({pos[0] + cx, pos[1] + cy, pos[2] + mid}, {end[0] + cx, end[1] + cy, end[2] + mid},
-                              0xFFFFFFFFu, hit)) {
+            const Point3F startOrigin{pos[0],pos[1],pos[2]}, endOrigin{end[0],end[1],end[2]};
+            Point3F sampleOffset{};
+            float hitFraction=1.0f;
+            const auto cast=[&](const Point3F& a,const Point3F& b,Nav::RayHit& result) {
+                return Nav::castRay({a.x,a.y,a.z},{b.x,b.y,b.z},0xFFFFFFFFu,result);
+            };
+            if (!ItemPhysics::castBoxSweep(startOrigin,endOrigin,boxCenter,boxHalfExtents,
+                                            cast,hit,sampleOffset,hitFraction)) {
                 for (int i = 0; i < 3; ++i) pos[i] = end[i];
                 break;
             }
             // To the collision point, less a margin.
-            const float dx = hit.point.x - (pos[0] + cx), dy = hit.point.y - (pos[1] + cy), dz = hit.point.z - (pos[2] + mid);
-            const float travel = std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]) * time;
-            const float t = travel > 0 ? std::max(0.0f, std::sqrt(dx * dx + dy * dy + dz * dz) / travel - 0.01f) : 0.0f;
+            const float t = std::max(0.0f, hitFraction - 0.01f);
             for (int i = 0; i < 3; ++i) pos[i] += velocity[i] * time * t;
             time -= time * t;
             if (respond(hit)) break;
@@ -1028,14 +1040,14 @@ void registerStaticShapeNatives(TorqueScript& ts) {
         auto* beacon = args.empty() ? nullptr : EngineObjects::get<BeaconObject>(args[0].toString());
         const std::string type = args.size() > 1 ? args[1].toString() : std::string();
         for (int i = 0; i < 3; ++i)
-            if (strcasecmp(type.c_str(), beaconTypes[i]) == 0) {
+            if (type == beaconTypes[i]) {
                 if (beacon) {
                     beacon->beaconType = i;
                     beacon->setMaskBits(BeaconObject::BeaconMask);
                 }
                 return VMValue("");
             }
-        Console::instance().printf(LogLevel::Error, "BeaconObject::cGetBeaconType: invalid beacon type [%s]", type.c_str());
+        Console::instance().printf(LogLevel::Error, "BeaconObject::cSetBeaconType: invalid beacon type [%s]", type.c_str());
         return VMValue("");
     });
     ts.registerNative("BeaconObject::getBeaconType", [](const std::vector<VMValue>& args) -> VMValue {
@@ -1066,7 +1078,8 @@ void registerStaticShapeNatives(TorqueScript& ts) {
         const float mass = i->dataFloat("mass", 1.0f);
         if (mass > 0) for (float& c : v) c /= mass;
         i->setVelocity(v);
-        return VMValue("");
+        i->setControlDirty();
+        return VMValue(1);
     });
     ts.registerNative("Item::setVelocity", [item, vec](const Args& args) -> VMValue {
         auto* i = item(args);
@@ -1074,6 +1087,7 @@ void registerStaticShapeNatives(TorqueScript& ts) {
         float v[3];
         vec(args[1], v);
         i->setVelocity(v);
+        i->setControlDirty();
         return VMValue(1);
     });
     ts.registerNative("Item::getVelocity", [item, fmt](const Args& args) -> VMValue {
@@ -1110,7 +1124,10 @@ void registerStaticShapeNatives(TorqueScript& ts) {
     });
     ts.registerNative("StaticShape::setPoweredState", [](const Args& args) -> VMValue {
         if (auto* s = args.empty() ? nullptr : EngineObjects::get<StaticShapeObject>(args[0].toString()))
-            if (args.size() > 1) s->powered = args[1].toBool();
+            if (args.size() > 1) {
+                s->powered = args[1].toBool();
+                s->setMaskBits(StaticShapeObject::PoweredMask);
+            }
         return VMValue("");
     });
     ts.registerNative("StaticShape::getPoweredState", [](const Args& args) -> VMValue {

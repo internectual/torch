@@ -7,6 +7,7 @@
 #include "ai/graph.h"
 #include "core/console.h"
 #include "core/engine.h"
+#include "core/timer.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "sim/containers.h"
@@ -14,9 +15,13 @@
 #include "sim/nav_graph.h"
 #include "sim/server_container.h"
 #include "sim/sim_state.h"
+#include "sim/torque_math.h"
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <queue>
 #include <strings.h>
+#include <unordered_set>
 
 using namespace NavMath;
 
@@ -24,6 +29,32 @@ NavigationGraph* gNavGraph = nullptr;
 int32_t NavigationGraph::mIncarnation = 0;
 int32_t NavigationGraph::sTotalEdgeCount = 0;
 uint32_t NavigationGraph::sLoadMemUsed = 0;
+
+static NavigationGraphDebugFilter sNavigationGraphDebugFilter;
+
+const NavigationGraphDebugFilter& navigationGraphDebugFilter() {
+    return sNavigationGraphDebugFilter;
+}
+
+void setNavigationGraphDebugFilter(const NavigationGraphDebugFilter& filter) {
+    sNavigationGraphDebugFilter = filter;
+}
+
+bool NavigationGraphDebugFilter::contains(const Point3F& point) const {
+    if (!active) return true;
+    const float dx = point.x - center.x, dy = point.y - center.y, dz = point.z - center.z;
+    return dx * dx + dy * dy + dz * dz <= radius * radius;
+}
+
+bool NavigationGraphDebugFilter::containsBridge(const Point3F& from, const Point3F& to) const {
+    if (!active || !haveEndpointFocus) return true;
+    auto inBox = [&](const Point3F& point, const Point3F& focus) {
+        return std::fabs(point.x - focus.x) <= endpointXY &&
+               std::fabs(point.y - focus.y) <= endpointXY &&
+               std::fabs(point.z - focus.z) <= endpointZ;
+    };
+    return inBox(from, endpointA) && inBox(to, endpointB);
+}
 
 namespace {
 
@@ -472,7 +503,37 @@ bool NavigationGraph::load(const std::vector<uint8_t>& bytes, bool isSpawn) {
             Ok = false;
         }
     }
+    mSourceHaveVolumes = mNodeVolumes.size() == mNodeInfoList.size() && !mNodeVolumes.empty();
     return Ok;
+}
+
+bool NavigationGraph::serializeGraph(std::vector<uint8_t>& bytes, bool spawnGraph) const {
+    if (mRuntimeGraphFiltered && mBridgeListMatchesRuntimeGraph) return false;
+    GraphWriter stream;
+    const int32_t version = sVersion;
+    const int32_t reserved = 0;
+    if (!stream.write(version) || !stream.write(reserved) || !stream.write(reserved) ||
+        !stream.write(reserved) || !stream.write(reserved)) return false;
+
+    SpawnLocations spawns;
+    if (spawnGraph) spawns = mSpawnList;
+    if (!spawns.write(stream)) return false;
+    if (!spawnGraph) {
+        if (!writeVector1(stream, mEdgeInfoList, [](GraphWriter& writer, const GraphEdgeInfo& edge) {
+                return edge.write(writer);
+            }) ||
+            !writeVector1(stream, mNodeInfoList, [](GraphWriter& writer, const IndoorNodeInfo& node) {
+                return node.write(writer);
+            }) || !mNodeVolumes.write(stream) || !mTerrainInfo.write(stream) || !mBridgeList.write(stream))
+            return false;
+        // PathXRefTable has been dropped by the engine; retain its serialized
+        // empty-vector slot so the following LOS hash table remains aligned.
+        const int32_t emptyPathXRefCount = 0;
+        if (!stream.write(emptyPathXRefCount) || !mLOSHashTable.valid(numNodes()) ||
+            !mLOSHashTable.write(stream)) return false;
+    }
+    bytes = stream.take();
+    return true;
 }
 
 //-------------------------------------------------------------------------------------
@@ -485,22 +546,25 @@ class UnrollOutdoorList : public GridVisitor {
 protected:
     const GraphNodeList& mGrid;
     GraphNodeList& mListOut;
+    const NavigationGraphDebugFilter& mDebugFilter;
     int32_t getIndex(const GridArea& area) const { return mArea.getIndex(area.point); }
 
 public:
-    UnrollOutdoorList(const GridArea& world, const GraphNodeList& grid, GraphNodeList& list)
-        : GridVisitor(world), mGrid(grid), mListOut(list) {}
+    UnrollOutdoorList(const GridArea& world, const GraphNodeList& grid, GraphNodeList& list,
+                      const NavigationGraphDebugFilter& debugFilter)
+        : GridVisitor(world), mGrid(grid), mListOut(list), mDebugFilter(debugFilter) {}
     bool beforeDivide(const GridArea& R, int32_t level) override {
         if (GraphNode* node = mGrid[(size_t)getIndex(R)]) {
             if (node->getLevel() == level) {
-                mListOut.push_back(node);
+                if (mDebugFilter.contains(node->location())) mListOut.push_back(node);
                 return false;                             // stop the sub-divide
             }
         }
         return true;                                      // recurse further
     }
     bool atLevelZero(const GridArea& R) override {
-        if (GraphNode* node = mGrid[(size_t)getIndex(R)]) mListOut.push_back(node);
+        if (GraphNode* node = mGrid[(size_t)getIndex(R)];
+            node && mDebugFilter.contains(node->location())) mListOut.push_back(node);
         return true;
     }
 };
@@ -654,8 +718,14 @@ int32_t NavigationGraph::setupOutdoorNodes(const GridArea& area_in, const Consol
     }
 
     // The unroll loop to put into the node list proper.
-    UnrollOutdoorList listUnroller(area_in, grid_out, list_out);
+    const auto& debugFilter = navigationGraphDebugFilter();
+    UnrollOutdoorList listUnroller(area_in, grid_out, list_out, debugFilter);
     listUnroller.traverse();
+    if (debugFilter.active) {
+        const std::unordered_set<GraphNode*> selected(list_out.begin(), list_out.end());
+        for (GraphNode*& node : grid_out)
+            if (node && !selected.contains(node)) node = nullptr;
+    }
 
     // Larger squares come first in the list.
     for (size_t i = 0; i < list_out.size(); i++) static_cast<OutdoorNode*>(list_out[i])->mIndex = (int16_t)i;
@@ -678,14 +748,51 @@ void NavigationGraph::makeRunTimeNodes() {
     // Makes the outdoor grid and starts the node list-
     if (haveTerrain()) mNumOutdoor = setupOutdoorNodes(worldArea, mTerrainInfo.consolidated, mNodeGrid, mNodeList);
 
-    mIndoorNodes.assign(mNodeInfoList.size(), InteriorNode());
-
     // Hooks up the edges. (The engine walks the grid even without a terrain,
     // reading an empty grid; that case hooks nothing here.)
     if (haveTerrain()) hookingVisitor.traverse();
 
-    // The interior nodes; the last param gives the starting index-
-    initInteriorNodes(mEdgeInfoList, mNodeInfoList, (int32_t)mNodeList.size());
+    // The interior nodes; graph debug focus keeps the authored data intact and
+    // builds a temporary, consistently reindexed view for this runtime graph.
+    const auto& debugFilter = navigationGraphDebugFilter();
+    const NodeInfoList* runtimeNodes = &mNodeInfoList;
+    const EdgeInfoList* runtimeEdges = &mEdgeInfoList;
+    const GraphVolumeList* runtimeVolumes = &mNodeVolumes;
+    NodeInfoList focusedNodes;
+    EdgeInfoList focusedEdges;
+    GraphVolumeList focusedVolumes;
+    if (debugFilter.active) {
+        std::vector<int32_t> remap(mNodeInfoList.size(), -1);
+        focusedNodes.reserve(mNodeInfoList.size());
+        const bool haveSourceVolumes = mNodeVolumes.size() == mNodeInfoList.size();
+        if (haveSourceVolumes) focusedVolumes.mPlanes = mNodeVolumes.mPlanes;
+        for (size_t i = 0; i < mNodeInfoList.size(); ++i) {
+            if (!debugFilter.contains(mNodeInfoList[i].pos)) continue;
+            remap[i] = (int32_t)focusedNodes.size();
+            focusedNodes.push_back(mNodeInfoList[i]);
+            if (haveSourceVolumes) focusedVolumes.push_back(mNodeVolumes[i]);
+        }
+        focusedEdges.reserve(mEdgeInfoList.size());
+        for (GraphEdgeInfo edge : mEdgeInfoList) {
+            const int32_t a = edge.to[0].dest, b = edge.to[1].dest;
+            if (a < 0 || b < 0 || a >= (int32_t)remap.size() || b >= (int32_t)remap.size() ||
+                remap[(size_t)a] < 0 || remap[(size_t)b] < 0) continue;
+            edge.to[0].dest = remap[(size_t)a];
+            edge.to[1].dest = remap[(size_t)b];
+            focusedEdges.push_back(edge);
+        }
+        runtimeNodes = &focusedNodes;
+        runtimeEdges = &focusedEdges;
+        runtimeVolumes = &focusedVolumes;
+    }
+    mRuntimeGraphFiltered = debugFilter.active;
+    if (mRuntimeGraphFiltered) mRuntimeNodeVolumes = *runtimeVolumes;
+    else {
+        mRuntimeNodeVolumes.clear();
+        mRuntimeNodeVolumes.mPlanes.clear();
+    }
+    mIndoorNodes.assign(runtimeNodes->size(), InteriorNode());
+    initInteriorNodes(*runtimeEdges, *runtimeNodes, *runtimeVolumes, (int32_t)mNodeList.size());
     mNumIndoor = (int32_t)mIndoorNodes.size();
     for (InteriorNode& in : mIndoorNodes) mNodeList.push_back(&in);
 
@@ -801,9 +908,10 @@ void GraphBoundary::setItUp(int32_t nodeIndex, const NodeInfoList& nodes, const 
     seekPt = mid - (normal * distIn);
 }
 
-bool NavigationGraph::initInteriorNodes(const EdgeInfoList& edges, const NodeInfoList& nodes, int32_t startIndex) {
+bool NavigationGraph::initInteriorNodes(const EdgeInfoList& edges, const NodeInfoList& nodes,
+                                        const GraphVolumeList& volumes, int32_t startIndex) {
     mBoundaries.clear();
-    mHaveVolumes = (mNodeVolumes.size() == nodes.size());
+    mHaveVolumes = (volumes.size() == nodes.size());
 
     std::vector<Point3F> utilityBuffer;
     for (size_t i = 0; i < nodes.size(); i++) {
@@ -811,12 +919,12 @@ bool NavigationGraph::initInteriorNodes(const EdgeInfoList& edges, const NodeInf
         float minDim = 1.0f;
         const float area = 1.0f;
         if (mHaveVolumes) {
-            const PlaneF floor = mNodeVolumes.floorPlane((int32_t)i);
+            const PlaneF floor = volumes.floorPlane((int32_t)i);
             if (floor.z != 0)
                 normal = {-floor.x, -floor.y, -floor.z};
             else
                 warning("Graph needs regeneration (missing floor plane)");
-            minDim = mNodeVolumes.getMinExt((int32_t)i, utilityBuffer);
+            minDim = volumes.getMinExt((int32_t)i, utilityBuffer);
         }
         mIndoorNodes[i].init(nodes[i], startIndex + (int32_t)i, normal);
         mIndoorNodes[i].setDims(minDim, area);
@@ -832,7 +940,7 @@ bool NavigationGraph::initInteriorNodes(const EdgeInfoList& edges, const NodeInf
             if (mHaveVolumes) {
                 edge.mBorder = (int16_t)mBoundaries.size();
                 GraphBoundary boundary(E);
-                boundary.setItUp(srcIndex, nodes, mNodeVolumes);
+                boundary.setItUp(srcIndex, nodes, volumes);
                 mBoundaries.push_back(boundary);
             }
         }
@@ -883,6 +991,403 @@ int32_t NavigationGraph::markIslands() {
         }
     }
     return (int32_t)mIslandPtrs.size();
+}
+
+int32_t NavigationGraph::cullIslands() {
+    if (mRuntimeGraphFiltered) {
+        Console::instance().printf(LogLevel::Warn,
+            "cullIslands: cannot rewrite source graph data while a genDebug focus is active");
+        return 0;
+    }
+    const int32_t originalCount = (int32_t)mNonTransient.size();
+    std::vector<uint8_t> remove(mNodeInfoList.size(), 0);
+    int32_t culledCount = 0;
+    for (int32_t i = 0; i < mNumIndoor && i < (int32_t)mNodeInfoList.size(); ++i) {
+        const int32_t runtimeIndex = mNumOutdoor + i;
+        if (runtimeIndex < (int32_t)mNonTransient.size()) {
+            GraphNode* node = mNonTransient[(size_t)runtimeIndex];
+            if (node && node->indoor() && node->island() != mLargestIsland) {
+                remove[(size_t)i] = 1;
+                ++culledCount;
+            }
+        }
+    }
+    if (!culledCount) return 0;
+
+    std::vector<int32_t> remap(mNodeInfoList.size(), -1);
+    NodeInfoList nodes;
+    GraphVolumeList volumes;
+    volumes.mPlanes = mNodeVolumes.mPlanes;
+    nodes.reserve(mNodeInfoList.size() - (size_t)culledCount);
+    volumes.reserve(mNodeVolumes.size());
+    for (size_t i = 0; i < mNodeInfoList.size(); ++i) {
+        if (remove[i]) continue;
+        remap[i] = (int32_t)nodes.size();
+        nodes.push_back(mNodeInfoList[i]);
+        if (mSourceHaveVolumes && i < mNodeVolumes.size()) volumes.push_back(mNodeVolumes[i]);
+    }
+
+    EdgeInfoList edges;
+    edges.reserve(mEdgeInfoList.size());
+    for (GraphEdgeInfo edge : mEdgeInfoList) {
+        const int32_t a = edge.to[0].dest, b = edge.to[1].dest;
+        if (a < 0 || b < 0 || a >= (int32_t)remap.size() || b >= (int32_t)remap.size() ||
+            remap[(size_t)a] < 0 || remap[(size_t)b] < 0) continue;
+        edge.to[0].dest = remap[(size_t)a];
+        edge.to[1].dest = remap[(size_t)b];
+        edges.push_back(edge);
+    }
+
+    BridgeDataList bridges;
+    bridges.reserve(mBridgeList.size());
+    for (GraphBridgeData bridge : mBridgeList) {
+        bool keep = true;
+        for (int endpoint = 0; endpoint < 2; ++endpoint) {
+            const int32_t index = bridge.nodes[endpoint];
+            if (index < mNumOutdoor) continue;
+            const int32_t local = index - mNumOutdoor;
+            if (local < 0 || local >= (int32_t)remap.size() || remap[(size_t)local] < 0) {
+                keep = false;
+                break;
+            }
+            bridge.nodes[endpoint] = (uint16_t)(mNumOutdoor + remap[(size_t)local]);
+        }
+        if (keep) bridges.push_back(bridge);
+    }
+    bridges.rebuildCounts();
+
+    mNodeInfoList = std::move(nodes);
+    mEdgeInfoList = std::move(edges);
+    if (mSourceHaveVolumes) mNodeVolumes = std::move(volumes);
+    mSourceHaveVolumes = mNodeVolumes.size() == mNodeInfoList.size() && !mNodeVolumes.empty();
+    mBridgeList = std::move(bridges);
+    mNumIndoor = (int32_t)mNodeInfoList.size();
+    Console::instance().printf(LogLevel::Info, "Original count was %d nodes", originalCount);
+    Console::instance().printf(LogLevel::Info, "%d nodes were culled", culledCount);
+    return culledCount;
+}
+
+namespace {
+
+class GraphBridgeBuilder final : public GraphSearch {
+    struct Candidate { GraphNode* node = nullptr; float score = 0.0f; };
+    NavigationGraph& graph;
+    const GraphNodeList& nodes;
+    BridgeDataList& bridges;
+    std::vector<uint8_t> sameIsland;
+    std::vector<Candidate> candidates;
+    GraphNode* current = nullptr;
+    Point3F start{};
+    int32_t sameIslandCount = 0;
+    bool fromOutdoor = false;
+    bool spawnGraph = false;
+    bool heedUsefulSeeds = false;
+    float ratios[2] = {2.2f, 1.6f};
+    static constexpr float SlightlyOffFloor = 0.157f;
+    static constexpr float MaxWalkableXY = 20.0f;
+    static constexpr float MaxHopOverXY = 37.0f;
+    static constexpr float MinXY = 2.0f;
+    static constexpr float JumpAngleDot = 0.707f;
+    static constexpr float MaxNavLateral = 60.0f;
+    static constexpr float MaxIslandLateral = 120.0f;
+    static constexpr float MaxSpawnLateral = 100.0f;
+    static constexpr float GraphJetBridgeXY = 1.7f;
+    static constexpr float MinLateral = 12.0f;
+    static constexpr int FanCount = 10;
+
+    static float distance2(const Point3F& a, const Point3F& b) {
+        const float x=a.x-b.x, y=a.y-b.y, z=a.z-b.z;
+        return x*x+y*y+z*z;
+    }
+    static Point3F add(const Point3F& a, const Point3F& b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
+    static Point3F sub(const Point3F& a, const Point3F& b) { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
+    static Point3F mul(const Point3F& a, float k) { return {a.x*k,a.y*k,a.z*k}; }
+    static bool canBridgeDirect(const Point3F& a, const Point3F& b, bool bothOutdoor, bool spawn) {
+        float maxLateral=spawn?MaxSpawnLateral:bothOutdoor?MaxIslandLateral:MaxNavLateral;
+        if (!spawn) maxLateral=std::max(MinLateral,maxLateral-std::abs(a.z-b.z));
+        const float x=a.x-b.x,y=a.y-b.y;
+        return x*x+y*y<maxLateral*maxLateral;
+    }
+    bool heed(const GraphNode* a, const GraphNode* b) const {
+        if (heedUsefulSeeds) {
+            if (!a->usefulSeed() && !b->usefulSeed()) return false;
+            return !a->uselessSeed() && !b->uselessSeed();
+        }
+        return !a->potentialSeed() && !b->potentialSeed();
+    }
+    bool tryBridge(const GraphNode* from, const GraphNode* to, float heuristic) {
+        if (!heed(from,to) || from->liquidZone() || to->liquidZone()) return false;
+        const int32_t fromIndex=from->getIndex(), toIndex=to->getIndex();
+        Point3F fromLoc=from->location(), toLoc=to->location();
+        const auto& debugFilter = navigationGraphDebugFilter();
+        if (!debugFilter.contains(fromLoc) || !debugFilter.contains(toLoc) ||
+            !debugFilter.containsBridge(fromLoc, toLoc)) return false;
+        const bool onePortal=from->belowPortal()!=to->belowPortal();
+        fromLoc.z+=SlightlyOffFloor; toLoc.z+=SlightlyOffFloor;
+        const bool bothOutdoor=from->outdoor()&&to->outdoor();
+        if (from->neighbors(to) || fromLoc.z>toLoc.z || (fromLoc.z==toLoc.z&&fromIndex>toIndex) ||
+            !canBridgeDirect(fromLoc,toLoc,bothOutdoor,spawnGraph)) return false;
+
+        Point3F low=fromLoc, high=toLoc, mid=fromLoc;
+        mid.z=high.z;
+        const float zDist=high.z-low.z;
+        const float dx=toLoc.x-fromLoc.x,dy=toLoc.y-fromLoc.y;
+        const float xyDist=std::sqrt(dx*dx+dy*dy);
+        const float xyDistSq=dx*dx+dy*dy;
+        Loser los(SimContainer::InteriorObjectType|SimContainer::StaticShapeObjectType|
+                  SimContainer::StaticObjectType|SimContainer::WaterObjectType|SimContainer::TerrainObjectType,true);
+        if (xyDistSq<=0.0001f) return false;
+        bool canCheckJet=!(from->inventory()||to->inventory()||xyDistSq<MinXY*MinXY);
+        if (canCheckJet && (from->getNormal().z<JumpAngleDot||to->getNormal().z<JumpAngleDot)) canCheckJet=false;
+        const bool checkLandRoom=zDist>1.0f&&to->indoor();
+        const Point3F aboveVec{0,0,2};
+        Point3F aboveM=add(mid,aboveVec), aboveH=add(high,aboveVec);
+        Point3F across=sub(high,mid);
+        const float acrossLength=std::sqrt(distance2(high,mid));
+        if (acrossLength>1e-9f) across=mul(across,1.0f/acrossLength);
+        Point3F clearPt=add(mid,mul(across,onePortal?1.0f:1.3f));
+        Point3F landRoom=sub(high,mul(across,onePortal?0.2f:0.4f));
+        if (canCheckJet) {
+            const Point3F backup=mul(across,0.8f);
+            low=sub(low,backup); low.z+=std::min(2.0f,zDist);
+            mid=sub(mid,backup); aboveM=sub(aboveM,backup);
+        }
+        const bool walkOff=los.haveLOS(mid,high);
+        bool hopOver=false; float wall=0;
+        if (!walkOff&&xyDist<MaxHopOverXY&&los.findHopLine(mid,high,2.0f,wall)) {
+            hopOver=true; mid.z+=wall; high.z+=wall; aboveM.z+=wall; aboveH.z+=wall;
+        }
+        if (!(walkOff||hopOver) || !los.haveLOS(high,aboveH) || !los.haveLOS(low,aboveM) ||
+            !los.haveLOS(aboveM,aboveH)) return false;
+
+        bool walkable=false,gapWalk=false,direct=false;
+        if (!from->outdoor()||!to->outdoor()) {
+            direct=los.haveLOS(low,high);
+            if (direct) gapWalk=los.walkOverGaps(low,high,0.8f);
+            else if (zDist<gNavGlobs.mStepHeight) gapWalk=los.walkOverGaps(mid,high,0.8f);
+            if (walkOff&&(from->island()!=to->island()||heuristic>3.7f)) walkable=los.walkOverBumps(aboveM,aboveH);
+        }
+        bool makeBridge=false;
+        if (walkable||canCheckJet) {
+            Point3F fan{-across.y,across.x,0};
+            const float fanLength=std::sqrt(fan.x*fan.x+fan.y*fan.y);
+            if (fanLength>1e-8f) fan=mul(fan,0.1f/fanLength);
+            const bool ignoreWide=zDist<1.4f;
+            Point3F aboveL{low.x,low.y,low.z+1.3f}, belowC{clearPt.x,clearPt.y,low.z+1.3f};
+            if (los.fannedLOS1(high,aboveH,fan,FanCount) && los.fannedLOS1(high,mid,fan,FanCount) &&
+                los.fannedLOS1(low,aboveM,fan,FanCount) && los.fannedLOS2(aboveM,aboveH,fan,FanCount) &&
+                (ignoreWide||los.fannedLOS2(aboveL,aboveM,fan,FanCount))) {
+                if (gapWalk) {
+                    if (direct) gapWalk=los.fannedLOS1(low,high,fan,FanCount);
+                    if (gapWalk) walkable=true;
+                } else if (walkable) walkable=los.fannedBumpWalk(aboveM,aboveH,fan,FanCount);
+                if (walkable) makeBridge=xyDist<MaxWalkableXY;
+                else if (canCheckJet&&xyDist>GraphJetBridgeXY) {
+                    if ((!checkLandRoom||!los.haveLOS(low,landRoom)) && los.haveLOS(low,clearPt) &&
+                        los.fannedLOS1(low,clearPt,fan,FanCount) &&
+                        (ignoreWide||los.fannedLOS2(belowC,clearPt,fan,FanCount))) {
+                        const float jumpAdd=onePortal&&xyDist<10.0f?0.6f:gNavGlobs.mJumpAdd;
+                        aboveM.z+=los.heightUp(aboveM,jumpAdd)-0.1f;
+                        aboveH.z+=los.heightUp(aboveH,jumpAdd)-0.1f;
+                        makeBridge=los.fannedLOS2(aboveM,aboveH,fan,FanCount);
+                    }
+                    if (los.mHitForceField) makeBridge=false;
+                }
+            }
+        }
+        if (!makeBridge) return false;
+        GraphBridgeData bridge((uint16_t)fromIndex,(uint16_t)toIndex);
+        if (walkable) bridge.setWalkable();
+        if (hopOver) bridge.setHop(wall);
+        bridges.push_back(bridge);
+        return true;
+    }
+
+    void checkOutdoor(const GraphNode* from, const GraphNode* to) {
+        constexpr float stepDistance=0.3f;
+        const Point3F a=from->location(), b=to->location();
+        Point3F across{b.x-a.x,b.y-a.y,0};
+        const float distance=std::sqrt(across.x*across.x+across.y*across.y);
+        if (distance<=1e-6f) return;
+        Point3F side{across.y,-across.x,0};
+        side=mul(side,0.8f/std::sqrt(side.x*side.x+side.y*side.y));
+        const int steps=(int)(distance/stepDistance+1.0f);
+        across=mul(across,1.0f/(float)steps);
+        const float maxZ=std::max(a.z,b.z);
+        Point3F line{a.x-side.x,a.y-side.y,maxZ};
+        float height=0,previous=0,highest=-1e12f;
+        bool removeEdge=false,walkable=true;
+        for (float lateral=0;lateral<2.1f&&!removeEdge;lateral+=1.0f) {
+            Point3F point=add(line,mul(side,lateral));
+            if (graph.terrainHeight(point,&height)) highest=std::max(previous=height,highest);
+            else removeEdge=true;
+            for (int i=0;i<=steps&&!removeEdge;++i) {
+                Point3F normal{};
+                if (graph.terrainHeight(point,&height,&normal)) {
+                    if (normal.z<gNavGlobs.mWalkableDot&&height>previous) walkable=false;
+                    highest=std::max(previous=height,highest);
+                } else removeEdge=true;
+                point=add(point,across);
+            }
+        }
+        if (walkable&&!removeEdge) return;
+        GraphBridgeData replacement((uint16_t)from->getIndex(),(uint16_t)to->getIndex());
+        replacement.setReplacement();
+        if (!removeEdge&&from->getNormal().z>=JumpAngleDot&&to->getNormal().z>=JumpAngleDot&&
+            !from->liquidZone()&&!to->liquidZone()&&highest-maxZ<5.0f)
+            replacement.setHop(highest-maxZ+1.0f);
+        else
+            replacement.setUnreachable();
+        bridges.push_back(replacement);
+    }
+
+public:
+    void trimOutdoorSteep() {
+        for (GraphNode* from : nodes) {
+            if (!from||!from->outdoor()) continue;
+            GraphEdgeArray edges=from->getEdges(nullptr);
+            while (GraphEdge* edge=edges++) {
+                if (edge->isJetting()||edge->mDest<0||edge->mDest>=(int32_t)nodes.size()) continue;
+                GraphNode* to=nodes[(size_t)edge->mDest];
+                if (to&&to->outdoor()) checkOutdoor(from,to);
+            }
+        }
+    }
+
+protected:
+    void onQExtraction() override {
+        GraphNode* extracted=extractedNode();
+        if (!extracted||extracted==current) return;
+        const int32_t index=mHead.mIndex;
+        if (index<0||index>=(int32_t)sameIsland.size()||!sameIsland[(size_t)index]) return;
+        if (--sameIslandCount==0) setEarlyOut(true);
+        const Point3F loc=extracted->location();
+        const float straight=std::sqrt(distance2(start,loc));
+        if (straight>0.01f) {
+            const float ratio=distSoFar()/straight;
+            const bool bothOutdoor=fromOutdoor&&extracted->outdoor();
+            if (ratio>ratios[bothOutdoor?1:0]) candidates.push_back({extracted,-ratio});
+        }
+        sameIsland[(size_t)index]=0;
+    }
+    float getEdgeTime(const GraphEdge* edge) override { return edge->mDist; }
+    bool earlyOut() override { return true; }
+
+public:
+    GraphBridgeBuilder(NavigationGraph& g, const GraphNodeList& list, BridgeDataList& out)
+        : graph(g), nodes(list), bridges(out), sameIsland(list.size(),0) {}
+
+    int32_t findAllBridges() {
+        const auto& debugFilter = navigationGraphDebugFilter();
+        std::vector<int> crossings((size_t)graph.numIslands(),0);
+        for (GraphNode* node:nodes) {
+            if (!node || !debugFilter.contains(node->location())) continue;
+            current=node; start=node->location(); candidates.clear(); sameIslandCount=0;
+            const float lateral=spawnGraph?MaxSpawnLateral:MaxIslandLateral;
+            for (GraphNode* other:nodes) {
+                if (!other||other==node) continue;
+                const Point3F p=other->location();
+                if (!debugFilter.contains(p)) continue;
+                if (std::abs(p.x-start.x)>lateral||std::abs(p.y-start.y)>lateral||std::abs(p.z-start.z)>10000.0f) continue;
+                if (other->island()==node->island()) {
+                    if (!spawnGraph) { sameIsland[(size_t)other->getIndex()]=1; ++sameIslandCount; }
+                } else {
+                    candidates.push_back({other,distance2(start,p)});
+                }
+            }
+            if (!spawnGraph&&sameIslandCount>0) {
+                fromOutdoor=node->outdoor();
+                setEarlyOut(false);
+                performSearch(node,nullptr);
+            }
+            std::stable_sort(candidates.begin(),candidates.end(),
+                [](const Candidate& a,const Candidate& b){return a.score<b.score;});
+            std::fill(crossings.begin(),crossings.end(),0);
+            for (const Candidate& c:candidates) {
+                const int island=c.node->island();
+                if (island<0||island>=(int)crossings.size()) continue;
+                if ((spawnGraph&&crossings[(size_t)island]==0)||(!spawnGraph&&crossings[(size_t)island]<3))
+                    if (tryBridge(node,c.node,-c.score)) ++crossings[(size_t)island];
+            }
+        }
+        return (int32_t)bridges.size();
+    }
+    void setSpawnGraph(bool value) { spawnGraph=value; }
+    void setHeedUsefulSeeds(bool value) { heedUsefulSeeds=value; }
+};
+
+} // namespace
+
+bool NavigationGraph::findBridges() {
+    if (mIslandPtrs.empty()) return false;
+    BridgeDataList bridges;
+    GraphBridgeBuilder builder(*this,mNodeList,bridges);
+    builder.setSpawnGraph(mIsSpawnGraph);
+    builder.findAllBridges();
+    builder.trimOutdoorSteep();
+    mBridgeList=std::move(bridges);
+    mBridgeList.rebuildCounts();
+    mBridgeListMatchesRuntimeGraph = true;
+    return true;
+}
+
+bool NavigationGraph::assemble() {
+    makeGraph();
+    const int32_t originalIndoorCount=(int32_t)mNodeInfoList.size();
+    std::vector<int32_t> antecedents;
+    Loser seedLOS(SimContainer::InteriorObjectType);
+    for (int32_t i=0;i<(int32_t)mNodeList.size();++i) {
+        GraphNode* node=mNodeList[(size_t)i];
+        if (!node||!node->indoor()||!node->inventory()) continue;
+        std::vector<Point3F> crossings;
+        crossNearbyVolumes(node->location(),crossings);
+        for (const Point3F& point:crossings) {
+            if (!seedLOS.haveLOS(node->location(),point)) continue;
+            IndoorNodeInfo info;
+            info.pos=point;
+            info.flags.set(IndoorNodeInfo::Seed);
+            mNodeInfoList.push_back(info);
+            mNodeVolumes.addVolume(point,0.3f,2.0f);
+            antecedents.push_back(i);
+        }
+    }
+    if (mNodeVolumes.size()!=mNodeInfoList.size()) {
+        mNodeVolumes.clear();
+        mNodeVolumes.mPlanes.clear();
+        mSourceHaveVolumes=false;
+        mHaveVolumes=false;
+    }
+    makeGraph();
+    BridgeDataList firstPass;
+    GraphBridgeBuilder firstBuilder(*this,mNodeList,firstPass);
+    firstBuilder.setSpawnGraph(mIsSpawnGraph);
+    firstBuilder.findAllBridges();
+    firstBuilder.trimOutdoorSteep();
+    mBridgeList=std::move(firstPass);
+    mBridgeList.rebuildCounts();
+    mBridgeListMatchesRuntimeGraph=true;
+    if (!mBridgeList.empty()) pushBridges();
+
+    for (size_t i=0;i<antecedents.size();++i) {
+        const int32_t seedIndex=mNumOutdoor+originalIndoorCount+(int32_t)i;
+        if (antecedents[i]<0||antecedents[i]>=(int32_t)mNodeList.size()||
+            seedIndex<0||seedIndex>=(int32_t)mNodeList.size()) continue;
+        GraphNode* antecedent=mNodeList[(size_t)antecedents[i]];
+        GraphNode* seed=mNodeList[(size_t)seedIndex];
+        if (antecedent&&seed&&antecedent->island()!=mLargestIsland) seed->set(GraphNode::UsefulSeed);
+    }
+
+    BridgeDataList secondPass;
+    GraphBridgeBuilder secondBuilder(*this,mNodeList,secondPass);
+    secondBuilder.setSpawnGraph(mIsSpawnGraph);
+    secondBuilder.setHeedUsefulSeeds(true);
+    secondBuilder.findAllBridges();
+    secondBuilder.trimOutdoorSteep();
+    mBridgeList.insert(mBridgeList.end(),secondPass.begin(),secondPass.end());
+    mBridgeList.rebuildCounts();
+    makeGraph();
+    if (!mBridgeList.empty()) pushBridges();
+    return false;
 }
 
 //-------------------------------------------------------------------------------------
@@ -951,6 +1456,7 @@ int32_t NavigationGraph::doFinalFixups() {
 
 bool NavigationGraph::makeGraph() {
     mPushedBridges = false;
+    mBridgeListMatchesRuntimeGraph = !navigationGraphDebugFilter().active;
     makeRunTimeNodes();
     Console::instance().printf(LogLevel::Info, "MakeGraph: %d indoor, %d outdoor", mNumIndoor, mNumOutdoor);
 
@@ -963,6 +1469,220 @@ bool NavigationGraph::makeGraph() {
         mIndoorTree.makeTree(mIndoorPtrs);
     }
     return true;
+}
+
+bool NavigationGraph::makeTables() {
+    if (!mTerrainInfo.haveGraph) return false;
+    mTerrainInfo.computeRoamRadii();
+    return true;
+}
+
+bool NavigationGraph::setGround(const TerrainGraphInfo& terrain) {
+    const int64_t count = (int64_t)terrain.gridDimensions.x * terrain.gridDimensions.y;
+    if (!terrain.haveGraph || terrain.gridDimensions.x <= 0 || terrain.gridDimensions.y <= 0 ||
+        count > INT32_MAX || terrain.navigableFlags.size() != (size_t)count ||
+        terrain.neighborFlags.size() != (size_t)count || terrain.shadowHeights.size() != (size_t)count)
+        return false;
+    mTerrainInfo = terrain;
+    mTerrainInfo.haveGraph = true;
+    mTerrainInfo.doFinalDataSetup();
+    mHaveTerrainBlock = true;
+    mGenerationReady = true;
+    mLOSTable = nullptr;
+    mValidLOSTable = false;
+    mValidPathTable = false;
+    return true;
+}
+
+bool NavigationGraph::setGroundData(const TerrainGraphInfo& terrain) {
+    return setGround(terrain);
+}
+
+int32_t NavigationGraph::setNodesAndEdges(const EdgeInfoList& edges, const NodeInfoList& nodes) {
+    mEdgeInfoList=edges;
+    mNodeInfoList=nodes;
+    mBridgeList=BridgeDataList{};
+    mBridgeListMatchesRuntimeGraph=true;
+    mPushedBridges=false;
+    return (int32_t)mNodeInfoList.size();
+}
+
+int32_t NavigationGraph::setEdgesAndNodes(const EdgeInfoList& edges, const NodeInfoList& nodes) {
+    return setAlgorithmic(edges,nodes);
+}
+
+int32_t NavigationGraph::clearAlgorithmic() {
+    std::vector<int32_t> remap(mNodeInfoList.size(),-1);
+    NodeInfoList nodes;
+    EdgeInfoList edges;
+    GraphVolumeList volumes;
+    volumes.mPlanes=mNodeVolumes.mPlanes;
+    for (size_t i=0;i<mNodeInfoList.size();++i) {
+        if (mNodeInfoList[i].isAlgorithmic()) continue;
+        remap[i]=(int32_t)nodes.size();
+        nodes.push_back(mNodeInfoList[i]);
+        if (mSourceHaveVolumes&&i<mNodeVolumes.size()) volumes.push_back(mNodeVolumes[i]);
+    }
+    for (GraphEdgeInfo edge:mEdgeInfoList) {
+        const int32_t a=edge.to[0].dest,b=edge.to[1].dest;
+        if (a<0||b<0||a>=(int32_t)remap.size()||b>=(int32_t)remap.size()||
+            remap[(size_t)a]<0||remap[(size_t)b]<0||
+            edge.to[0].flags.test(GraphEdgeInfo::Algorithmic)) continue;
+        edge.to[0].dest=remap[(size_t)a];
+        edge.to[1].dest=remap[(size_t)b];
+        edges.push_back(edge);
+    }
+    BridgeDataList bridges;
+    for (GraphBridgeData bridge:mBridgeList) {
+        bool valid=true;
+        for (int end=0;end<2;++end) {
+            if (bridge.nodes[end]<(uint16_t)mNumOutdoor) continue;
+            const int local=bridge.nodes[end]-mNumOutdoor;
+            if (local<0||local>=(int)remap.size()||remap[(size_t)local]<0) {valid=false;break;}
+            bridge.nodes[end]=(uint16_t)(mNumOutdoor+remap[(size_t)local]);
+        }
+        if (valid) bridges.push_back(bridge);
+    }
+    bridges.rebuildCounts();
+    mNodeInfoList=std::move(nodes);
+    mEdgeInfoList=std::move(edges);
+    if (mSourceHaveVolumes) mNodeVolumes=std::move(volumes);
+    mSourceHaveVolumes = mNodeVolumes.size() == mNodeInfoList.size() && !mNodeVolumes.empty();
+    mBridgeList=std::move(bridges);
+    return (int32_t)mNodeInfoList.size();
+}
+
+int32_t NavigationGraph::setAlgorithmic(const EdgeInfoList& edges, const NodeInfoList& nodes) {
+    clearAlgorithmic();
+    const int32_t offset=(int32_t)mNodeInfoList.size();
+    for (GraphEdgeInfo edge:edges) {
+        edge.to[0].flags.set(GraphEdgeInfo::Algorithmic);
+        edge.to[1].flags.set(GraphEdgeInfo::Algorithmic);
+        edge.to[0].dest+=offset;
+        edge.to[1].dest+=offset;
+        mEdgeInfoList.push_back(edge);
+    }
+    for (IndoorNodeInfo node:nodes) {
+        node.flags.set(IndoorNodeInfo::Algorithmic);
+        mNodeInfoList.push_back(node);
+    }
+    return 0;
+}
+
+int32_t NavigationGraph::setNodeVolumes(const GraphVolumeList& volumes) {
+    mNodeVolumes=volumes;
+    mSourceHaveVolumes = !mNodeVolumes.empty();
+    mHaveVolumes = mSourceHaveVolumes;
+    return (int32_t)mNodeVolumes.size();
+}
+
+int32_t NavigationGraph::appendNodeVolumes(const GraphVolumeList& volumes) {
+    if (!mSourceHaveVolumes) {
+        mNodeVolumes.clear();
+        mNodeVolumes.mPlanes.clear();
+    }
+    const int32_t planeOffset=(int32_t)mNodeVolumes.mPlanes.size();
+    mNodeVolumes.mPlanes.insert(mNodeVolumes.mPlanes.end(),volumes.mPlanes.begin(),volumes.mPlanes.end());
+    for (GraphVolInfo volume:volumes) {
+        volume.mPlaneIndex+=planeOffset;
+        mNodeVolumes.push_back(volume);
+    }
+    mSourceHaveVolumes=mNodeVolumes.size()==mNodeInfoList.size()&&!mNodeVolumes.empty();
+    mHaveVolumes=mSourceHaveVolumes;
+    return (int32_t)mNodeVolumes.size();
+}
+
+int32_t NavigationGraph::setChuteHints(const std::vector<Point3F>& hints) {
+    mChuteHints=hints;
+    return (int32_t)mChuteHints.size();
+}
+
+bool NavigationGraph::prepLOSTableWork(const Point3F& viewLoc) {
+    if (mNonTransient.empty()||!std::isfinite(viewLoc.x)||!std::isfinite(viewLoc.y)||!std::isfinite(viewLoc.z))
+        return false;
+    mLOSBuildEntries.clear();
+    mLOSBuildOrder.resize(mNonTransient.size());
+    for (size_t i=0;i<mLOSBuildOrder.size();++i) mLOSBuildOrder[i]=(int32_t)i;
+    std::stable_sort(mLOSBuildOrder.begin(),mLOSBuildOrder.end(),[this,&viewLoc](int32_t a,int32_t b) {
+        const GraphNode* left=mNonTransient[(size_t)a];
+        const GraphNode* right=mNonTransient[(size_t)b];
+        if (!left||!right) return left!=nullptr;
+        const Point3F lp=left->location(),rp=right->location();
+        const float ldx=lp.x-viewLoc.x,ldy=lp.y-viewLoc.y,ldz=lp.z-viewLoc.z;
+        const float rdx=rp.x-viewLoc.x,rdy=rp.y-viewLoc.y,rdz=rp.z-viewLoc.z;
+        return ldx*ldx+ldy*ldy+ldz*ldz<rdx*rdx+rdy*rdy+rdz*rdz;
+    });
+    mLOSBuildSource = 0;
+    return true;
+}
+
+bool NavigationGraph::makeLOSTableEntries() {
+    const int32_t nodeCount = (int32_t)mNonTransient.size();
+    if (mLOSBuildSource < 0 || nodeCount <= 0 || mLOSBuildSource >= nodeCount ||
+        mLOSBuildOrder.size()!=(size_t)nodeCount) return false;
+    constexpr float MaxGraphPathDistance = 700.0f;
+    constexpr uint32_t LOSMask = InteriorObjectType | TerrainObjectType;
+    const int32_t sourceIndex = mLOSBuildOrder[(size_t)mLOSBuildSource++];
+    GraphNode* source = mNonTransient[(size_t)sourceIndex];
+    if (source) {
+        const float infinity = std::numeric_limits<float>::infinity();
+        std::vector<float> distances((size_t)nodeCount, infinity);
+        using QueueEntry = std::pair<float, int32_t>;
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> queue;
+        distances[(size_t)sourceIndex] = 0.0f;
+        queue.push({0.0f, sourceIndex});
+        GraphEdge edgeBuffer[MaxOnDemandEdges];
+        while (!queue.empty()) {
+            const auto [distance, index] = queue.top();
+            queue.pop();
+            if (distance != distances[(size_t)index] || distance >= MaxGraphPathDistance) continue;
+            GraphNode* node = mNonTransient[(size_t)index];
+            if (!node) continue;
+            GraphEdgeArray edges = node->getEdges(edgeBuffer);
+            while (GraphEdge* edge = edges++) {
+                const int32_t dest = edge->mDest;
+                if (dest < 0 || dest >= nodeCount) continue;
+                const float next = distance + edge->mDist;
+                if (next < distances[(size_t)dest] && next < MaxGraphPathDistance) {
+                    distances[(size_t)dest] = next;
+                    queue.push({next, dest});
+                }
+            }
+        }
+        Point3F from = source->location();
+        from.z += 0.82f;
+        for (int32_t targetIndex = sourceIndex + 1; targetIndex < nodeCount; ++targetIndex) {
+            if (distances[(size_t)targetIndex] >= MaxGraphPathDistance) continue;
+            GraphNode* target = mNonTransient[(size_t)targetIndex];
+            if (!target) continue;
+            Point3F to = target->location();
+            to.z += 0.82f;
+            NavRayInfo hit;
+            const bool muzzleLOS = !navCastRay(from, to, LOSMask, hit);
+            from.z = source->location().z + 2.2f;
+            to.z = target->location().z + 2.2f;
+            const bool fullLOS = !navCastRay(from, to, LOSMask, hit);
+            from.z = source->location().z + 0.82f;
+            const uint8_t code = muzzleLOS ? LOSTable::FullLOS : fullLOS ? LOSTable::MinorLOS : LOSTable::Hidden;
+            if (code != LOSTable::Hidden)
+                mLOSBuildEntries.emplace_back((uint16_t)sourceIndex, (uint16_t)targetIndex, code);
+        }
+    }
+    if (mLOSBuildSource < nodeCount) return true;
+    if (!mLOSHashTable.setEntries((uint32_t)nodeCount, mLOSBuildEntries)) {
+        mLOSBuildEntries.clear();
+        mLOSBuildOrder.clear();
+        mLOSBuildSource = -1;
+        return false;
+    }
+    mLOSTable = &mLOSHashTable;
+    mValidLOSTable = true;
+    mLOSBuildEntries.clear();
+    mLOSBuildOrder.clear();
+    mLOSBuildSource = -1;
+    Console::instance().printf(LogLevel::Info, "Built LOS table for %d graph nodes (%zu visible pairs)",
+                               nodeCount, mLOSHashTable.numSegments());
+    return false;
 }
 
 // Jetting connections need to know for sure the player can jump (a big
@@ -1006,6 +1726,7 @@ int32_t NavigationGraph::findJumpableNodes() {
 const char* NavigationGraph::pushBridges() {
     if (mPushedBridges) return "Bridges already pushed - do MakeGraph() to remove them";
     if (mBridgeList.empty()) return "No bridges exist";
+    if (!mBridgeListMatchesRuntimeGraph) return "Debug-filtered graph needs fresh bridges - call findBridges()";
 
     for (GraphBridgeData& B : mBridgeList) {
         if (!B.isReplacement()) {
@@ -1038,11 +1759,12 @@ static constexpr float PlaneAdjErr = 0.014f;
 // Volume info packaged up, with the corners (the ceiling's too if asked).
 const GraphVolume& NavigationGraph::fetchVolume(const GraphNode* node, bool above) {
     const int32_t Index = MapIndoorIndex(node->getIndex());
-    mTempVolumeBuf.mFloor = mNodeVolumes.floorPlane(Index);
-    mTempVolumeBuf.mCeiling = mNodeVolumes.abovePlane(Index);
-    mTempVolumeBuf.mPlanes = mNodeVolumes.planeArray(Index);
-    mTempVolumeBuf.mCount = mNodeVolumes.planeCount(Index);
-    mNodeVolumes.getCorners(Index, mTempVolumeBuf.mCorners, !above);
+    const GraphVolumeList& volumes = runtimeVolumes();
+    mTempVolumeBuf.mFloor = volumes.floorPlane(Index);
+    mTempVolumeBuf.mCeiling = volumes.abovePlane(Index);
+    mTempVolumeBuf.mPlanes = volumes.planeArray(Index);
+    mTempVolumeBuf.mCount = volumes.planeCount(Index);
+    volumes.getCorners(Index, mTempVolumeBuf.mCorners, !above);
     return mTempVolumeBuf;
 }
 
@@ -1052,13 +1774,14 @@ const GraphVolume& NavigationGraph::fetchVolume(const GraphNode* node, bool abov
 NodeProximity NavigationGraph::getContainment(int32_t indoorIdx, const Point3F& point) {
     static const NodeProximity sFarProximity;
     NodeProximity metric;
-    const PlaneF floor = mNodeVolumes.floorPlane(indoorIdx = MapIndoorIndex(indoorIdx));
+    const GraphVolumeList& volumes = runtimeVolumes();
+    const PlaneF floor = volumes.floorPlane(indoorIdx = MapIndoorIndex(indoorIdx));
 
     // Below floor -> not a candidate, return low containment (far)
     metric.mHeight = distToPlane(floor, point);
     if (metric.mHeight > PlaneAdjErr) return sFarProximity;
 
-    float ceilingMetric = distToPlane(mNodeVolumes.abovePlane(indoorIdx), point);
+    float ceilingMetric = distToPlane(volumes.abovePlane(indoorIdx), point);
     metric.mAboveC = ceilingMetric;
     // Tricky number (being near the top of volumes sometimes matters); fixes
     // a problem in Beggar's Run.
@@ -1066,8 +1789,8 @@ NodeProximity NavigationGraph::getContainment(int32_t indoorIdx, const Point3F& 
 
     // The closest wall, the ceiling as start.
     metric.mLateral = ceilingMetric;
-    const PlaneF* planes = mNodeVolumes.planeArray(indoorIdx);
-    int32_t numWalls = mNodeVolumes.planeCount(indoorIdx) - 2;
+    const PlaneF* planes = volumes.planeArray(indoorIdx);
+    int32_t numWalls = volumes.planeCount(indoorIdx) - 2;
     while (--numWalls >= 0) {
         const float D = distToPlane(*planes++, point);
         if (D > metric.mLateral) metric.mLateral = D;
@@ -1076,23 +1799,24 @@ NodeProximity NavigationGraph::getContainment(int32_t indoorIdx, const Point3F& 
 }
 
 bool NavigationGraph::closestPointOnVol(GraphNode* node, const Point3F& point, Point3F& soln) const {
-    return mNodeVolumes.closestPoint(MapIndoorIndex(node->getIndex()), point, soln);
+    return runtimeVolumes().closestPoint(MapIndoorIndex(node->getIndex()), point, soln);
 }
 
 PlaneF NavigationGraph::getFloorPlane(GraphNode* node) {
-    return mNodeVolumes.floorPlane(MapIndoorIndex(node->getIndex()));
+    return runtimeVolumes().floorPlane(MapIndoorIndex(node->getIndex()));
 }
 
 // Between the floor and ceiling of this node?
 bool NavigationGraph::verticallyInside(int32_t indoorIdx, const Point3F& point) {
-    const PlaneF floor = mNodeVolumes.floorPlane(indoorIdx = MapIndoorIndex(indoorIdx));
+    const GraphVolumeList& volumes = runtimeVolumes();
+    const PlaneF floor = volumes.floorPlane(indoorIdx = MapIndoorIndex(indoorIdx));
     if (distToPlane(floor, point) <= PlaneAdjErr)
-        if (distToPlane(mNodeVolumes.abovePlane(indoorIdx), point) <= PlaneAdjErr) return true;
+        if (distToPlane(volumes.abovePlane(indoorIdx), point) <= PlaneAdjErr) return true;
     return false;
 }
 
 float NavigationGraph::heightAboveFloor(int32_t indoorIdx, const Point3F& point) {
-    const PlaneF floor = mNodeVolumes.floorPlane(MapIndoorIndex(indoorIdx));
+    const PlaneF floor = runtimeVolumes().floorPlane(MapIndoorIndex(indoorIdx));
     return -(distToPlane(floor, point) + PlaneAdjErr);
 }
 
@@ -1100,8 +1824,9 @@ int32_t NavigationGraph::indoorIndex(const GraphNode* node) { return MapIndoorIn
 
 bool NavigationGraph::inNodeVolume(const GraphNode* node, const Point3F& point) {
     const int32_t nodeIndex = MapIndoorIndex(node->volumeIndex());
-    int32_t numWalls = mNodeVolumes.planeCount(nodeIndex) - 2;
-    const PlaneF* planes = mNodeVolumes.planeArray(nodeIndex);
+    const GraphVolumeList& volumes = runtimeVolumes();
+    int32_t numWalls = volumes.planeCount(nodeIndex) - 2;
+    const PlaneF* planes = volumes.planeArray(nodeIndex);
     while (numWalls--)
         if (distToPlane(planes[numWalls], point) > PlaneAdjErr) return false;
     return true;
@@ -1111,8 +1836,33 @@ bool NavigationGraph::inNodeVolume(const GraphNode* node, const Point3F& point) 
 //    Finding nodes (graphFind.cc)
 
 bool NavigationGraph::possibleToJet(const Point3F& from, const Point3F& to, uint32_t) {
-    // To be refined-
-    return len(from - to) < 60;
+    // possibleToJet compares the Euclidean separation to a strict 60-unit cap.
+    return len(from - to) < 60.0f;
+}
+
+int32_t NavigationGraph::crossNearbyVolumes(const Point3F& from,std::vector<Point3F>& points) {
+    points.clear();
+    GraphNodeList nearby;
+    const Point3F extent{20,20,20};
+    Box3F box;
+    box.min=from-extent;
+    box.max=from+extent;
+    getNodesInBox(box,nearby,true);
+    for (GraphNode* node:nearby) {
+        if (!node||!node->indoor()) continue;
+        const NodeProximity proximity=node->containment(from);
+        if (!(float(proximity)>0.1f&&float(proximity)<6.0f&&proximity.insideZ())) continue;
+        Point3F point;
+        if (!closestPointOnVol(node,from,point)) continue;
+        Point3F offset{point.x-from.x,point.y-from.y,0};
+        const float length=std::hypot(offset.x,offset.y);
+        if (length<=1e-6f) continue;
+        point.x+=offset.x*(0.8f/length);
+        point.y+=offset.y*(0.8f/length);
+        point.z=solveForZ(getFloorPlane(node),point)+0.2f;
+        if (float(node->containment(point))<-0.3f) points.push_back(point);
+    }
+    return (int32_t)points.size();
 }
 
 int32_t NavigationGraph::getNodesInBox(Box3F worldBox, GraphNodeList& listOut, bool justIndoor) {
@@ -1193,16 +1943,38 @@ int32_t NavigationGraph::crossingSegs(const GraphNode* node, const GraphEdge* ed
 
 // The edges the force field blocks (the force field monitor, at mission
 // start). The engine enables collision on this field alone and casts
-// ForceFieldObjectType rays that must hit it: here the segment against the
-// field's box while the field is not open.
-// APPROXIMATION: the field's box is its axis-aligned world box (the engine
-// collides in the object's space, which differs for a rotated field).
+// ForceFieldObjectType rays that must hit it: test the segment in the field's
+// object space, where its scaled corner-origin box is axis-aligned.
 const GraphEdgePtrs& NavigationGraph::getBlockedEdges(const std::string& forceField) {
     mVisibleEdges.clear();
     auto* field = EngineObjects::get<ForceFieldBareObject>(forceField);
     if (!field) return mVisibleEdges;
     Box3F objBox;
     field->worldBox(objBox.min, objBox.max);
+    const TorqueMath::Matrix inverse = [&] {
+        TorqueMath::Matrix matrix = field->transform;
+        // The scene transform is rigid; transpose its rotation and transform
+        // the origin to invert it, leaving the object's scale for the local box.
+        TorqueMath::Matrix result{matrix[0], matrix[4], matrix[8], 0,
+                                  matrix[1], matrix[5], matrix[9], 0,
+                                  matrix[2], matrix[6], matrix[10], 0,
+                                  0, 0, 0, 1};
+        const float tx = matrix[3], ty = matrix[7], tz = matrix[11];
+        result[3] = -(result[0] * tx + result[1] * ty + result[2] * tz);
+        result[7] = -(result[4] * tx + result[5] * ty + result[6] * tz);
+        result[11] = -(result[8] * tx + result[9] * ty + result[10] * tz);
+        return result;
+    }();
+    const Box3F localBox{{std::min(0.0f, field->scale[0]), std::min(0.0f, field->scale[1]),
+                          std::min(0.0f, field->scale[2])},
+                         {std::max(0.0f, field->scale[0]), std::max(0.0f, field->scale[1]),
+                          std::max(0.0f, field->scale[2])}};
+    auto toLocal = [&](const Point3F& point) {
+        float local[3];
+        const float world[3] = {point.x, point.y, point.z};
+        TorqueMath::mulP(inverse, world, local);
+        return Point3F{local[0], local[1], local[2]};
+    };
     GraphEdge edgeBuffer[MaxOnDemandEdges];
     LineSegment segments[4];
     GraphNodeList consider;
@@ -1215,7 +1987,7 @@ const GraphEdgePtrs& NavigationGraph::getBlockedEdges(const std::string& forceFi
                     const Point3F A = segments[j].getEnd(0);
                     const Point3F B = segments[j].getEnd(1);
                     // The quick crude test and the field's castRay in one.
-                    if (!field->isOpen() && boxCollideLine(objBox, A, B)) {
+                    if (!field->isOpen() && boxCollideLine(localBox, toLocal(A), toLocal(B))) {
                         mVisibleEdges.push_back(edge);
                         break;
                     }

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <string>
 #include <vector>
 
 // Animated light flags: the type is flags & 7.
@@ -120,6 +121,7 @@ inline int difLightingPlanKey(int lightmap, bool alarm) { return lightmap * 2 + 
 // An interior's animated lighting, shared by all its instances.
 struct DIFLightingData {
     std::vector<DIFAnimatedLight> lights;
+    std::vector<std::string> lightNames;
     std::vector<DIFLightState> states;
     std::vector<uint8_t> stateBuffer;
     std::map<int, DIFLightingPlan> plans; // by difLightingPlanKey

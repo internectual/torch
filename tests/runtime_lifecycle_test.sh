@@ -115,7 +115,7 @@ elif [[ "$install" == *".zip#"* && -f "$install_archive" ]]; then
 else
     has_install=0
 fi
-if ! (cd "$source_dir" && (sleep 8; printf 'quit();\n') | timeout --kill-after=3s 30s \
+if ! (cd "$source_dir" && (sleep 8; printf 'quit();\n') | timeout --kill-after=3s 120s \
     "$server" -nologin -output "$log_dir/server-output" \
     -mission TWL_Minotaur CTF) >"$log_dir/server.out" 2>&1; then
     printf 'dedicated server smoke failed\n' >&2

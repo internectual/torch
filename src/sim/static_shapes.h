@@ -5,7 +5,11 @@
 
 class StaticShapeObject : public ShapeBase {
 public:
-    enum StaticShapeMasks : uint32_t { PositionMask = ShapeBase::NextFreeMask, NextFreeMask = ShapeBase::NextFreeMask << 1 };
+    enum StaticShapeMasks : uint32_t {
+        PositionMask = ShapeBase::NextFreeMask,
+        PoweredMask = ShapeBase::NextFreeMask << 1,
+        NextFreeMask = PoweredMask << 1
+    };
     explicit StaticShapeObject(const char* netClass = "StaticShape", bool always = false) : netClass(netClass) {
         ghostable = true;
         scopeAlways = always;
@@ -183,6 +187,7 @@ public:
     std::string collisionObject;
     int collisionTimeout = 0;
     float stickyPos[3] = {0, 0, 0}, stickyNormal[3] = {0, 0, 1};
+    void setVelocity(const Point3F& velocity) override;
     void setVelocity(const float v[3]);
     void processMove(const ClientMoveIn* move) override;
 

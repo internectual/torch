@@ -4,7 +4,9 @@
 #include "game/voice_stream.h"
 #include "audio/gsm_codec.h"
 #include "sim/client_targets.h"
+#include "sim/nav_graph.h"
 #include "sim/sim_state.h"
+#include "ai/graph.h"
 #include "game/player_animation.h"
 #include "game/shape_lighting.h"
 #include "game/collision.h"
@@ -12,6 +14,7 @@
 #include "game/precipitation_parity.h"
 #include "game/movement.h"
 #include "game/damage_parity.h"
+#include "game/vehicle_physics.h"
 #include "render/material_parity.h"
 #include "render/environment_commands.h"
 #include "render/projected_shadows.h"
@@ -22,6 +25,7 @@
 #include <GL/glew.h>
 #include "game/demo.h"
 #include "net/v12_registry.h"
+#include "net/v12_ghosts.h"
 #include "game/hud.h"
 #include "game/item_parity.h"
 #include "game/link_beam.h"
@@ -47,6 +51,7 @@
 #include "game/animation_parity.h"
 #include "sim/game_connection.h"
 #include "sim/player.h"
+#include "sim/vehicle.h"
 #include "game/particle_parity.h"
 #include "game/sky_parity.h"
 #include <SDL3/SDL.h>
@@ -95,7 +100,9 @@ static int parsePrecipitationDropCount(const std::string& text) {
     return (int)std::min<long>(value, kMaxPrecipitationDrops);
 }
 
-static void appendWheelNodeOverrides(const GhostEntry& ghost, DTSShape& shape,
+static void appendWheelNodeOverrides(GhostEntry& ghost, DTSShape& shape,
+                                     const std::map<uint32_t,ParsedDataBlock>& dataBlocks,
+                                     const Vec3& renderPosition, const Vec4& renderRotation,
                                      float dt, DTSShape::NodeOverride* overrides,
                                      int& overrideCount, int maxOverrides,
                                      float* wheelRotation);
@@ -1355,6 +1362,16 @@ void Game::recordDamageFlash(float amount) {
     damageFlash = std::max(damageFlash, damageFlashForAmount(amount, pl->maxHealth()));
 }
 
+void Game::setInvincibleMode(float duration, float speed) {
+    if (!std::isfinite(duration) || !std::isfinite(speed)) return;
+    invincibleTime = std::max(0.0f, duration);
+    invincibleRemaining = invincibleTime;
+    invincibleSpeed = std::max(0.0f, speed);
+    invincibleDelta = invincibleSpeed;
+    invincibleEffect = 0.0f;
+    invincibleFade = 1.0f;
+}
+
 void Player::respawn() {
     hp = maxHp;
     eng = maxEng;
@@ -2455,9 +2472,11 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                         wo.scale = {sx, sy, sz};
                 }
             }
-             wo.shapeName = resolveShapePath(obj, datablockShapes);
+              wo.shapeName = resolveShapePath(obj, datablockShapes);
               wo.shapeName = normalizeShapePath(wo.shapeName);
-             wo.animName = authoredSequence(obj);
+              wo.skinBase = getProp(obj.props,"skinBase");
+              if (wo.skinBase.empty()&&missionClassIs(obj.className,"InteriorInstance")) wo.skinBase="base";
+              wo.animName = authoredSequence(obj);
              if (const auto* emap = scriptField(findScriptObject(getProp(obj.props, "datablock")), "emap"))
                  wo.emap = emap->toBool();
              if (missionClassIs(obj.className, "Item")) {
@@ -3751,6 +3770,7 @@ void World::updateRendererLights(Renderer& renderer) const {
 // fields (`data`, lower-case names).
 void World::setScenePrecipitation(const std::function<std::string(const char*)>& get,
                                   const std::function<std::string(const char*)>& data) {
+    const PrecipitationState& previous=precipitation;
     PrecipitationState ps;
     std::string s;
     // Native V12 names; retain the newer names as aliases.
@@ -3781,6 +3801,42 @@ void World::setScenePrecipitation(const std::function<std::string(const char*)>&
     }
     s = get("followCam");
     if (!s.empty()) ps.followCam = (std::atoi(s.c_str()) != 0);
+    s = get("stormShow");
+    if (!s.empty()) ps.visible = std::atoi(s.c_str()) != 0;
+    ps.percentageRevision=std::atoi(get("percentageRevision").c_str());
+    const int stormSerial=std::atoi(get("stormSerial").c_str());
+    if (stormSerial>0) {
+        const float target=std::clamp((float)std::atof(get("stormEndPercentage").c_str()),0.0f,1.0f);
+        const float duration=std::max(0.0f,(float)std::atof(get("stormTime").c_str()));
+        const float packetElapsed=std::max(0.0f,(float)std::atof(get("stormCurrentTime").c_str())/32.0f);
+        ps.stormSerial=stormSerial;
+        if (stormSerial==previous.stormSerial) {
+            ps.storming=previous.storming;
+            ps.stormStartPercentage=previous.stormStartPercentage;
+            ps.stormTargetPercentage=previous.stormTargetPercentage;
+            ps.stormDuration=previous.stormDuration;
+            ps.stormElapsed=previous.stormElapsed;
+            if (ps.storming) {
+                const float fraction=ps.stormDuration>0.0f
+                    ? std::clamp(ps.stormElapsed/ps.stormDuration,0.0f,1.0f) : 1.0f;
+                ps.percentage=ps.stormStartPercentage+
+                    (ps.stormTargetPercentage-ps.stormStartPercentage)*fraction;
+                if (fraction>=1.0f) ps.storming=false;
+            } else if (previous.stormDuration>0.0f) {
+                ps.percentage=previous.stormTargetPercentage;
+            }
+        } else {
+            ps.stormStartPercentage=previous.active
+                ? (previous.storming?previous.stormTargetPercentage:previous.percentage) : ps.percentage;
+            ps.stormTargetPercentage=target;
+            ps.stormDuration=duration;
+            ps.stormElapsed=packetElapsed;
+            ps.storming=packetElapsed<duration;
+            const float fraction=duration>0.0f?std::clamp(packetElapsed/duration,0.0f,1.0f):1.0f;
+            ps.percentage=ps.stormStartPercentage+(target-ps.stormStartPercentage)*fraction;
+            if (!ps.storming) ps.percentage=target;
+        }
+    }
     s = get("useWind");
     if (!s.empty()) ps.useWind = (std::atoi(s.c_str()) != 0);
     // PrecipitationData (scripts/weather.cs) owns the drop
@@ -3844,7 +3900,8 @@ void World::syncForceFieldGhost(int ghostIndex, int state, uint32_t position, in
 
 DIFLightingInstance& World::interiorLighting(WorldObject& object) {
     if (!object.interiorLight)
-        object.interiorLight = std::make_shared<DIFLightingInstance>(Engine::instance().game().gameTime());
+        object.interiorLight = std::make_shared<DIFLightingInstance>(
+            Engine::instance().hasGame()?Engine::instance().game().gameTime():0.0);
     return *object.interiorLight;
 }
 
@@ -4356,6 +4413,40 @@ void World::render(const Point3F& cameraPos, float dt) {
                                                 r.projection * r.view * renderModel,
                                                 obj.shape->activeInteriorZones);
             }
+            std::vector<std::pair<size_t,Texture>> interiorSkinRestore;
+            if (obj.shape->isInterior&&!obj.skinBase.empty()) {
+                std::string base=obj.skinBase;
+                for (char& c:base) c=(char)std::tolower((unsigned char)c);
+                if (base=="base") base="blnd";
+                const size_t materialCount=std::min(obj.shape->materialNames.size(),
+                                                    obj.shape->materialTextures.size());
+                static const char* extensions[]={".png",".bm8",".jpg",".jpeg",".gif",".bmp",".tga",".dds"};
+                for (size_t i=0;i<materialCount;++i) {
+                    std::string material=obj.shape->materialNames[i];
+                    if (material.size()<5) continue;
+                    std::string suffix=material.substr(material.size()-5);
+                    for (char& c:suffix) c=(char)std::tolower((unsigned char)c);
+                    if (suffix!=".blnd") continue;
+                    std::string alternate=material.substr(0,material.size()-5)+"."+base;
+                    std::vector<std::string> paths{alternate,"textures/"+alternate};
+                    bool replaced=false;
+                    for (const std::string& path:paths) {
+                        for (const char* extension:extensions) {
+                            const auto bytes=Engine::instance().fs().read((path+extension).c_str());
+                            if (bytes.empty()) continue;
+                            Texture texture;
+                            if (std::strcmp(extension,".bm8")==0) texture.loadBM8(bytes.data(),bytes.size());
+                            else texture.load(bytes.data(),bytes.size());
+                            if (!texture.loaded) continue;
+                            interiorSkinRestore.emplace_back(i,obj.shape->materialTextures[i]);
+                            obj.shape->materialTextures[i]=std::move(texture);
+                            replaced=true;
+                            break;
+                        }
+                        if (replaced) break;
+                    }
+                }
+            }
             if (!obj.shape->isInterior)
                 applyShapeLighting(*obj.shape, obj.shapeLight, model * obj.shape->upOrientation(),
                                    dt * 1000.0f);
@@ -4364,12 +4455,17 @@ void World::render(const Point3F& cameraPos, float dt) {
                 lighting.prepare(*obj.shape, Engine::instance().game().gameTime());
                 obj.shape->interiorLightingInstance = &lighting;
             }
+            const int requestedDetail=obj.interiorDetailLevel>=0?obj.interiorDetailLevel:DTSShape::SelectDetail;
             if (!obj.animName.empty())
                 obj.shape->renderAnimation(obj.animName.c_str(), obj.animTime, nullptr, 0,
-                                           DTSShape::SelectDetail);
+                                           requestedDetail);
             else
-                obj.shape->render(DTSShape::SelectDetail);
+                obj.shape->render(requestedDetail);
             obj.shape->interiorLightingInstance = nullptr;
+            for (auto& [index,texture]:interiorSkinRestore) {
+                obj.shape->materialTextures[index].destroy();
+                obj.shape->materialTextures[index]=std::move(texture);
+            }
             obj.shape->activeInteriorZones.clear();
             if (mapperMarker) {
                 glDepthMask(GL_TRUE);
@@ -4955,12 +5051,73 @@ bool World::setMissionObjectScale(const std::string& name, const Point3F& scale)
     return false;
 }
 
+bool World::setSceneObjectScale(const std::string& name,const Point3F& scale) {
+    if (!std::isfinite(scale.x)||!std::isfinite(scale.y)||!std::isfinite(scale.z)) return false;
+    const std::string resolved=resolveMissionObjectName(name);
+    for (auto& object:worldObjects) {
+        if (object.objectName!=resolved||!supportsMissionTransform(object)) continue;
+        object.scale=scale;
+        if (object.triggerVolume) triggerVolumeChanged(object.triggerOccupants);
+        return true;
+    }
+    return false;
+}
+
 bool World::getMissionObjectScale(const std::string& name, Point3F& scale) const {
     const std::string resolved = resolveMissionObjectName(name);
     for (const auto& object : worldObjects) {
         if (object.objectName != resolved) continue;
         if (!supportsMissionTransform(object)) return false;
         scale = object.scale;
+        return true;
+    }
+    return false;
+}
+
+bool World::setMissionObjectDetailLevel(const std::string& name,int detailLevel) {
+    if (detailLevel<0) return false;
+    const std::string resolved=resolveMissionObjectName(name);
+    for (auto& object:worldObjects) {
+        if (object.objectName!=resolved||!missionClassIs(object.className,"InteriorInstance")||!object.shape) continue;
+        if (detailLevel>=(int)object.shape->details.size()) return false;
+        object.interiorDetailLevel=detailLevel;
+        return true;
+    }
+    return false;
+}
+
+bool World::getMissionObjectDetailLevel(const std::string& name,int& detailLevel) const {
+    const std::string resolved=resolveMissionObjectName(name);
+    for (const auto& object:worldObjects) {
+        if (object.objectName==resolved&&missionClassIs(object.className,"InteriorInstance")&&object.shape) {
+            detailLevel=object.interiorDetailLevel>=0?object.interiorDetailLevel:0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool World::setMissionObjectInteriorLight(const std::string& name,const std::string& light,bool active) {
+    const std::string resolved=resolveMissionObjectName(name);
+    for (auto& object:worldObjects) {
+        if (object.objectName!=resolved||!missionClassIs(object.className,"InteriorInstance")||
+            !object.shape||!object.shape->isInterior) continue;
+        const double now=Engine::instance().hasGame()?Engine::instance().game().gameTime():0.0;
+        if (interiorLighting(object).setLightActive(*object.shape,light,active,now)) {
+            ++interiorLightingVersion;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool World::setMissionObjectSkinBase(const std::string& name,const std::string& skinBase) {
+    const std::string resolved=resolveMissionObjectName(name);
+    for (auto& object:worldObjects) {
+        if (object.objectName!=resolved||!missionClassIs(object.className,"InteriorInstance")) continue;
+        if (strcasecmp(object.skinBase.c_str(),skinBase.c_str())==0) return false;
+        object.skinBase=skinBase;
         return true;
     }
     return false;
@@ -5017,6 +5174,56 @@ bool World::getMissionObjectTransform(const std::string& name, std::string& tran
         return true;
     }
     return false;
+}
+
+bool World::createMissionObjectCopy(const WorldObject& prototype, ScriptMissionObject record) {
+    if (record.name.empty() || record.className.empty() ||
+        missionClassIs(record.className,"AudioEmitter") ||
+        missionClassIs(record.className,"TerrainBlock") ||
+        missionClassIs(record.className,"InteriorInstance") ||
+        missionClassIs(record.className,"WaterBlock")) return false;
+    auto field=[&](const char* wanted,const char* fallback) {
+        for (const auto& [key,value]:record.fields)
+            if (missionRulesLower(key)==missionRulesLower(wanted)) return value.toString();
+        return std::string(fallback);
+    };
+    WorldObject copy=prototype;
+    copy.objectName=record.name;
+    copy.className=record.className;
+    copy.pos=parsePos(field("position","0 0 0"));
+    float rotation[4]={0,0,1,0};
+    std::sscanf(field("rotation","0 0 1 0").c_str(),"%f %f %f %f",
+                &rotation[0],&rotation[1],&rotation[2],&rotation[3]);
+    copy.rot={rotation[0],rotation[1],rotation[2]};
+    copy.rotAngleDeg=rotation[3];
+    copy.scale={1,1,1};
+    const std::string scaleText=field("scale","1 1 1");
+    std::sscanf(scaleText.c_str(),"%f %f %f",&copy.scale.x,&copy.scale.y,&copy.scale.z);
+    copy.triggerOccupants.clear();
+    copy.interiorLight.reset();
+    copy.animTime=0.0f;
+    const int newIndex=(int)worldObjects.size();
+    ItemPickup pickup;
+    bool copyPickup=false;
+    if (prototype.itemPickup) {
+        for (const auto& item:items) {
+            if (item.worldObjectIndex<0||item.worldObjectIndex>=(int)worldObjects.size()) continue;
+            if (worldObjects[(size_t)item.worldObjectIndex].objectName!=prototype.objectName) continue;
+            pickup=item;
+            pickup.worldObjectIndex=newIndex;
+            pickup.pos=itemWorldPosition(copy.pos);
+            pickup.respawnTimer=0.0f;
+            pickup.enabled=true;
+            pickup.active=true;
+            copyPickup=true;
+            break;
+        }
+    }
+    const int missionId=ScriptEngine::instance().addMissionObjectRecord(std::move(record));
+    if (!missionId) return false;
+    addObject(copy);
+    if (copyPickup) items.push_back(std::move(pickup));
+    return true;
 }
 
 bool World::mountMissionObjectImage(const std::string& name, const std::string& image, int slot) {
@@ -5098,6 +5305,7 @@ bool World::deleteMissionObject(const std::string& name) {
             return item.worldObjectIndex == removedIndex;
         }), items.end());
     worldObjects.erase(it);
+    ScriptEngine::instance().removeMissionObjectRecord(resolved);
     for (auto& item : items)
         if (item.worldObjectIndex > removedIndex) --item.worldObjectIndex;
     for (auto& object : worldObjects) object.triggerOccupants.erase(resolved);
@@ -5250,7 +5458,10 @@ float World::getHeight(float x, float z) const {
         if (interiorH > -1e9f) return interiorH;
     }
 
-    // Fall back to terrain height
+    return getTerrainHeight(x,z);
+}
+
+float World::getTerrainHeight(float x,float z) const {
     if (!terrainBlock.loaded || terrainBlock.heights.empty() ||
         !terrainBlock.contains(x, z) ||
         terrainBlock.isEmptySquare(x, z)) return -1e9f;
@@ -6748,6 +6959,50 @@ void World::updatePrecipitation(float dt, const Point3F& camPos) {
     if (!precipitation.active || precipitation.drops.empty()) return;
     dt = precipitationDelta(dt);
     if (dt <= 0.0f) return;
+    if (precipitation.storming) {
+        precipitation.stormElapsed+=dt;
+        float fraction=precipitation.stormDuration>0.0f
+            ? std::clamp(precipitation.stormElapsed/precipitation.stormDuration,0.0f,1.0f) : 1.0f;
+        if (precipitation.stormElapsed+1e-6f>=precipitation.stormDuration) fraction=1.0f;
+        const float percentage=precipitation.stormStartPercentage+
+            (precipitation.stormTargetPercentage-precipitation.stormStartPercentage)*fraction;
+        if (precipitation.stormElapsed+1e-6f>=precipitation.stormDuration) {
+            precipitation.stormElapsed=precipitation.stormDuration;
+            precipitation.storming=false;
+        }
+        if (std::fabs(percentage-precipitation.percentage)>1e-5f) {
+            precipitation.percentage=percentage;
+            if (percentage<=0.0f) {
+                precipitation.active=false;
+                precipitation.drops.clear();
+                precipitation.numDrops=0;
+            } else {
+                precipitation.active=true;
+                const int desired=std::clamp((int)std::lround(
+                    precipitation.configuredDrops*percentage),1,kMaxPrecipitationDrops);
+                precipitation.numDrops=desired;
+                const size_t oldCount=precipitation.drops.size();
+                precipitation.drops.resize((size_t)desired);
+                auto nextRandom=[&]() {
+                    precipitation.randomSeed=precipitation.randomSeed*1664525u+1013904223u;
+                    return (precipitation.randomSeed>>8)*(1.0f/16777216.0f);
+                };
+                const float halfWidth=precipitation.boxWidth*0.5f;
+                for (size_t i=std::min(oldCount,precipitation.drops.size());i<precipitation.drops.size();++i) {
+                    auto& drop=precipitation.drops[i];
+                    drop.pos.x=precipitation.origin.x+nextRandom()*precipitation.boxWidth-halfWidth;
+                    drop.pos.y=precipitation.origin.y+nextRandom()*precipitation.boxHeight;
+                    drop.pos.z=precipitation.origin.z+nextRandom()*precipitation.boxWidth-halfWidth;
+                    const float speed=precipitation.minSpeed+
+                        nextRandom()*(precipitation.maxSpeed-precipitation.minSpeed);
+                    const Point3F wind=precipitation.useWind?getTorchWindVelocity():Point3F{};
+                    drop.vel={wind.x,-speed+wind.y,wind.z};
+                    drop.cell=std::min(15,(int)(nextRandom()*16.0f));
+                    drop.active=true;
+                }
+            }
+        }
+    }
     precipitation.textureAge += dt;
 
     float boxY = precipitation.origin.y + precipitation.boxHeight;
@@ -6781,7 +7036,7 @@ void World::updatePrecipitation(float dt, const Point3F& camPos) {
 }
 
 void World::renderPrecipitation() {
-    if (!precipitation.active || precipitation.drops.empty()) return;
+    if (!precipitation.active || !precipitation.visible || precipitation.drops.empty()) return;
     auto& r = Engine::instance().renderer();
     ColorF dropColor = precipitation.color;
     uint32_t texture = 0;
@@ -6871,10 +7126,12 @@ void World::renderWater() {
     GLboolean depthWriteWasOn = GL_TRUE;
     glGetBooleanv(GL_DEPTH_WRITEMASK, &depthWriteWasOn);
     GLint blendSrcRGB, blendDstRGB, blendSrcAlpha, blendDstAlpha;
+    GLint polygonMode[2]={GL_FILL,GL_FILL};
     glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRGB);
     glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRGB);
     glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcAlpha);
     glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstAlpha);
+    glGetIntegerv(GL_POLYGON_MODE,polygonMode);
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
@@ -6888,6 +7145,7 @@ void World::renderWater() {
         // its rendered material.
         if (!waterBodyCanAffectSurface(body.active, body.liquidType)) continue;
         if (body.surfaceFrames.empty()) continue;
+        glPolygonMode(GL_FRONT_AND_BACK,body.wireframe?GL_LINE:GL_FILL);
         const FluidInfo info = fluidSetInfo(body.fluidX0, body.fluidY0, body.sizeX, body.sizeY);
         if (!body.fluidBuilt) {
             // The accepted blocks' 5x5 vertices, in fluid space (one rep).
@@ -6970,6 +7228,18 @@ void World::renderWater() {
     glDepthMask(depthWriteWasOn);
     glBlendFuncSeparate((GLenum)blendSrcRGB, (GLenum)blendDstRGB,
                         (GLenum)blendSrcAlpha, (GLenum)blendDstAlpha);
+    glPolygonMode(GL_FRONT,(GLenum)polygonMode[0]);
+    glPolygonMode(GL_BACK,(GLenum)polygonMode[1]);
+}
+
+bool World::toggleWaterWireframe(const std::string& name) {
+    for (auto& body:waterBodies) {
+        if (strcasecmp(body.name.c_str(),name.c_str())!=0) continue;
+        body.wireframe=!body.wireframe;
+        if (!water.name.empty()&&strcasecmp(water.name.c_str(),body.name.c_str())==0) water.wireframe=body.wireframe;
+        return true;
+    }
+    return false;
 }
 
 Game::Game() : pl(new Player), w(new World) {
@@ -7296,6 +7566,8 @@ void Game::clearMissionAudio() {
     shapeBaseSoundSources.clear();
     for (auto& [ghost, source] : demoJetSoundSources) audio.releaseSource(source);
     demoJetSoundSources.clear();
+    for (auto& [ghost, source] : demoVehicleWakeSoundSources) audio.releaseSource(source);
+    demoVehicleWakeSoundSources.clear();
     audio.setUnderwater(false);
     audio.clearEnvironmentState();
     for (auto* source : emitterSources) audio.releaseSource(source);
@@ -7430,6 +7702,18 @@ void Game::update(float dt) {
     // ShapeBase::processTick: SB::DFDec and SB::WODec (0.007) per 32 ms tick.
     if (damageFlash > 0.0f) damageFlash = std::max(0.0f, damageFlash - feedbackDt * (0.007f / 0.032f));
     if (whiteOut > 0.0f) whiteOut = std::max(0.0f, whiteOut - feedbackDt * (0.007f / 0.032f));
+    if (invincibleRemaining > 0.0f) {
+        if (invincibleEffect >= 0.3f * invincibleFade + 0.05f && invincibleDelta > 0.0f)
+            invincibleDelta = -invincibleSpeed;
+        else if (invincibleEffect <= 0.05f && invincibleDelta < 0.0f) {
+            invincibleDelta = invincibleSpeed;
+            invincibleFade = invincibleTime > 0.0f ? invincibleRemaining / invincibleTime : 1.0f;
+        }
+        invincibleEffect += invincibleDelta;
+        invincibleRemaining = std::max(0.0f, invincibleRemaining - feedbackDt);
+    } else {
+        invincibleEffect = 0.0f;
+    }
 
     if (gameState == Playing || LiveMovePolicy::shouldAdvanceLivePlaybackInShell(
             gameState == MenuScreen, demoLive, demoPlaying)) {
@@ -7519,6 +7803,35 @@ void Game::update(float dt) {
                     demoParser->onSendPacketTrigger();
                 } else if (block->type == T2Demo::BlockTypePacket) {
                     PacketData pd = demoParser->parsePacket(block->data.data(), block->data.size(), demoBlocksDone - 1);
+                    if (w) {
+                        const auto& tracker=demoParser->getGhostTracker();
+                        for (int index:tracker.getAllIndices()) {
+                            const GhostEntry* ghost=tracker.getGhost(index);
+                            if (!ghost||!ghostClassIs(ghost->className,"Precipitation")) continue;
+                            auto prop=[&](const char* name) -> std::string {
+                                for (const auto& [key,value]:ghost->sceneProps) if (key==name) return value;
+                                return {};
+                            };
+                            const int serial=std::atoi(prop("stormSerial").c_str());
+                            const int percentageRevision=std::atoi(prop("percentageRevision").c_str());
+                            const bool visible=prop("stormShow").empty()||std::atoi(prop("stormShow").c_str())!=0;
+                            if (serial==w->precipitation.stormSerial&&
+                                percentageRevision==w->precipitation.percentageRevision&&
+                                visible==w->precipitation.visible) continue;
+                            const auto& blocks=demoParser->getInitialBlock().dataBlocks;
+                            const auto dataBlock=ghost->hasDatablock?blocks.find(ghost->datablockId):blocks.end();
+                            const V12::DecodedDataBlock* data=dataBlock==blocks.end()?nullptr:&dataBlock->second.decoded;
+                            w->setScenePrecipitation(prop,[&](const char* field) -> std::string {
+                                if (!data||!data->hasPrecipitation) return {};
+                                const std::string name=field;
+                                if (name=="sizex") return std::to_string(data->precipitationSizeX);
+                                if (name=="sizey") return std::to_string(data->precipitationSizeY);
+                                if (name=="type") return std::to_string(data->precipitationType);
+                                if (name=="materiallist") return data->precipitationMaterialList;
+                                return {};
+                            });
+                        }
+                    }
                     if (demoLive) forwardLiveEvents(pd);
                     // Collect chat/server events for the event pane
                     for (size_t eventIndex = 0; eventIndex < pd.events.size(); ++eventIndex) {
@@ -8196,6 +8509,55 @@ void Game::render(float dt) {
 
     auto& eng = Engine::instance();
     auto& r = eng.renderer();
+    if (demoParser&&r.sky) {
+        const GhostEntry* skyGhost=nullptr;
+        for (int index:demoParser->getGhostTracker().getAllIndices())
+            if (const GhostEntry* ghost=demoParser->getGhostTracker().getGhost(index);
+                ghost&&ghost->className=="Sky") { skyGhost=ghost; break; }
+        if (skyGhost) {
+            auto prop=[&](const char* name) -> const std::string* {
+                for (const auto& [key,value]:skyGhost->sceneProps) if (key==name) return &value;
+                return nullptr;
+            };
+            auto number=[&](const char* name,float fallback) {
+                const std::string* value=prop(name);
+                return value?std::strtof(value->c_str(),nullptr):fallback;
+            };
+            auto boolean=[&](const char* name,bool fallback) {
+                const std::string* value=prop(name);
+                return value?(!strcasecmp(value->c_str(),"true")||std::atof(value->c_str())!=0.0):fallback;
+            };
+            r.sky->cloudLayersVisible=boolean("stormCloudsOn",r.sky->cloudLayersVisible);
+            r.sky->stormFogShow(boolean("stormFogOn",r.sky->fogVolumesVisible));
+            const float now=static_cast<float>(gameTime());
+            const float cloudState=number("stormCloudState",-1.0f);
+            const float cloudDuration=number("stormCloudTime",-1.0f);
+            if (cloudState>=0.0f&&(!r.sky->haveRemoteCloudStorm||r.sky->remoteCloudState!=(int)cloudState||
+                                   r.sky->remoteCloudDuration!=cloudDuration)) {
+                const bool visible=cloudState==1.0f?true:cloudState==2.0f?false:r.sky->cloudLayersVisible;
+                r.sky->setCloudStorm(visible,std::max(0.0f,cloudDuration),now);
+                r.sky->remoteCloudState=(int)cloudState;
+                r.sky->remoteCloudDuration=cloudDuration;
+                r.sky->haveRemoteCloudStorm=true;
+            }
+            const float fogTarget=number("stormFogEndPercentage",-1.0f);
+            const float fogDuration=number("stormFogTime",-1.0f);
+            if (fogTarget>=0.0f&&(!r.sky->haveRemoteFogStorm||r.sky->remoteFogTarget!=fogTarget||
+                                  r.sky->remoteFogDuration!=fogDuration)) {
+                const float current=number("stormFogPercentage",r.sky->stormFogOpacity(now));
+                const float elapsed=number("stormFogElapsed",0.0f)*0.001f;
+                r.sky->stormFogStart=std::clamp(current,0.0f,1.0f);
+                r.sky->stormFogTarget=std::clamp(fogTarget,0.0f,1.0f);
+                r.sky->stormFogDuration=std::max(0.0f,fogDuration);
+                r.sky->stormFogStartTime=now-elapsed;
+                r.sky->haveRemoteFogStorm=true;
+                r.sky->remoteFogTarget=fogTarget;
+                r.sky->remoteFogDuration=fogDuration;
+            }
+            r.sky->setRealFog((int32_t)number("realFog",0.0f),number("realFogMax",0.0f),
+                              number("realFogMin",0.0f),number("realFogSpeed",0.0f));
+        }
+    }
     auto applyShapeBaseAudio = [&](GhostEntry& ghost, int ghostIndex, const Vec3& position,
                                    const std::map<uint32_t, ParsedDataBlock>& blocks) {
         auto& audio = eng.audio();
@@ -8240,6 +8602,62 @@ void Game::render(float dt) {
             }
             it->second->setPosition(Math::torquePointToYUp({position.x, position.y, position.z}));
         }
+    };
+    auto drawShieldImpact = [&](int ghostIndex,const GhostEntry& ghost,const MatrixF& model,
+                                const DTSShape& shape,float now) {
+        if (!ghost.hasShield||!ghost.shieldRevision) return;
+        auto& effect=shieldImpactRenderStates[ghostIndex];
+        if (effect.revision!=ghost.shieldRevision) {
+            effect.revision=ghost.shieldRevision;
+            effect.startTime=now;
+        }
+        constexpr float lifetime=0.3f;
+        const float age=now-effect.startTime;
+        if (age<0.0f||age>=lifetime) return;
+        Point3F normal=Math::torquePointToYUp(
+            {ghost.shieldNormal.x,ghost.shieldNormal.y,ghost.shieldNormal.z});
+        const float normalLength=std::sqrt(normal.x*normal.x+normal.y*normal.y+normal.z*normal.z);
+        if (!(normalLength>1e-6f)) return;
+        normal={normal.x/normalLength,normal.y/normalLength,normal.z/normalLength};
+        const MatrixF shapeModel=model*shape.upOrientation();
+        const Point3F center=shapeModel.transform(shape.boundsCenter());
+        const float baseRadius=std::max(0.2f,shape.boundsRadius());
+        const Point3F hit{center.x+normal.x*baseRadius*0.75f,
+                          center.y+normal.y*baseRadius*0.75f,
+                          center.z+normal.z*baseRadius*0.75f};
+        Point3F reference=std::abs(normal.y)<0.9f?Point3F{0,1,0}:Point3F{1,0,0};
+        Point3F tangent{normal.y*reference.z-normal.z*reference.y,
+                        normal.z*reference.x-normal.x*reference.z,
+                        normal.x*reference.y-normal.y*reference.x};
+        const float tangentLength=std::sqrt(tangent.x*tangent.x+tangent.y*tangent.y+tangent.z*tangent.z);
+        if (!(tangentLength>1e-6f)) return;
+        tangent={tangent.x/tangentLength,tangent.y/tangentLength,tangent.z/tangentLength};
+        Point3F bitangent{normal.y*tangent.z-normal.z*tangent.y,
+                          normal.z*tangent.x-normal.x*tangent.z,
+                          normal.x*tangent.y-normal.y*tangent.x};
+        const float phase=age/lifetime;
+        const float radius=baseRadius*(0.12f+0.18f*phase);
+        const float strength=std::clamp(ghost.shieldLevel,0.0f,1.0f);
+        const ColorF color{0.35f,0.8f,1.0f,(1.0f-phase)*(0.25f+0.75f*strength)};
+        GLboolean blendWasOn=glIsEnabled(GL_BLEND);
+        GLint blendSrc=GL_ONE,blendDst=GL_ZERO;
+        glGetIntegerv(GL_BLEND_SRC_RGB,&blendSrc);
+        glGetIntegerv(GL_BLEND_DST_RGB,&blendDst);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+        constexpr int segments=24;
+        Point3F previous{};
+        for (int i=0;i<=segments;++i) {
+            const float angle=2.0f*Math::PI*(float)i/segments;
+            const float c=std::cos(angle),s=std::sin(angle);
+            const Point3F point{hit.x+radius*(tangent.x*c+bitangent.x*s),
+                                hit.y+radius*(tangent.y*c+bitangent.y*s),
+                                hit.z+radius*(tangent.z*c+bitangent.z*s)};
+            if (i) r.drawLine(previous,point,color);
+            previous=point;
+        }
+        glBlendFunc((GLenum)blendSrc,(GLenum)blendDst);
+        if (!blendWasOn) glDisable(GL_BLEND);
     };
     r.beginFrame({0.3f, 0.5f, 0.8f, 1.0f});
     DTSShape::advanceCloakShift();
@@ -8702,6 +9120,41 @@ void Game::render(float dt) {
         r.setDynamicLights(lights);
     }
     w->render(finalCam, dt);
+    if (mapperMode && gNavGraph) {
+        for (int32_t i = 0; i < gNavGraph->numNodesAll(); ++i) {
+            GraphNode* node = gNavGraph->lookupNode(i);
+            if (!node || !node->test(GraphNode::Render0)) continue;
+            const ColorF color = node->indoor() ? ColorF{1.0f, 0.55f, 0.15f, 0.9f}
+                                                : ColorF{0.15f, 1.0f, 0.55f, 0.9f};
+            r.drawSprite(Math::torquePointToYUp(node->location()), 0.22f, color);
+            GraphEdgeArray edges = node->getEdges(nullptr);
+            while (GraphEdge* edge = edges++) {
+                if (edge->mDest <= i || edge->mDest >= gNavGraph->numNodesAll()) continue;
+                GraphNode* neighbor = gNavGraph->lookupNode(edge->mDest);
+                if (!neighbor || !neighbor->test(GraphNode::Render0)) continue;
+                const ColorF edgeColor = edge->isJetting() ? ColorF{0.8f, 0.45f, 1.0f, 0.8f}
+                                                            : ColorF{0.85f, 0.9f, 1.0f, 0.65f};
+                r.drawLine(Math::torquePointToYUp(node->location()),
+                           Math::torquePointToYUp(neighbor->location()), edgeColor);
+            }
+            if (node->indoor()) {
+                const GraphVolume& volume = gNavGraph->fetchVolume(node, true);
+                const size_t wallCount = volume.mCount >= 2 ? (size_t)(volume.mCount - 2) : 0;
+                if (wallCount >= 3 && volume.mCorners.size() == wallCount * 2) {
+                    for (size_t wall = 0; wall < wallCount; ++wall) {
+                        const size_t next = (wall + 1) % wallCount;
+                        const Point3F floorA = Math::torquePointToYUp(volume.mCorners[wall]);
+                        const Point3F floorB = Math::torquePointToYUp(volume.mCorners[next]);
+                        const Point3F ceilingA = Math::torquePointToYUp(volume.mCorners[wall + wallCount]);
+                        const Point3F ceilingB = Math::torquePointToYUp(volume.mCorners[next + wallCount]);
+                        r.drawLine(floorA, floorB, color);
+                        r.drawLine(ceilingA, ceilingB, color);
+                        r.drawLine(floorA, ceilingA, color);
+                    }
+                }
+            }
+        }
+    }
     if (pl && !freeCamActive && !demoPlaying && !testShapeLoaded) pl->render();
     } // end if (!shapeViewerActive && !testShapeLoaded)
 
@@ -8968,6 +9421,12 @@ void Game::render(float dt) {
 
             // Interpolate position for smooth rendering (applies to both shape and fallback paths)
             GhostEntry* mg = const_cast<GhostEntry*>(g);
+            if (idx == controlGhostIndex && mg->hasInvincible &&
+                (invincibleGhostIndex != idx || invincibleGhostRevision != mg->invincibleRevision)) {
+                invincibleGhostIndex = idx;
+                invincibleGhostRevision = mg->invincibleRevision;
+                setInvincibleMode(mg->invincibleTime, mg->invincibleSpeed);
+            }
             Vec3 rp = p;
             if (!mg->hasRendered) {
                 mg->renderPos = p;
@@ -9138,6 +9597,8 @@ void Game::render(float dt) {
                             const float cx = (lo.x + hi.x) * 0.5f, cy = (lo.y + hi.y) * 0.5f;
                             params.topCentre = Math::torquePointToYUp({cx, cy, hi.z});
                             params.bottomCentre = Math::torquePointToYUp({cx, cy, lo.z});
+                            params.halfExtents = {(hi.x - lo.x) * 0.5f, (hi.z - lo.z) * 0.5f,
+                                                  (hi.y - lo.y) * 0.5f};
                         }
                         const ProjectilePhysics::CastRay cast = [&](const Point3F& a, const Point3F& b,
                                                                      ProjectilePhysics::RayHit& hit) {
@@ -9151,6 +9612,9 @@ void Game::render(float dt) {
                         while (!mg->itemSimAtRest && now - mg->itemSimTime >= ItemPhysics::TickSeconds &&
                                guard++ < 64) {
                             mg->itemSimPrevPos = mg->itemSimPos;
+                            const auto zone = w->physicalZoneEffect(pos);
+                            params.gravityMod = data.itemGravityMod * zone.gravityMod;
+                            params.appliedForce = zone.appliedForce;
                             mg->itemSimAtRest = ItemPhysics::step(pos, vel, params, cast);
                             mg->itemSimPos = {pos.x, -pos.z, pos.y};
                             mg->itemSimVel = {vel.x, -vel.z, vel.y};
@@ -10244,10 +10708,12 @@ void Game::render(float dt) {
                 }
 
                 // Node overrides for turret barrel and player head
-                 DTSShape::NodeOverride overrides[8];
+                 DTSShape::NodeOverride overrides[64];
                  int numOverrides = 0;
-                 appendWheelNodeOverrides(*g, *shape, dt, overrides, numOverrides,
-                                          8, mg->wheelRotation);
+                 appendWheelNodeOverrides(*const_cast<GhostEntry*>(g), *shape, nativeDatablocks,
+                                          rp, mg->renderRotation,
+                                          dt, overrides, numOverrides,
+                                          64, mg->wheelRotation);
                  // Player head aim direction
                 // Absolute head overrides would detach the head from an
                 // animated body; animated players need the head/look blend
@@ -10256,7 +10722,7 @@ void Game::render(float dt) {
                     (mg->headPitch != 0.0f || mg->headYaw != 0.0f)) {
                     int headNode = shape->findNode("head");
                     if (headNode < 0) headNode = shape->findNode("mount4");
-                     if (headNode >= 0 && numOverrides < 8) {
+                      if (headNode >= 0 && numOverrides < 64) {
                         overrides[numOverrides].nodeIndex = headNode;
                         if (headNode < (int)shape->defaultTransforms.size())
                             overrides[numOverrides].transform = shape->defaultTransforms[headNode];
@@ -10439,6 +10905,7 @@ void Game::render(float dt) {
                     shape->render(DTSShape::SelectDetail, numOverrides > 0 ? overrides : nullptr,
                                   numOverrides);
                 }
+                drawShieldImpact(idx,*g,model,*shape,(float)demoTime);
                 shape->cloakTextureOverride = nullptr;
                 shape->alphaScale = 1.0f;
                 zapDrawCount = shadowDraws.size();
@@ -10554,11 +11021,10 @@ void Game::render(float dt) {
                         block != blocks.end() ? &block->second.decoded : nullptr;
                     if (data && !data->vehicleJetEmitters.empty()) {
                         const MatrixF world = model * shape->upOrientation();
-                        const float mass = data->shapeMass > 0.0f ? data->shapeMass : 1.0f;
-                        const Vec3 torqueVelocity = g->hasLinearMomentum
-                            ? Vec3{g->linearMomentum.x / mass, g->linearMomentum.y / mass,
-                                   g->linearMomentum.z / mass}
-                            : Vec3{0, 0, 0};
+                        const Point3F ghostVelocity=VehiclePhysics::vehicleGhostLinearVelocity(
+                            g->hasLinearMomentum?Point3F{g->linearMomentum.x,g->linearMomentum.y,
+                                g->linearMomentum.z}:Point3F{});
+                        const Vec3 torqueVelocity{ghostVelocity.x,ghostVelocity.y,ghostVelocity.z};
                         const Point3F velocity = Math::torquePointToYUp(
                             {torqueVelocity.x, torqueVelocity.y, torqueVelocity.z});
                         auto syncAt = [&](const char* nodeName, uint32_t emitterRef, int code,
@@ -10584,7 +11050,7 @@ void Game::render(float dt) {
                             const float speed = std::fabs(torqueVelocity.x * forward.x +
                                 torqueVelocity.y * forward.y + torqueVelocity.z * forward.z);
                             const float scale = VehicleJets::contrailScale(speed,
-                                data->vehicleMinTrailSpeed, data->vehicleManeuveringForce / mass);
+                                data->vehicleMinTrailSpeed, data->vehicleMaxForwardSpeed);
                             if (scale > 0.0f)
                                 for (int k = 0; k < 4; ++k)
                                     syncAt(VehicleJets::ContrailNodes[k], data->vehicleJetEmitters[3],
@@ -10608,6 +11074,99 @@ void Game::render(float dt) {
                     }
                 }
 
+                // Vehicle::updateLiftoffDust: the body dust emitter only runs
+                // when a terrain ray from the vehicle origin reaches within
+                // triggerDustHeight; dustHeight offsets the emission point.
+                if (ObserverParity::isVehicleClass(g->className) && g->hasDatablock &&
+                    !demoMatchEnded && demoParser) {
+                    const auto& blocks=demoParser->getInitialBlock().dataBlocks;
+                    const auto block=blocks.find((uint32_t)g->datablockId);
+                    if (block!=blocks.end()) {
+                        const auto& data=block->second.decoded;
+                        if (data.isVehicleData) {
+                            const float ground=w->getTerrainHeight(renderPosition.x,renderPosition.z);
+                            if (data.vehicleDustEmitter&&ground>-1e8f&&
+                                VehiclePhysics::vehicleDustSurfaceEligible(
+                                    renderPosition.y,ground,data.vehicleTriggerDustHeight)) {
+                                const Point3F ghostVelocity=VehiclePhysics::vehicleGhostLinearVelocity(
+                                    g->hasLinearMomentum?Point3F{g->linearMomentum.x,g->linearMomentum.y,
+                                        g->linearMomentum.z}:Point3F{});
+                                const Point3F velocity=Math::torquePointToYUp(ghostVelocity);
+                                const Point3F dustPosition{renderPosition.x,ground+data.vehicleDustHeight,
+                                                           renderPosition.z};
+                                w->syncNodeEmitter(((int64_t)idx<<8)|12,data.vehicleDustEmitter,
+                                    dustPosition,velocity,{0,1,0},blocks);
+                            }
+
+                            const float waterLevel=w->waterSurfaceAt(rp.x,rp.y);
+                            const float vehicleHeight=shape->hasHeaderBounds
+                                ? std::fabs(shape->headerBoundsMax.y-shape->headerBoundsMin.y) : 0.0f;
+                            if (std::isfinite(waterLevel)&&VehiclePhysics::vehicleWaterContact(
+                                    rp.z,vehicleHeight,waterLevel)) {
+                                const Point3F ghostVelocity=VehiclePhysics::vehicleGhostLinearVelocity(
+                                    g->hasLinearMomentum?Point3F{g->linearMomentum.x,g->linearMomentum.y,
+                                        g->linearMomentum.z}:Point3F{});
+                                const Point3F velocity=Math::torquePointToYUp(
+                                    ghostVelocity);
+                                const float speed=std::sqrt(velocity.x*velocity.x+
+                                    velocity.y*velocity.y+velocity.z*velocity.z);
+                                const float emissionScale=VehiclePhysics::vehicleFrothEmissionScale(
+                                    speed,data.vehicleSplashVelEpsilon,data.vehicleSplashFreqMod);
+                                const Point3F waterPoint=Math::torquePointToYUp({rp.x,rp.y,waterLevel});
+                                for (size_t i=0;i<data.vehicleSplashEmitters.size();++i)
+                                    if (data.vehicleSplashEmitters[i])
+                                        w->syncNodeEmitter(((int64_t)idx<<8)|(13+(int64_t)i),
+                                            data.vehicleSplashEmitters[i],waterPoint,velocity,{0,1,0},
+                                            blocks,emissionScale);
+                            }
+                            const uint32_t wakeRef=data.vehicleWaterSounds.size()>4
+                                ? data.vehicleWaterSounds[4] : 0;
+                            const int wakeKey=idx;
+                            auto& audio=Engine::instance().audio();
+                            auto wake=demoVehicleWakeSoundSources.find(wakeKey);
+                            if (std::isfinite(waterLevel)&&VehiclePhysics::vehicleWaterContact(
+                                    rp.z,vehicleHeight,waterLevel)&&wakeRef&&audio.isInitialized()) {
+                                const Point3F soundPosition=Math::torquePointToYUp({rp.x,rp.y,waterLevel});
+                                if (wake==demoVehicleWakeSoundSources.end()) {
+                                    if (SoundSource* source=playNativeAudioProfile(audio,blocks,wakeRef,
+                                            soundPosition,true,true))
+                                        wake=demoVehicleWakeSoundSources.emplace(wakeKey,source).first;
+                                }
+                                if (wake!=demoVehicleWakeSoundSources.end())
+                                    wake->second->setPosition(soundPosition);
+                            } else if (wake!=demoVehicleWakeSoundSources.end()) {
+                                audio.releaseSource(wake->second);
+                                demoVehicleWakeSoundSources.erase(wake);
+                            }
+
+                            const int damageEmitter=VehiclePhysics::vehicleDamageSmokeEmitter(
+                                1.0f-std::clamp(g->health/100.0f,0.0f,1.0f),
+                                data.vehicleDamageLevelTolerance);
+                            if (damageEmitter>=0&&damageEmitter<(int)data.vehicleDamageEmitters.size()) {
+                                const Point3F ghostVelocity=VehiclePhysics::vehicleGhostLinearVelocity(
+                                    g->hasLinearMomentum?Point3F{g->linearMomentum.x,g->linearMomentum.y,
+                                        g->linearMomentum.z}:Point3F{});
+                                const Point3F velocity=Math::torquePointToYUp(ghostVelocity);
+                                const MatrixF vehicleModel=model*shape->upOrientation();
+                                const int areaCount=std::clamp(data.vehicleDamageEmitterAreas,0,2);
+                                for (int area=0;area<areaCount;++area) {
+                                    const V12Vec3& authored=data.vehicleDamageEmitterOffsets[(size_t)area];
+                                    const Point3F point=vehicleModel.transform(Math::torquePointToYUp(
+                                        {authored.x,authored.y,authored.z}));
+                                    const float localWaterLevel=w->waterSurfaceAt(point.x,-point.z);
+                                    const bool submerged=std::isfinite(localWaterLevel)&&point.y<=localWaterLevel;
+                                    const size_t emitterIndex=submerged?2u:(size_t)damageEmitter;
+                                    if (emitterIndex>=data.vehicleDamageEmitters.size()) continue;
+                                    const uint32_t emitterRef=data.vehicleDamageEmitters[emitterIndex];
+                                    if (emitterRef)
+                                        w->syncNodeEmitter(((int64_t)idx<<8)|(15+area),emitterRef,point,
+                                            velocity,{0,1,0},blocks);
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Render mounted weapons for player ghosts
                 if (isPlayer) {
                     for (int img = 0; img < 8; img++) {
@@ -10616,18 +11175,21 @@ void Game::render(float dt) {
                         // Weapon images must resolve from the streamed datablock.
                         const char* wPath = nullptr;
                         std::string dynamicPath;
+                        const V12::DecodedDataBlock* imageDataBlock = nullptr;
                         if (demoParser) {
                             const auto& ib = demoParser->getInitialBlock();
                             auto wit = ib.datablockWeaponShapes.find(dbId);
                              if (wit != ib.datablockWeaponShapes.end()) {
                                  // ShapeBaseImageData shapeFile is relative to shapes/.
-                                 dynamicPath = normalizeShapePath(wit->second);
-                                 wPath = dynamicPath.c_str();
-                                 const auto db = ib.dataBlocks.find((uint32_t)dbId);
-                                 if (db != ib.dataBlocks.end() && db->second.decoded.hasMountPoint)
-                                     mg->mountedImages[img].mountPoint =
-                                         (int)db->second.decoded.mountPoint;
-                             }
+                                  dynamicPath = normalizeShapePath(wit->second);
+                                  wPath = dynamicPath.c_str();
+                                  const auto db = ib.dataBlocks.find((uint32_t)dbId);
+                                  if (db != ib.dataBlocks.end()) {
+                                      imageDataBlock = &db->second.decoded;
+                                      if (imageDataBlock->hasMountPoint)
+                                          mg->mountedImages[img].mountPoint = (int)imageDataBlock->mountPoint;
+                                  }
+                              }
                         }
                         if (!wPath) continue;
 
@@ -10649,25 +11211,29 @@ void Game::render(float dt) {
                         }
                         if (!wShape || !wShape->loaded) continue;
 
-                        // Torque mounts the image's Mountpoint node to the
-                        // owning shape's mountN node. The image datablock's
-                        // mountPoint, rather than the image slot, selects N.
-                        MatrixF mountedModel = model * shape->upOrientation();
-                        const int mountPoint = mg->mountedImages[img].mountPoint;
-                        std::string mountName = "mount" + std::to_string(mountPoint);
-                        int mountNode = shape->findNode(mountName.c_str());
-                        if (mountNode < 0 && mountPoint == 0) mountNode = shape->findNode("rhand");
-                        // Mount to the node as posed by this frame's animation.
-                        const auto& mountNodes = shape->animatedNodeWorld.size() ==
-                            shape->defaultTransforms.size() ? shape->animatedNodeWorld
-                                                            : shape->defaultTransforms;
-                        if (mountNode >= 0 && mountNode < (int)mountNodes.size())
-                            mountedModel = mountedModel * mountNodes[mountNode];
-                        const int imageMount = wShape->findNode("Mountpoint");
-                        if (imageMount >= 0 && imageMount < (int)wShape->defaultTransforms.size())
-                            mountedModel = mountedModel * wShape->defaultTransforms[imageMount].inverse();
-                         MatrixF imageModel = mountedModel * wShape->upOrientation();
-                         r.setModel(imageModel);
+                        auto affineToYUp = [](const V12AffineTransform& affine) {
+                            const QuatF rotation{affine.x,affine.y,affine.z,affine.w};
+                            MatrixF matrix=Math::torqueQuaternionToYUp(rotation);
+                            matrix.setTranslation(Math::torquePointToYUp(
+                                {affine.position.x,affine.position.y,affine.position.z}));
+                            return matrix;
+                        };
+                        // Parent mountN * image offset * inverse image Mountpoint.
+                        MatrixF imageModel=model*shape->upOrientation();
+                        const int mountPoint=mg->mountedImages[img].mountPoint;
+                        std::string mountName="mount"+std::to_string(mountPoint);
+                        int mountNode=shape->findNode(mountName.c_str());
+                        if (mountNode<0&&mountPoint==0) mountNode=shape->findNode("rhand");
+                        const auto& mountNodes=shape->animatedNodeWorld.size()==shape->defaultTransforms.size()
+                            ? shape->animatedNodeWorld:shape->defaultTransforms;
+                        if (mountNode>=0&&mountNode<(int)mountNodes.size()) imageModel=imageModel*mountNodes[mountNode];
+                        if (imageDataBlock&&imageDataBlock->hasImageOffsetTransform)
+                            imageModel=imageModel*affineToYUp(imageDataBlock->imageOffsetTransform);
+                        const int imageMount=wShape->findNode("Mountpoint");
+                        if (imageMount>=0&&imageMount<(int)wShape->defaultTransforms.size())
+                            imageModel=imageModel*wShape->defaultTransforms[imageMount].inverse();
+                        imageModel=imageModel*wShape->upOrientation();
+                          r.setModel(imageModel);
                          // Mounted images keep their textures; cloakable ones fade to
                          // 0.15 + (1 - level) x 0.85 (ShapeBase::renderMountedImage).
                          wShape->cloakTextureOverride = nullptr;
@@ -10718,7 +11284,7 @@ void Game::render(float dt) {
                                  intensity = std::clamp(intensity, 0.0f, 1.0f);
                                  if (intensity > 0.0f && data.shapeLightRadius > 0.0f) {
                                      const auto& c = data.shapeLightColor;
-                                     demoLights.push_back({mountedModel.m[0][3], mountedModel.m[1][3], mountedModel.m[2][3],
+                                      demoLights.push_back({imageModel.m[0][3], imageModel.m[1][3], imageModel.m[2][3],
                                                            c[0] * intensity, c[1] * intensity, c[2] * intensity,
                                                            data.shapeLightRadius});
                                  }
@@ -10779,6 +11345,11 @@ void Game::render(float dt) {
             if (gt.hasGhost(it->first)) { ++it; continue; }
             Engine::instance().audio().releaseSource(it->second);
             it = demoJetSoundSources.erase(it);
+        }
+        for (auto it = demoVehicleWakeSoundSources.begin(); it != demoVehicleWakeSoundSources.end();) {
+            if (gt.hasGhost(it->first)) { ++it; continue; }
+            Engine::instance().audio().releaseSource(it->second);
+            it = demoVehicleWakeSoundSources.erase(it);
         }
 
     }
@@ -10867,7 +11438,7 @@ void Game::render(float dt) {
              g->shape->cloakTextureOverride = cloakTexture && cloakTexture->loaded ? cloakTexture : nullptr;
              g->cloakLevel = std::clamp(g->cloakLevel + (g->cloaked ? 1.0f : -1.0f) * dt / 0.5f, 0.0f, 1.0f);
              g->shape->alphaScale = g->cloakLevel > 0.0f ? 0.125f + (1.0f - g->cloakLevel) * 0.875f : 1.0f;
-              DTSShape::NodeOverride overrides[8]{};
+               DTSShape::NodeOverride overrides[64]{};
               int overrideCount = 0;
               if (isTurretGhostClass(g->className) && g->hasTurretAim) {
                  int barrelNode = g->shape->findNode("barrel");
@@ -10883,33 +11454,76 @@ void Game::render(float dt) {
                       overrideCount = 1;
                   }
               }
-              appendWheelNodeOverrides(*g, *g->shape, dt, overrides, overrideCount,
-                                       8, g->wheelRotation);
-               const DTSShape::Animation* animation = nullptr;
-               float animationPosition = 0.0f;
-               for (const auto& thread : g->threads) {
-                   if (!thread.valid || thread.sequence < 0 ||
-                       thread.sequence >= (int)g->shape->animations.size()) continue;
-                   if (thread.state == 1 || thread.state == 3) continue;
-                   animation = &g->shape->animations[thread.sequence];
-                     const float threadTime = dtsThreadTime(thread.position, animation->duration,
-                         g->threadAnimTime, thread.timescale, thread.atEnd, thread.forward);
+                 appendWheelNodeOverrides(*g, *g->shape, nativeDatablocks, rp, g->renderRotation,
+                                          dt, overrides, overrideCount,
+                                         64, g->wheelRotation);
+                const DTSShape::Animation* animation = nullptr;
+                float animationPosition = 0.0f;
+                int animationIndex = -1;
+                for (const auto& thread : g->threads) {
+                    if (!thread.valid || thread.sequence < 0 ||
+                        thread.sequence >= (int)g->shape->animations.size()) continue;
+                    if (thread.state == 1 || thread.state == 3) continue;
+                    animation = &g->shape->animations[thread.sequence];
+                    animationIndex = thread.sequence;
+                      const float threadTime = dtsThreadTime(thread.position, animation->duration,
+                          g->threadAnimTime, thread.timescale, thread.atEnd, thread.forward);
                     animationPosition = animation->duration > 0.0f
                         ? threadTime / animation->duration : 0.0f;
-                   if (thread.atEnd) animationPosition = thread.forward ? 1.0f : 0.0f;
-                   break;
-               }
-              w->applyShapeLighting(*g->shape, g->shapeLight, model * g->shape->upOrientation(),
-                                    dt * 1000.0f);
-               if (animation)
-                   g->shape->renderAnimation(animation->name.c_str(),
-                                             animationPosition * animation->duration,
-                                             overrideCount ? overrides : nullptr, overrideCount,
-                                             DTSShape::SelectDetail);
-               else
-                   g->shape->render(DTSShape::SelectDetail, overrideCount ? overrides : nullptr,
-                                    overrideCount);
-               g->shape->cloakTextureOverride = nullptr;
+                    if (thread.atEnd) animationPosition = thread.forward ? 1.0f : 0.0f;
+                    break;
+                }
+                const bool player = ObserverParity::isPlayerClass(g->className);
+                if (player && !g->shape->actionTable.empty() && g->actionAnim >= 0 &&
+                    (g->actionAnim >= PlayerAnimation::NumTableActions || g->damageState >= 1)) {
+                    const int index = g->actionAnim < (int)g->shape->actionTable.size()
+                        ? g->shape->actionTable[g->actionAnim] : -1;
+                    if (index >= 0 && index < (int)g->shape->animations.size()) {
+                        const auto& clip = g->shape->animations[index];
+                        const float position = PlayerAnimation::sampleActionPosition(
+                            g->actionAnimPos, g->actionAtEnd, g->actionTime,
+                            (float)Timer::now(), clip.duration);
+                        const bool holds = g->actionHoldAtEnd || g->mountObject >= 0 ||
+                                           g->damageState >= 1;
+                        if (position < 1.0f || holds) {
+                            animation = &clip;
+                            animationIndex = index;
+                            animationPosition = position;
+                        }
+                    }
+                }
+                DTSShape::BlendThread blends[3]{};
+                int numBlends = 0;
+                if (player) {
+                    auto addBlend = [&](int index, float position) {
+                        if (index < 0 || index >= (int)g->shape->animations.size()) return;
+                        const auto& clip = g->shape->animations[index];
+                        if (clip.blend) blends[numBlends++] = {index, std::clamp(position, 0.0f, 1.0f) * clip.duration};
+                    };
+                    auto findIndex = [&](const char* name) {
+                        const auto* clip = findAnimation(*g->shape, name);
+                        return clip ? (int)(clip - g->shape->animations.data()) : -1;
+                    };
+                    int arm = g->armAction >= 0 && g->armAction < (int)g->shape->actionTable.size()
+                        ? g->shape->actionTable[g->armAction] : -1;
+                    if (arm < 0) arm = findIndex("look");
+                    addBlend(arm, (g->headPitch + 1.0f) * 0.5f);
+                    addBlend(findIndex("head"), (g->headPitch + 1.0f) * 0.5f);
+                    addBlend(findIndex("headside"), (g->headYaw + 1.0f) * 0.5f);
+                }
+               w->applyShapeLighting(*g->shape, g->shapeLight, model * g->shape->upOrientation(),
+                                     dt * 1000.0f);
+                if (animationIndex >= 0)
+                    g->shape->renderAnimationIndex(animationIndex,
+                                              animationPosition * g->shape->animations[animationIndex].duration,
+                                              overrideCount ? overrides : nullptr, overrideCount,
+                                              numBlends ? blends : nullptr, numBlends,
+                                              DTSShape::SelectDetail);
+                else
+                    g->shape->render(DTSShape::SelectDetail, overrideCount ? overrides : nullptr,
+                                     overrideCount);
+                drawShieldImpact(idx,*g,model,*g->shape,(float)Timer::now());
+                g->shape->cloakTextureOverride = nullptr;
                g->shape->alphaScale = 1.0f;
 
              // ShapeBase images are mounted on every owning shape, not only players.
@@ -11555,8 +12169,11 @@ void Game::connectToServer(const char* host, uint16_t port) {
                                         nativeDatablocks, 0);
                  }
              }
-             if (state->hasDamageState)
-                 ghost->damageState = state->damageState;
+              if (state->hasDamageState)
+                  ghost->damageState = state->damageState;
+              if (state->hasInvincible && serverPlayerGhostSynced &&
+                  update.index == serverPlayerGhostIndex)
+                  setInvincibleMode(state->invincibleTime, state->invincibleSpeed);
              ghost->energy = state->energy;
               if (state->hasSteering) {
                   ghost->steeringYaw = state->steeringYaw;
@@ -11565,11 +12182,20 @@ void Game::connectToServer(const char* host, uint16_t port) {
               if (state->hasFrozen) ghost->frozen = state->frozen;
              ghost->headPitch = state->headPitch;
              ghost->headYaw = state->headYaw;
-             ghost->barrelPitch = state->barrelPitch;
-             ghost->barrelYaw = state->barrelYaw;
-              ghost->hasTurretAim = state->hasTurretAim;
-              ghost->isMoving = state->moving;
-              for (int i = 0; i < 4; ++i) {
+              ghost->barrelPitch = state->barrelPitch;
+              ghost->barrelYaw = state->barrelYaw;
+               ghost->hasTurretAim = state->hasTurretAim;
+               ghost->isMoving = state->moving;
+               if (state->hasActionAnim) {
+                   ghost->actionAnim = state->actionAnim;
+                   ghost->actionHoldAtEnd = state->actionHoldAtEnd;
+                   ghost->actionAtEnd = state->actionAtEnd;
+                   ghost->actionFirstPerson = state->actionFirstPerson;
+                   ghost->actionAnimPos = state->actionAnimPosition;
+                   ghost->actionTime = (float)Timer::now();
+               }
+               if (state->hasArmAction) ghost->armAction = state->armAction;
+               for (int i = 0; i < 4; ++i) {
                   const auto& incoming = state->threads[i];
                   const bool changed = incoming.valid &&
                       (!ghost->threads[i].valid || ghost->threads[i].sequence != incoming.sequence ||
@@ -11595,9 +12221,11 @@ void Game::connectToServer(const char* host, uint16_t port) {
                   ghost->cloaked = state->cloaked;
                   ghost->hasCloak = true;
               }
-              if (state->hasShield) {
-                  ghost->shieldLevel = state->shieldLevel;
-                  ghost->hasShield = true;
+                if (state->hasShield) {
+                   ghost->shieldLevel = state->shieldLevel;
+                   ghost->shieldNormal={state->shieldNormal.x,state->shieldNormal.y,state->shieldNormal.z};
+                   ghost->shieldRevision=state->shieldRevision;
+                   ghost->hasShield = true;
               }
                 for (int i = 0; i < 8; ++i) {
                    if (!state->mountedImages[i].valid) continue;
@@ -11621,10 +12249,10 @@ void Game::connectToServer(const char* host, uint16_t port) {
                       }
                   }
                }
-               for (int i = 0; i < 6; ++i) {
-                   ghost->wheels[i].angularVelocity = state->wheels[i].angularVelocity;
-                   ghost->wheels[i].suspension = state->wheels[i].suspension;
-                   ghost->wheels[i].lateral = state->wheels[i].lateral;
+                for (int i = 0; i < 6; ++i) {
+                    ghost->wheels[i].angularVelocity = state->wheels[i].angularVelocity;
+                    ghost->wheels[i].longitudinalDeformation = state->wheels[i].longitudinalDeformation;
+                    ghost->wheels[i].lateralDeformation = state->wheels[i].lateralDeformation;
                    ghost->wheels[i].valid = state->wheels[i].valid;
                }
               if (state->hasDatablock) {
@@ -11806,34 +12434,146 @@ static bool isEffectOnlyGhostClass(const std::string& className) {
     return isProjectileGhostClass(className);
 }
 
-static void appendWheelNodeOverrides(const GhostEntry& ghost, DTSShape& shape,
+static void appendWheelNodeOverrides(GhostEntry& ghost, DTSShape& shape,
+                                     const std::map<uint32_t,ParsedDataBlock>& dataBlocks,
+                                     const Vec3& renderPosition, const Vec4& renderRotation,
                                      float dt, DTSShape::NodeOverride* overrides,
                                      int& overrideCount, int maxOverrides,
                                      float* wheelRotation) {
     if (!isWheeledVehicleGhostClass(ghost.className) || !shape.nativeDTS || !overrides ||
         !wheelRotation)
         return;
-    for (int i = 0; i < 6 && overrideCount < maxOverrides; ++i) {
-        if (!ghost.wheels[i].valid) continue;
-        // Torque's WheeledVehicle uses hub nodes as the wheel anchors. Keep
-        // wheelN as a compatibility alias for authored shapes that expose it.
-        int wheelNode = shape.findNode("hub" + std::to_string(i));
-        if (wheelNode < 0)
-            wheelNode = shape.findNode("wheel" + std::to_string(i));
-        if (wheelNode < 0) continue;
-        if (wheelNode >= (int)shape.defaultTransforms.size()) continue;
-
-        if (!ghost.frozen)
-            wheelRotation[i] += ghost.wheels[i].angularVelocity * std::max(dt, 0.0f);
-        MatrixF lateralAndSuspension;
-        lateralAndSuspension.setTranslation({ghost.wheels[i].lateral, 0.0f,
-                                              ghost.wheels[i].suspension});
-        MatrixF spin;
-        spin.setRotationAxis({1, 0, 0}, wheelRotation[i]);
-        overrides[overrideCount].nodeIndex = wheelNode;
-        overrides[overrideCount].transform = shape.defaultTransforms[wheelNode] *
-                                              lateralAndSuspension * spin;
+    auto setNodeOverride=[&](int node,const MatrixF& transform) {
+        for (int j=0;j<overrideCount;++j) {
+            if (overrides[j].nodeIndex!=node) continue;
+            overrides[j].transform=transform;
+            return;
+        }
+        if (overrideCount>=maxOverrides) return;
+        overrides[overrideCount].nodeIndex=node;
+        overrides[overrideCount].transform=transform;
         ++overrideCount;
+    };
+    std::vector<std::pair<int,float>> wheelThreads;
+    std::vector<int> wheelSequences;
+    float maxSteeringAngle=V12::DefaultMaxSteeringAngle;
+    const V12::DecodedDataBlock* wheeledData=nullptr;
+    if (ghost.hasDatablock) {
+        const auto datablock=dataBlocks.find((uint32_t)ghost.datablockId);
+        if (datablock!=dataBlocks.end()) {
+            const auto& decoded=datablock->second.decoded;
+            if (decoded.hasVehicleMaxSteeringAngle&&std::isfinite(decoded.vehicleMaxSteeringAngle)&&
+                decoded.vehicleMaxSteeringAngle>1e-6f)
+                maxSteeringAngle=decoded.vehicleMaxSteeringAngle;
+            if (decoded.isWheeledVehicleData) wheeledData=&decoded;
+        }
+    }
+    const float steerThread=wheelSteeringSequencePosition(ghost.steeringYaw,maxSteeringAngle);
+    TorqueMath::Matrix vehicleTransform=TorqueMath::matrix(TorqueMath::Quat{
+        renderRotation.x,renderRotation.y,renderRotation.z,renderRotation.w});
+    vehicleTransform[3]=renderPosition.x;
+    vehicleTransform[7]=renderPosition.y;
+    vehicleTransform[11]=renderPosition.z;
+    const auto* shapeWheelData=wheeledData
+        ? wheeledVehicleWheelData(wheeledData->shapeFile,wheeledData->wheeledTireRadius) : nullptr;
+    uint8_t wheelMask=0;
+    for (int i=0;i<6;++i)
+        if (ghost.wheels[i].valid||(shapeWheelData&&i<(int)shapeWheelData->size()))
+            wheelMask|=(uint8_t)(1u<<i);
+    const int wheelDatablock=ghost.hasDatablock?ghost.datablockId:-1;
+    const std::string wheelShapeFile=wheeledData?wheeledData->shapeFile:std::string();
+    const float decodedTireRadius=wheeledData?wheeledData->wheeledTireRadius:0.6f;
+    const float wheelTireRadius=std::isfinite(decodedTireRadius)&&decodedTireRadius>=0.0f
+        ? decodedTireRadius : 0.6f;
+    const bool wheelAssetChanged=ghost.wheelSupportDatablockId!=wheelDatablock||
+                                 ghost.wheelSupportShapeFile!=wheelShapeFile;
+    if (wheelAssetChanged) std::fill_n(wheelRotation,6,0.0f);
+    const float supportDx=renderPosition.x-ghost.wheelSupportPosition.x;
+    const float supportDy=renderPosition.y-ghost.wheelSupportPosition.y;
+    const float supportDz=renderPosition.z-ghost.wheelSupportPosition.z;
+    const float supportRotationDot=std::fabs(renderRotation.x*ghost.wheelSupportRotation.x+
+        renderRotation.y*ghost.wheelSupportRotation.y+renderRotation.z*ghost.wheelSupportRotation.z+
+        renderRotation.w*ghost.wheelSupportRotation.w);
+    const bool supportStateChanged=wheelAssetChanged||
+        ghost.wheelSupportMask!=wheelMask||ghost.wheelSupportShapeFile!=wheelShapeFile||
+        ghost.wheelSupportTireRadius!=wheelTireRadius||
+        (ghost.wheelSupportSampled&&wheelSupportPoseChanged(
+            supportDx*supportDx+supportDy*supportDy+supportDz*supportDz,supportRotationDot));
+    ghost.wheelSupportTimer+=animationDelta(dt);
+    if (shapeWheelData&&wheelMask&&wheelSupportSampleDue(
+            ghost.wheelSupportTimer,ghost.wheelSupportSampled,supportStateChanged)) {
+        for (int i=0;i<6;++i) {
+            ghost.wheelSupportExtension[i]=1.0f;
+            if (!(wheelMask&(1u<<i))||i>=(int)shapeWheelData->size()) continue;
+            Point3F surfacePos{},surfaceNormal{0,0,1};
+            (void)sampleWheeledWheelSupport(vehicleTransform,(*shapeWheelData)[(size_t)i],
+                                            wheelTireRadius,
+                                            ghost.wheelSupportExtension[i],surfacePos,surfaceNormal);
+        }
+        ghost.wheelSupportTimer=0.0f;
+        ghost.wheelSupportSampled=true;
+        ghost.wheelSupportPosition=renderPosition;
+        ghost.wheelSupportRotation=renderRotation;
+    } else if (!shapeWheelData||!wheelMask) {
+        ghost.wheelSupportSampled=false;
+    }
+    ghost.wheelSupportDatablockId=wheelDatablock;
+    ghost.wheelSupportShapeFile=wheelShapeFile;
+    ghost.wheelSupportTireRadius=wheelTireRadius;
+    ghost.wheelSupportMask=wheelMask;
+    // T2 creates each wheel thread in onNewDataBlock before the first wheel
+    // telemetry arrives; use the datablock's initial avel=0/extension=1 pose.
+    for (int i = 0; i < 6 && overrideCount < maxOverrides; ++i) {
+        const bool hasWheelData=shapeWheelData&&i<(int)shapeWheelData->size();
+        if (!ghost.wheels[i].valid&&!hasWheelData) continue;
+        const int shapeIndex=hasWheelData
+            ? wheelShapeSequenceIndex(i,(*shapeWheelData)[(size_t)i].shapeIndex) : i;
+        wheelRotation[i]=advanceWheelRotation(wheelRotation[i],
+            ghost.wheels[i].valid?ghost.wheels[i].angularVelocity:0.0f,dt,ghost.frozen);
+
+        const bool hasSteeringSequence=hasWheelData
+            ? (*shapeWheelData)[(size_t)i].steering!=WheeledVehicleObject::WheelData::None
+            : ghost.hasSteering;
+        if (hasSteeringSequence) {
+            if (const auto* turn=findAnimation(shape,("turn"+std::to_string(shapeIndex)).c_str())) {
+                const int sequence=(int)(turn-shape.animations.data());
+                wheelThreads.emplace_back(sequence,steerThread);
+                wheelSequences.push_back(sequence);
+            }
+        }
+        if (hasWheelData) {
+            if (const auto* spring=findAnimation(shape,("spring"+std::to_string(shapeIndex)).c_str())) {
+                const int sequence=(int)(spring-shape.animations.data());
+                wheelThreads.emplace_back(sequence,
+                    wheelSpringSequencePosition(ghost.wheelSupportExtension[i]));
+                wheelSequences.push_back(sequence);
+            }
+        }
+        const auto* wheel=findAnimation(shape,("wheel"+std::to_string(shapeIndex)).c_str());
+        if (wheel) {
+            const int sequence=(int)(wheel-shape.animations.data());
+            wheelThreads.emplace_back(sequence,wheelRotationSequencePosition(wheelRotation[i]));
+            wheelSequences.push_back(sequence);
+        } else {
+            // Some authored shapes expose a wheel/hub node without a wheelN
+            // sequence; retain the fallback spin for those assets.
+            int wheelNode=shape.findNode("hub"+std::to_string(shapeIndex));
+            if (wheelNode<0) wheelNode=shape.findNode("wheel"+std::to_string(shapeIndex));
+            if (wheelNode>=0&&wheelNode<(int)shape.defaultTransforms.size()) {
+                MatrixF spin;
+                spin.setRotationAxis({1,0,0},wheelRotation[i]);
+                setNodeOverride(wheelNode,shape.defaultTransforms[(size_t)wheelNode]*spin);
+            }
+        }
+    }
+    if (!wheelThreads.empty()) {
+        const auto pose=dtsThreadsPose(shape,wheelThreads);
+        for (int sequence:wheelSequences) {
+            for (const auto& key:shape.animations[(size_t)sequence].keyframes) {
+                if (key.nodeIndex<0||key.nodeIndex>=(int)pose.size()) continue;
+                setNodeOverride(key.nodeIndex,pose[(size_t)key.nodeIndex]);
+            }
+        }
     }
 }
 
@@ -12482,6 +13222,35 @@ void Game::pumpLiveClient() {
         }
         for (const auto& ev : pd.events) ghostAlwaysDone = ghostAlwaysDone || ev.ghostMessage == 0;
         forwardLiveEvents(pd);
+        if (w && demoParser) {
+            const auto& tracker=demoParser->getGhostTracker();
+            for (int index:tracker.getAllIndices()) {
+                const GhostEntry* ghost=tracker.getGhost(index);
+                if (!ghost||!ghostClassIs(ghost->className,"Precipitation")) continue;
+                auto prop=[&](const char* name) -> std::string {
+                    for (const auto& [key,value]:ghost->sceneProps) if (key==name) return value;
+                    return {};
+                };
+                const int serial=std::atoi(prop("stormSerial").c_str());
+                const int percentageRevision=std::atoi(prop("percentageRevision").c_str());
+                const bool visible=prop("stormShow").empty()||std::atoi(prop("stormShow").c_str())!=0;
+                if (serial==w->precipitation.stormSerial&&
+                    percentageRevision==w->precipitation.percentageRevision&&
+                    visible==w->precipitation.visible) continue;
+                const auto& blocks=demoParser->getInitialBlock().dataBlocks;
+                const auto block=ghost->hasDatablock?blocks.find(ghost->datablockId):blocks.end();
+                const V12::DecodedDataBlock* data=block==blocks.end()?nullptr:&block->second.decoded;
+                w->setScenePrecipitation(prop,[&](const char* field) -> std::string {
+                    if (!data||!data->hasPrecipitation) return {};
+                    const std::string name=field;
+                    if (name=="sizex") return std::to_string(data->precipitationSizeX);
+                    if (name=="sizey") return std::to_string(data->precipitationSizeY);
+                    if (name=="type") return std::to_string(data->precipitationType);
+                    if (name=="materiallist") return data->precipitationMaterialList;
+                    return {};
+                });
+            }
+        }
         if (ghostAlwaysDone && startLiveWorld()) break;
     }
 }
@@ -13099,6 +13868,11 @@ void Game::resetDemoEffects() {
     demoAudioEventsPlayed.clear();
     damageFlash = -1.0f;
     whiteOut = -1.0f;
+    invincibleTime = invincibleRemaining = invincibleEffect = 0.0f;
+    invincibleSpeed = invincibleDelta = 0.0f;
+    invincibleFade = 1.0f;
+    invincibleGhostIndex = -1;
+    invincibleGhostRevision = 0;
     if (w) w->clearEffects();
 }
 
@@ -13269,6 +14043,11 @@ bool Game::tryLoadDemoMission(const std::string& mission, bool resetParserState)
     targetFinderShown = false;
     damageFlash = -1.0f;
     whiteOut = -1.0f;
+    invincibleTime = invincibleRemaining = invincibleEffect = 0.0f;
+    invincibleSpeed = invincibleDelta = 0.0f;
+    invincibleFade = 1.0f;
+    invincibleGhostIndex = -1;
+    invincibleGhostRevision = 0;
     auto& missionGui = Engine::instance().guiRenderer();
     missionGui.clearDialogs();
     missionGui.setContent("PlayGui");
@@ -13296,6 +14075,8 @@ void Game::setDemoMatchEnded(bool ended) {
     shapeBaseSoundSources.clear();
     for (auto& [ghost, source] : demoJetSoundSources) audio.releaseSource(source);
     demoJetSoundSources.clear();
+    for (auto& [ghost, source] : demoVehicleWakeSoundSources) audio.releaseSource(source);
+    demoVehicleWakeSoundSources.clear();
     clearProjectileAudio();
     Console::instance().printf(LogLevel::Info, "Demo: match ended at %.1f s", demoTime);
 }
@@ -13382,6 +14163,11 @@ void Game::resetLiveMissionState() {
     serverPlayerGhostSynced = false;
     damageFlash = -1.0f;
     whiteOut = -1.0f;
+    invincibleTime = invincibleRemaining = invincibleEffect = 0.0f;
+    invincibleSpeed = invincibleDelta = 0.0f;
+    invincibleFade = 1.0f;
+    invincibleGhostIndex = -1;
+    invincibleGhostRevision = 0;
     if (w) w->clearEffects();
     if (w) w->resetTriggerTracking();
     if (hud) hud->resetState();

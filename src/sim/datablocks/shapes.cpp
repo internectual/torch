@@ -22,13 +22,14 @@
 
 namespace DataBlockPack {
 
-// ShapeBaseImageData::offsetTransform from the "offset" (TypeMatrixPosition)
-// and "rotation" (TypeMatrixRotation: axis + degrees) fields.
-std::array<float, 16> imageOffsetTransform(const Context& c) {
+// ShapeBaseImageData matrices from their TypeMatrixPosition and
+// TypeMatrixRotation (axis + degrees) persist fields.
+static std::array<float, 16> imageTransformFields(const Context& c, const char* offsetField,
+                                                   const char* rotationField) {
     std::array<float, 16> m = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    if (c.has("rotation")) {
+    if (c.has(rotationField)) {
         float ax = 0, ay = 0, az = 0, deg = 0;
-        std::sscanf(c.str("rotation").c_str(), "%g %g %g %g", &ax, &ay, &az, &deg);
+        std::sscanf(c.str(rotationField).c_str(), "%g %g %g %g", &ax, &ay, &az, &deg);
         const float angle = deg * (float)(M_PI / 180.0);
         const float s = std::sin(angle * 0.5f), co = std::cos(angle * 0.5f);
         const float x = ax * s, y = ay * s, z = az * s, qw = co;
@@ -43,12 +44,20 @@ std::array<float, 16> imageOffsetTransform(const Context& c) {
             m[2] = xz - wy;       m[6] = yz + wx;       m[10] = 1 - (xx + yy);
         }
     }
-    if (c.has("offset")) {
+    if (c.has(offsetField)) {
         float p[4] = {0, 0, 0, 1};
-        std::sscanf(c.str("offset").c_str(), "%g %g %g %g", &p[0], &p[1], &p[2], &p[3]);
+        std::sscanf(c.str(offsetField).c_str(), "%g %g %g %g", &p[0], &p[1], &p[2], &p[3]);
         m[3] = p[0]; m[7] = p[1]; m[11] = p[2]; m[15] = p[3];
     }
     return m;
+}
+
+std::array<float, 16> imageOffsetTransform(const Context& c) {
+    return imageTransformFields(c, "offset", "rotation");
+}
+
+std::array<float, 16> imageEyeOffsetTransform(const Context& c) {
+    return imageTransformFields(c, "eyeOffset", "eyeRotation");
 }
 
 namespace {
@@ -307,7 +316,7 @@ void vehicle(Context& c, float maxSteeringAngle) {
     writeF32(c, "cameraLag", 0.0f);
     writeF32(c, "triggerDustHeight", 3.0f);
     writeF32(c, "dustHeight", 1.0f);
-    writeF32(c, "numDmgEmitterAreas", 0.0f);
+    writeS32(c, "numDmgEmitterAreas", 0);
     writeF32(c, "exitSplashSoundVelocity", 2.0f);
     writeF32(c, "softSplashSoundVelocity", 1.0f);
     writeF32(c, "mediumSplashSoundVelocity", 2.0f);
@@ -475,11 +484,9 @@ void item(Context& c) {
 // --------------------------------------------------------------------------
 // ShapeBaseImageData::packData (retail layout).
 
-// offsetTransform written as BitStream::writeAffineTransform when it is not
-// the identity.
-void writeOffsetTransform(Context& c) {
+// MatrixF::writeAffineTransform when the authored matrix is not identity.
+void writeAffineTransform(Context& c, const std::array<float, 16>& offset) {
     auto& w = c.w;
-    const std::array<float, 16> offset = imageOffsetTransform(c);
     const float* m = offset.data();
     static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     if (w.writeFlag(std::equal(m, m + 16, identity))) return;
@@ -515,6 +522,10 @@ void writeOffsetTransform(Context& c) {
     w.writeF32(q[1]);
     w.writeF32(q[2]);
     w.writeFlag(q[3] < 0.0f);
+}
+
+void writeOffsetTransform(Context& c) {
+    writeAffineTransform(c, imageOffsetTransform(c));
 }
 
 void shapeImage(Context& c) {

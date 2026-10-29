@@ -9,6 +9,7 @@
 #include "render/dts_detail.h"
 #include "game/animation_parity.h"
 #include "core/engine.h"
+#include "fs/path_policy.h"
 #include "stb_image.h"
 #include <GL/glew.h>
 #include <SDL3/SDL.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <fstream>
 #include <algorithm>
 
 static constexpr int kMaxFontTextureDimension = 4096;
@@ -75,6 +77,8 @@ void TerrainBlock::reset() {
     detailTextures.clear();
     normalTextures.clear();
     textureNames.clear();
+    splatPixels0.clear();
+    splatPixels1.clear();
     heights.clear();
     emptySquares.clear();
     size = 256;
@@ -84,6 +88,56 @@ void TerrainBlock::reset() {
     std::fill(std::begin(detailTilings), std::end(detailTilings), 0.0f);
     lightDir = {0.5f, 0.8f, 0.6f};
     loaded = false;
+}
+
+void TerrainBlock::loadMaterialTextures() {
+    const bool hasGL=SDL_GL_GetCurrentContext()!=nullptr;
+    if (hasGL) {
+        for (auto& texture:detailTextures) texture.destroy();
+        for (auto& texture:normalTextures) texture.destroy();
+    }
+    detailTextures.clear();
+    normalTextures.clear();
+    if (!hasGL) return;
+    auto& fs=Engine::instance().fs();
+    static const char* exts[]={".png",".bm8",".jpg",".jpeg",".gif",".bmp",".tga",".dds"};
+    for (const auto& material:textureNames) {
+        Texture texture;
+        std::vector<std::string> paths;
+        if (material.compare(0,8,"terrain.")==0) paths.push_back("textures/terrain/"+material.substr(8));
+        else { paths.push_back("textures/terrain/"+material); paths.push_back("textures/"+material); }
+        for (const auto& path:paths) {
+            for (int pass=0;pass<2&&!texture.loaded;++pass) {
+                std::string candidate=path;
+                if (pass) for (char& c:candidate) c=(char)std::tolower((unsigned char)c);
+                for (const char* ext:exts) {
+                    const auto data=fs.read((candidate+ext).c_str());
+                    if (data.empty()) continue;
+                    if (std::strcmp(ext,".bm8")==0) texture.loadBM8(data.data(),data.size());
+                    else texture.load(data.data(),data.size());
+                    if (texture.loaded) break;
+                }
+            }
+        }
+        if (!texture.loaded)
+            Console::instance().printf(LogLevel::Warn,"Terrain: required detail texture '%s' could not be loaded",material.c_str());
+        detailTextures.push_back(std::move(texture));
+        normalTextures.emplace_back();
+    }
+    while (normalTextures.size()<6) normalTextures.emplace_back();
+}
+
+bool TerrainBlock::buildMaterialMap() {
+    if (size<2||std::none_of(textureNames.begin(),textureNames.end(),
+                              [](const std::string& name) { return !name.empty(); })) return false;
+    const size_t pixelCount=(size_t)size*size;
+    if (splatPixels0.size()==pixelCount*4)
+        splatMap.loadRaw(splatPixels0.data(),size,size,4);
+    if (splatPixels1.size()==pixelCount*4)
+        splatMap2.loadRaw(splatPixels1.data(),size,size,4);
+    else splatMap2.destroy();
+    loadMaterialTextures();
+    return true;
 }
 
 void TerrainBlock::generateMesh() {
@@ -345,8 +399,12 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
 
     // Parse .ter heightmap format
     // Version 1 byte, then SIZE*SIZE u16 height values
+    terrainAttributes.clear();
+    modifiedSquares.clear();
+    materialGroups.clear();
     uint32_t pos = 0;
     uint8_t version = data[pos++];
+    fileVersion=version;
     const uint32_t TERRAIN_SIZE = 256;
 
     this->size = TERRAIN_SIZE;
@@ -378,11 +436,13 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
     }
 
     // The region immediately after the heightfield is per-square flag data
-    // (not a lightmap). It encodes terrain square attributes (e.g. empty/hole
-    // flags, small-range values). We consume and skip it rather than misreading
-    // it as a baked lightmap (which would corrupt terrain lighting).
+    // (not a lightmap). Preserve it for TerrainBlock::saveToFile and use the
+    // mission's explicit emptySquares field separately for collision/render.
     if (pos + TERRAIN_SIZE * TERRAIN_SIZE <= size) {
+        terrainAttributes.assign(data+pos,data+pos+TERRAIN_SIZE*TERRAIN_SIZE);
         pos += TERRAIN_SIZE * TERRAIN_SIZE;
+    } else {
+        terrainAttributes.clear();
     }
 
     // Read texture names (8 entries). The alpha maps below are packed for
@@ -433,11 +493,13 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
         }
     }
     splatMap.loadRaw(splatPixels0.data(), S, S, 4);
+    this->splatPixels0 = splatPixels0;
     if (maxLayer > 4) {
         bool anyNonZero1 = false;
         for (size_t i = 0; i < S * S * 4; i++) if (splatPixels1[i] > 0) { anyNonZero1 = true; break; }
         if (!anyNonZero1) for (uint32_t i = 0; i < S * S; i++) splatPixels1[i * 4] = 255;
         splatMap2.loadRaw(splatPixels1.data(), S, S, 4);
+        this->splatPixels1 = splatPixels1;
     }
 
     // Load detail textures from filesystem
@@ -553,6 +615,50 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
     if (bakeLightmapNow) bakeLightmap();
     loaded = true;
     return true;
+}
+
+bool TerrainBlock::saveToFile(const std::string& filename) const {
+    if (!loaded||size!=256||heights.size()!=256u*256u||filename.empty()) return false;
+    std::string outputPath;
+    if (!TorchPath::safeOutputPath(".",filename.c_str(),outputPath)) return false;
+    std::ofstream file(outputPath,std::ios::binary|std::ios::trunc);
+    if (!file) return false;
+    const uint8_t version=fileVersion;
+    file.write(reinterpret_cast<const char*>(&version),1);
+    for (float height:heights) {
+        if (!std::isfinite(height)) return false;
+        const double scaled=std::clamp((double)height*32.0,0.0,65535.0);
+        const uint16_t fixed=(uint16_t)std::lround(scaled);
+        const uint8_t bytes[2]={(uint8_t)(fixed&0xff),(uint8_t)(fixed>>8)};
+        file.write(reinterpret_cast<const char*>(bytes),2);
+    }
+    if (terrainAttributes.size()==256u*256u)
+        file.write(reinterpret_cast<const char*>(terrainAttributes.data()),(std::streamsize)terrainAttributes.size());
+    else if (emptySquares.size()==256u*256u)
+        file.write(reinterpret_cast<const char*>(emptySquares.data()),(std::streamsize)emptySquares.size());
+    else {
+        const std::array<uint8_t,256u*256u> empty{};
+        file.write(reinterpret_cast<const char*>(empty.data()),(std::streamsize)empty.size());
+    }
+    const size_t layers=std::min<size_t>(6,textureNames.size());
+    for (size_t layer=0;layer<8;++layer) {
+        const std::string name=layer<layers?textureNames[layer]:std::string();
+        if (name.size()>255) return false;
+        const uint8_t length=(uint8_t)name.size();
+        file.write(reinterpret_cast<const char*>(&length),1);
+        if (length) file.write(name.data(),length);
+    }
+    for (size_t layer=0;layer<layers;++layer) {
+        std::array<uint8_t,256u*256u> alpha{};
+        const auto& pixels=layer<4?splatPixels0:splatPixels1;
+        const size_t channel=layer<4?layer:layer-4;
+        if (pixels.size()==256u*256u*4)
+            for (size_t i=0;i<alpha.size();++i) alpha[i]=pixels[i*4+channel];
+        else if (layer==0) alpha.fill(255);
+        file.write(reinterpret_cast<const char*>(alpha.data()),(std::streamsize)alpha.size());
+    }
+    file.flush();
+    return file.good();
 }
 
 void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const ColorF& fogColor, float fogDensity, const Point3F* lightDir,
@@ -875,6 +981,13 @@ void DTSShape::destroy() {
     meshes.clear();
     materialTextures.clear();
     lightmaps.clear();
+    interiorPlanes.clear();
+    interiorBSP.clear();
+    interiorPortals.clear();
+    interiorSurfaces.clear();
+    interiorZoneNeighbors.clear();
+    collisionVerts.clear();
+    collisionIndices.clear();
     cloakTextureOverride = nullptr;
     loaded = false;
 }
@@ -1055,7 +1168,53 @@ void Sky::reset() {
     cloudLayers.clear();
     windX = windY = 0.0f;
     fogVolumes.clear();
+    stormFogOn=false;
+    stormFogTransition=false;
+    realFogEnabled=0;
+    realFogMax=realFogMin=realFogSpeed=0.0f;
+    realFogState.clear();
     loaded = false;
+}
+
+void Sky::setRealFog(int32_t value,float max,float min,float speed) {
+    if (realFogEnabled==value&&realFogMax==max&&realFogMin==min&&realFogSpeed==speed&&
+        realFogState.size()==fogVolumes.size()) return;
+    realFogEnabled=value;
+    realFogMax=max;
+    realFogMin=min;
+    realFogSpeed=speed;
+    realFogState.assign(fogVolumes.size(),{});
+    if (!realFogEnabled) return;
+    const int count=(int)fogVolumes.size();
+    for (int i=0;i<count;++i) {
+        auto& state=realFogState[(size_t)i];
+        state.lastPercentage=max;
+        state.endPercentage=min;
+        const float remaining=(float)(count-i);
+        state.speed=-(remaining*remaining)*speed;
+    }
+    if (count>1) std::swap(realFogState[0].speed,realFogState[1].speed);
+}
+
+void Sky::updateRealFog() {
+    if (!realFogEnabled||!stormFogOn||!fogVolumesVisible) return;
+    if (realFogState.size()!=fogVolumes.size()) setRealFog(realFogEnabled,realFogMax,realFogMin,realFogSpeed);
+    for (size_t i=0;i<fogVolumes.size();++i) {
+        auto& state=realFogState[i];
+        auto& volume=fogVolumes[i];
+        volume.percentage+=state.speed;
+        if ((state.speed<0.0f&&volume.percentage<=state.endPercentage)||
+            (state.speed>0.0f&&volume.percentage>=state.endPercentage)) {
+            volume.percentage=state.endPercentage;
+            std::swap(state.lastPercentage,state.endPercentage);
+            state.speed=-state.speed;
+        }
+    }
+    if (Engine::instance().hasGame()) {
+        auto& worldFog=Engine::instance().game().world().fogVolumes;
+        for (size_t i=0;i<std::min(worldFog.size(),fogVolumes.size());++i)
+            worldFog[i].percentage=fogVolumes[i].percentage;
+    }
 }
 
 void Sky::load(const std::vector<std::string>& faces) {
@@ -1183,6 +1342,12 @@ void Sky::load(const std::vector<std::string>& faces) {
 }
 
 void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
+    const double weatherTime=Engine::instance().hasGame()?Engine::instance().game().gameTime():0.0;
+    if (stormFogTransition&&stormFogDuration>0.0&&weatherTime-stormFogStartTime>=stormFogDuration) {
+        stormFogTransition=false;
+        stormFogOn=false;
+    }
+    updateRealFog();
     auto* shader = ShaderManager::getSkyShader();
     if (!shader) return;
     shader->bind();
@@ -1244,6 +1409,8 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
                 fogVisibility -= lastVisibility * depthInVolume / volume.visibleDistance;
         }
     }
+    if (!fogVolumesVisible) fogVisibility=0.0f;
+    else fogPercentage*=stormFogOpacity(weatherTime);
     const float radius = 0.95f * visibleDistance / std::sqrt(3.0f);
     float h0 = 0.0f, h1 = 60.0f, a0 = 0.0f, a1 = 0.0f;
     const float depth = fogTop - cameraHeight;
@@ -1303,7 +1470,8 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
     if (skyCullWasOn) glEnable(GL_CULL_FACE);
 
     // Cloud layers, drawn after the sky box in index order, camera-centred.
-    if (!cloudLayers.empty()) {
+    const float cloudFade=cloudOpacity(weatherTime);
+    if (cloudLayersVisible&&cloudFade>0.0f&&!cloudLayers.empty()) {
         auto* cloudShader = ShaderManager::getCloudShader();
         if (cloudShader) {
             glEnable(GL_BLEND);
@@ -1318,6 +1486,7 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
             cloudShader->setUniform("uFogColor", Point3F{fogColor.r, fogColor.g, fogColor.b});
             cloudShader->setUniform("uFogBands", ColorF{h0, h1, a0, a1});
             cloudShader->setUniform("uSkyRadius", radius);
+            cloudShader->setUniform("uCloudOpacity",cloudFade);
             // Cloud::updateCoord: offset += wind x speed x (elapsed ms / 32),
             // wrapped to [0, 1).
             const float ticks = Engine::instance().game().gameTime() * 1000.0f / 32.0f;
@@ -1526,7 +1695,8 @@ bool DTSShape::load(const uint8_t* data, size_t size) {
     // DIF interiors: version 44 at offset 0 (or isInterior flag is set)
     uint32_t version = *(const uint32_t*)data;
     if (isInterior || version == 44) {
-        DIFLoadResult difResult = loadDIF(data, size, name.c_str());
+        const bool skipGpu=!Engine::instance().hasRenderer()||!Engine::instance().renderer().isInitialized();
+        DIFLoadResult difResult = loadDIF(data,size,name.c_str(),skipGpu);
         if (difResult.loaded) {
             meshes = std::move(difResult.meshes);
             materialTextures = std::move(difResult.textures);
@@ -1548,6 +1718,10 @@ bool DTSShape::load(const uint8_t* data, size_t size) {
             interiorPortals.clear();
             for (const auto& portal : difResult.interiorPortals)
                 interiorPortals.push_back({portal.planeIndex, portal.zoneFront, portal.zoneBack, portal.vertices});
+            interiorSurfaces.clear();
+            for (const auto& surface : difResult.interiorSurfaces)
+                interiorSurfaces.push_back({surface.planeIndex, surface.textureIndex, surface.flags,
+                                            surface.zones, surface.vertices, surface.collisionOnly});
             interiorZoneNeighbors = std::move(difResult.interiorZoneNeighbors);
             isInterior = true;
             loaded = true;

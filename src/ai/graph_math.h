@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -357,8 +358,6 @@ public:
 };
 
 // ai/graphBSP.h: an axis-aligned BSP over objects with location().
-// APPROXIMATION: dQsort is replaced by std::sort, which may order elements
-// with equal coordinates differently (the tree then splits ties differently).
 template <class T> class AxisAlignedBSP {
 public:
     enum { Lower, Upper };
@@ -377,6 +376,16 @@ protected:
     static float axisOf(const T* t, int32_t axis) {
         const Point3F& loc = t->location();
         return axis == 0 ? loc.x : (axis == 1 ? loc.y : loc.z);
+    }
+    static int32_t& qsortAxis() {
+        static thread_local int32_t axis = 0;
+        return axis;
+    }
+    static int compareAxis(const void* left, const void* right) {
+        const T* a = *static_cast<T* const*>(left);
+        const T* b = *static_cast<T* const*>(right);
+        const float av = axisOf(a, qsortAxis()), bv = axisOf(b, qsortAxis());
+        return av < bv ? -1 : (av > bv ? 1 : 0);
     }
     static float boxAxis(const Point3F& p, int32_t axis) { return axis == 0 ? p.x : (axis == 1 ? p.y : p.z); }
     static void setAxis(Point3F& p, int32_t axis, float v) { (axis == 0 ? p.x : (axis == 1 ? p.y : p.z)) = v; }
@@ -398,8 +407,8 @@ protected:
             std::vector<T*> divisions[3];
             for (int32_t axis = 0; axis < 3; axis++) {
                 divisions[axis].assign(mList.begin() + start, mList.begin() + start + n);
-                std::sort(divisions[axis].begin(), divisions[axis].end(),
-                          [axis](const T* a, const T* b) { return axisOf(a, axis) < axisOf(b, axis); });
+                qsortAxis() = axis;
+                std::qsort(divisions[axis].data(), divisions[axis].size(), sizeof(T*), compareAxis);
                 const float low = axisOf(divisions[axis][mid0], axis);
                 const float high = axisOf(divisions[axis][mid1], axis);
                 const float separation = high - low;

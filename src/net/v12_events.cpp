@@ -71,6 +71,8 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
             if (stream.readFlag()) {
                 const std::string value = stream.readString();
                 if (stream.failed() || !strings.set(id, value)) return false;
+            } else if (!strings.erase(id)) {
+                return false;
             }
         } else if (header.classId == 9) {
             const uint32_t argc = stream.readUnsigned(5);
@@ -359,6 +361,12 @@ bool readServerPacketEvents(V12BitStream& stream, NetStringTable& strings,
 bool NetStringTable::set(uint16_t id, std::string value) {
     if (id >= 4096) return false;
     values[id] = std::move(value);
+    return true;
+}
+
+bool NetStringTable::erase(uint16_t id) {
+    if (id >= 4096) return false;
+    values.erase(id);
     return true;
 }
 

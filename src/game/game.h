@@ -29,6 +29,7 @@
 #include <map>
 
 class Menu;
+struct ScriptMissionObject;
 struct ClientMoveIn;
 class Game;
 
@@ -319,11 +320,13 @@ public:
         float rotAngleDeg = 0;
         Point3F scale{1,1,1};
         std::string shapeName;
+        std::string skinBase;
         bool visible = true;
         std::string label;
         Point3F labelAnchor;
         bool labelAnchorValid = false;
         DTSShape* shape{};
+        int interiorDetailLevel = -1;
         float boundsRadius = 0.0f;
         bool translucent = false;
         std::string mountedShapeName;
@@ -393,9 +396,15 @@ public:
     bool setMissionObjectRotation(const std::string& name, const Point3F& axis, float angleDeg);
     bool getMissionObjectRotation(const std::string& name, Point3F& axis, float& angleDeg) const;
     bool setMissionObjectScale(const std::string& name, const Point3F& scale);
+    bool setSceneObjectScale(const std::string& name, const Point3F& scale);
     bool getMissionObjectScale(const std::string& name, Point3F& scale) const;
+    bool setMissionObjectDetailLevel(const std::string& name,int detailLevel);
+    bool getMissionObjectDetailLevel(const std::string& name,int& detailLevel) const;
+    bool setMissionObjectInteriorLight(const std::string& name,const std::string& light,bool active);
+    bool setMissionObjectSkinBase(const std::string& name,const std::string& skinBase);
     bool setMissionObjectTransform(const std::string& name, const std::string& transform);
     bool getMissionObjectTransform(const std::string& name, std::string& transform) const;
+    bool createMissionObjectCopy(const WorldObject& prototype, ScriptMissionObject record);
     bool mountMissionObjectImage(const std::string& name, const std::string& image, int slot);
     bool unmountMissionObjectImage(const std::string& name, int slot);
     bool getMissionObjectImage(const std::string& name, int slot, std::string& image) const;
@@ -415,6 +424,7 @@ public:
     const SceneState& sceneState() const { return currentSceneState; }
 
     float getHeight(float x, float z) const;
+    float getTerrainHeight(float x, float z) const;
     float getFloorHeight(float x, float y, float z) const;
     bool spawnTransformForTeam(int teamId, Point3F& position, Point3F& rotation) const;
     bool isObjectVisible(const WorldObject& obj, const Point3F& cameraPosition) const;
@@ -784,6 +794,14 @@ public:
         std::vector<float> textureDurations;
         float textureAge = 0.0f;
         bool active = false;
+        bool visible = true;
+        bool storming = false;
+        int stormSerial = 0;
+        int percentageRevision = 0;
+        float stormStartPercentage = 1.0f;
+        float stormTargetPercentage = 1.0f;
+        float stormDuration = 0.0f;
+        float stormElapsed = 0.0f;
         uint32_t randomSeed = 0x4d595df4u;
         std::vector<PrecipitationDrop> drops;
     };
@@ -827,6 +845,7 @@ public:
         // of the accepted 5x5-vertex blocks, built once the terrain is in.
         float fluidX0 = 0.0f, fluidY0 = 0.0f;
         bool removeWetEdges = true;
+        bool wireframe = false;
         bool fluidBuilt = false;
         bool fluidHighRes = false;
         float fluidStep4 = 64.0f;
@@ -836,6 +855,7 @@ public:
     WaterState water;
     std::vector<WaterState> waterBodies;
     void renderWater();
+    bool toggleWaterWireframe(const std::string& name);
 
 private:
     // Bots (simple AI targets)
@@ -925,6 +945,8 @@ public:
             freeCamRot.x = std::asin(Math::clamp(d.y / distance, -1.0f, 1.0f));
         }
     }
+    Point3F getFreeCamPos() const { return freeCamPos; }
+    Point3F getFreeCamTarget() const { return freeCamTarget; }
     void setFreeCamActive(bool a) { freeCamActive = a; }
     bool isFreeCamActive() const { return freeCamActive; }
     void selectMapperObserverCamera(int index);
@@ -1036,6 +1058,8 @@ public:
     void selectSpectateTarget(int ghostIndex);
     float getDamageFlash() const { return damageFlash; }
     float getWhiteOut() const { return whiteOut; }
+    float getInvincibleEffect() const { return invincibleEffect; }
+    void setInvincibleMode(float time, float speed);
     // GameConnection::getBlackOut of the connection to the server.
     float getBlackOut() const;
     void recordDamageFlash(float amount);
@@ -1181,7 +1205,10 @@ private:
     std::unordered_map<uint64_t, SoundSource*> shapeBaseSoundSources;
     // Per slot: the SoundMask write revision whose sound was last started.
     std::unordered_map<uint64_t, uint32_t> shapeBaseSoundRevisions;
+    struct ShieldImpactRenderState { uint32_t revision=0; float startTime=0.0f; };
+    std::unordered_map<int,ShieldImpactRenderState> shieldImpactRenderStates;
     std::unordered_map<int, SoundSource*> demoJetSoundSources; // ghost -> looping jetSound
+    std::unordered_map<int, SoundSource*> demoVehicleWakeSoundSources; // ghost -> looping water wake
     std::unordered_map<uint16_t, SoundSource*> projectileSoundSources;
     std::unordered_map<uint64_t, std::unique_ptr<VoicePlayback>> voicePlaybacks;
     struct VoiceCapture {
@@ -1271,6 +1298,11 @@ private:
     bool targetFinderShown = false;
     float damageFlash = -1.0f;  // red screen flash during demo playback
     float whiteOut = -1.0f;     // white screen flash during demo playback
+    float invincibleTime = 0.0f, invincibleRemaining = 0.0f;
+    float invincibleSpeed = 0.0f, invincibleDelta = 0.0f, invincibleEffect = 0.0f;
+    float invincibleFade = 1.0f;
+    int invincibleGhostIndex = -1;
+    uint32_t invincibleGhostRevision = 0;
     float demoCameraFov = -1.0f; // FOV from demo stream
     // The chase camera's frames (position, target), as a ring.
     struct ChaseQueue {

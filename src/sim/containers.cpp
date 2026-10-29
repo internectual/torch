@@ -187,8 +187,20 @@ bool worldBox(ScriptObject* object, Point3F& min, Point3F& max) {
     if (dynamic_cast<PlayerObject*>(engine)) {
         const std::string block = ScriptEngine::instance().objectDataBlock(object);
         const auto size = Fields::point(ScriptEngine::instance().findObject(block.c_str()), "boxSize", {1, 1, 2});
-        min = {p.x - size[0] * 0.5f, p.y - size[1] * 0.5f, p.z};
-        max = {p.x + size[0] * 0.5f, p.y + size[1] * 0.5f, p.z + size[2]};
+        const Point3F localMin{-size[0]*0.5f,-size[1]*0.5f,0.0f};
+        const Point3F localMax{size[0]*0.5f,size[1]*0.5f,size[2]};
+        const auto& m=static_cast<SceneObject*>(engine)->transform;
+        min={1e30f,1e30f,1e30f};
+        max={-1e30f,-1e30f,-1e30f};
+        for (int k=0;k<8;++k) {
+            const float x=(k&1?localMax.x:localMin.x),y=(k&2?localMax.y:localMin.y),
+                        z=(k&4?localMax.z:localMin.z);
+            const Point3F world{m[0]*x+m[1]*y+m[2]*z+m[3],
+                                m[4]*x+m[5]*y+m[6]*z+m[7],
+                                m[8]*x+m[9]*y+m[10]*z+m[11]};
+            min={std::min(min.x,world.x),std::min(min.y,world.y),std::min(min.z,world.z)};
+            max={std::max(max.x,world.x),std::max(max.y,world.y),std::max(max.z,world.z)};
+        }
         return true;
     }
     if (auto* shape = dynamic_cast<ShapeBase*>(engine)) {

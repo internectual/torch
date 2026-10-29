@@ -16,6 +16,7 @@ struct ScriptObject;
 struct GuiControl;
 struct Font;
 struct Texture;
+struct GuiAviPlayback;
 
 // GuiEvent: the canvas mouse point (logical canvas coordinates), the
 // modifier keys (SI_SHIFT 0x3, SI_CTRL 0xc) and the click count.
@@ -57,10 +58,17 @@ void registerClass(const std::string& className, Factory factory);
 std::shared_ptr<GuiControlBehavior> create(const std::string& className);
 } // namespace GuiBehaviors
 
+// WorldEditor uses the same canvas GUI lifecycle as the retail GuiTSCtrl.
+void registerWorldEditorBehavior();
+
 // Shared GUI resources (dgl / GuiControlProfile helpers).
 namespace GuiShared {
 // TextureHandle(name): textures/<name>.
 Texture* bitmap(const std::string& name);
+void setAviFilename(GuiControl& control,const std::string& filename);
+bool playAvi(GuiControl& control,const std::string& filename);
+void stopAvi(GuiControl& control);
+void updateAvi(GuiControl& control);
 Font* profileFont(const std::string& profile);
 Font* font(const std::string& face, int size);
 // GuiControlProfile::mFontColors[index] (fontColor, fontColorHL, fontColorNA,
@@ -114,7 +122,24 @@ struct GuiControl {
     float extentX = 100, extentY = 30;
     float minExtentX = 8, minExtentY = 8;
     std::string text;
+    std::unordered_map<int, float> mlTagPositions;
     std::string bitmap;
+    Texture terraformerPreview;
+    Texture aviFrameTexture;
+    std::shared_ptr<GuiAviPlayback> aviPlayback;
+    std::array<std::string, 64> debugTextLines;
+    std::array<std::string, 64> debugTextColors;
+    std::vector<std::string> debugLines;
+    struct EditPrimitive {
+        enum Type { Line, Sphere, Circle, Triangle } type=Line;
+        Point3F a{},b{},c{};
+        float radius=0.0f,width=1.0f;
+        int segments=16;
+        ColorF color{1.0f,0.78f,0.12f,0.95f};
+    };
+    std::vector<EditPrimitive> editPrimitives;
+    std::vector<std::string> hudLines;
+    std::vector<float> filterCurve;
     float hudValue = 0.0f;
     bool hudValueSet = false;
     // GuiVoteCtrl: vote progress and thresholds, each clamped to [0, 1].
@@ -164,6 +189,8 @@ struct GuiControl {
     float scrollX = 0, scrollY = 0;
     float contentW = 0, contentH = 0; // virtual content size
     std::string hScrollBarMode, vScrollBarMode; // "dynamic" / "alwaysOn" / "never"
+    int frameDragAxis = 0; // GuiFrameSetCtrl divider: 1 column, 2 row
+    int frameDragIndex = -1;
 
     // Tab group fields (for ShellTabGroupCtrl/GM_TabView/LaunchTabView)
     struct Tab { std::string text; bool active; int id = 0; int set = 0; };
@@ -193,13 +220,18 @@ struct GuiControl {
         std::string text;
         std::string data;
         bool expanded = false;
+        bool isGroup = false;
+        std::string icon;
+        int normalImage = 0;
+        int expandedImage = 1;
     };
     std::vector<TreeItem> treeItems;
+    std::vector<int> freeTreeItemIds;
     int selectedTreeItem = 0;
     int nextTreeItemId = 1;
 
     // ShellLaunchMenu popup fields
-    struct MenuItem { int id; std::string text; bool isSeparator; };
+    struct MenuItem { int id; std::string text; bool isSeparator; int scheme=0; };
     std::vector<MenuItem> menuItems;
     bool menuOpen = false;
     bool replaceMenuTextOnSelect = true;
@@ -207,6 +239,7 @@ struct GuiControl {
     // Lifecycle flag: true if this dialog was pushed during the content's onWake.
     // ESC should never pop base dialogs (e.g. LaunchToolbarDlg) so the sidebar stays.
     bool isBaseDialog = false;
+    int layer = 0; // GuiControl::mLayer: the canvas layer it was pushed on
 
 
     // Generic named-field storage set from script (e.g. altColor on ShellTabFrame)
@@ -296,6 +329,7 @@ public:
     // GuiControl::resize: the new bounds (clamped to minExtent); when the
     // extent changes each child gets parentResized by its sizing modes.
     static void resizeControl(GuiControl* ctl, int x, int y, int width, int height);
+    static float textListRowHeightForControl(const GuiControl* ctl);
     void render();
     bool handleInput(int x, int y, bool pressed);
     bool handleSecondaryInput(int x, int y);
@@ -321,14 +355,24 @@ public:
     GuiControl* getCanvas() { return canvas; }
     GuiControl* findControl(const std::string& name);
     bool removeControl(const std::string& name);
+    // Lay out a GuiFrameSetCtrl's row-major child cells from its offset lists.
+    static void layoutFrameSet(GuiControl* control);
+    static bool setFrameSetColumnOffset(GuiControl* control, int index, int offset);
+    static bool setFrameSetRowOffset(GuiControl* control, int index, int offset);
     // T2 ActionMap key-name <-> SDL3 scancode mapping (see gui_renderer.cpp).
     static const char* scancodeToKeyName(int sc);
     static int keyNameToScancode(const std::string& name);
     GuiControl* soToGui(const std::string& name, GuiControl* parent);
     void callOnAddOnce(GuiControl* ctl);
-    void pushDialog(const std::string& name);
+    // GuiCanvas::pushDialogControl: on `layer`, below the first dialog of
+    // a higher layer.
+    void pushDialog(const std::string& name, int layer = 0);
 
     void popDialog(const std::string& name);
+    // GuiCanvas::popDialogControl(): the top dialog.
+    void popTopDialog();
+    // GuiCanvas::popDialogControl(layer): the top dialog of `layer`.
+    void popLayer(int layer);
     void clearDialogs();
     bool makeFirstResponder(const std::string& name, bool focus);
     std::vector<GuiControl*>& dialogStackForDebug() { return dialogStack; }
@@ -338,6 +382,7 @@ public:
     bool isCursorOn() const { return cursorOn_; }
     void setShowCursor(bool show) { showCursor_ = show; }
     void setDefaultCursor(const std::string& cursor) { defaultCursor_ = cursor; }
+    const std::string& defaultCursor() const { return defaultCursor_; }
     void updateCursorState();
     // GuiCanvas mouse dispatch to behaviour controls: true when such a
     // control took the event (or holds the mouse lock).

@@ -1,8 +1,10 @@
 #include "sim/camera.h"
 #include "sim/game_connection.h"
+#include "sim/containers.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/console.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -87,6 +89,7 @@ void Camera::setTransform(const std::array<float, 16>& matrix) {
 void Camera::setFlyMode() {
     mode = FlyMode;
     orbitObject.clear();
+    observingClientObject = false;
 }
 
 void Camera::setOrbitMode(const std::string& object, const float pos[3], const float axisAngle[4],
@@ -95,10 +98,11 @@ void Camera::setOrbitMode(const std::string& object, const float pos[3], const f
     orbitObject = object;
     SceneObject* target = object.empty() ? nullptr : EngineObjects::get<SceneObject>(object);
     if (target) {
-        // The object's world box centre; its position until world boxes land.
-        orbitPosition[0] = target->transform[3];
-        orbitPosition[1] = target->transform[7];
-        orbitPosition[2] = target->transform[11];
+        const Point3F center=target->script?SimContainer::worldBoxCenter(target->script):
+            Point3F{target->transform[3],target->transform[7],target->transform[11]};
+        orbitPosition[0]=center.x;
+        orbitPosition[1]=center.y;
+        orbitPosition[2]=center.z;
         mode = OrbitObjectMode;
     } else {
         orbitObject.clear();
@@ -115,7 +119,11 @@ void Camera::setOrbitMode(const std::string& object, const float pos[3], const f
                 -std::atan2(-dir[0], dir[1]));
     minOrbitDist = minDist;
     maxOrbitDist = maxDist;
-    curOrbitDist = curDist;
+    curOrbitDist = std::clamp(curDist, minDist, maxDist);
+    column(transform, 1, dir);
+    transform[3] -= dir[0] * curOrbitDist;
+    transform[7] -= dir[1] * curOrbitDist;
+    transform[11] -= dir[2] * curOrbitDist;
 }
 
 void Camera::processMove(const ClientMoveIn* move) {
@@ -139,7 +147,7 @@ void Camera::processMove(const ClientMoveIn* move) {
         // collision cast against the scene is not in yet).
         float dir[3];
         column(transform, 1, dir);
-        const float back = maxOrbitDist - minOrbitDist;
+        const float back = curOrbitDist;
         transform[3] -= dir[0] * back;
         transform[7] -= dir[1] * back;
         transform[11] -= dir[2] * back;
@@ -228,7 +236,9 @@ void registerCameraNatives(TorqueScript& ts) {
         const std::string object = args[1].toString();
         if (!ScriptEngine::instance().findObject(object.c_str())) {
             Console::instance().printf(LogLevel::Warn, "Cannot orbit non-existing object.");
+            controlDirty(*c);
             c->setFlyMode();
+            c->setMaskBits(Camera::MoveMask);
             return VMValue("");
         }
         float pos[3] = {0, 0, 0}, aa[4] = {0, 0, 1, 0};

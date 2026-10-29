@@ -8,6 +8,9 @@ struct Detail { float size; };
 static bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
 int main() {
+    assert(DTSDetail::isCollisionDetailName("Collision-1"));
+    assert(DTSDetail::isCollisionDetailName("vehicle_COLLISION-2"));
+    assert(!DTSDetail::isCollisionDetailName("LOS-1"));
     // Projected radius: a 2 m radius at 100 m, 768 px high at 90 degrees.
     const float pixelScale = 768.0f * 0.5f / std::tan(3.14159265f / 4.0f);
     assert(near(DTSDetail::pixelSize(2.0f, 1.0f, 100.0f, pixelScale, 1.0f), 7.68f));

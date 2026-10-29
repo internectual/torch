@@ -852,13 +852,22 @@ struct GhostEntry {
     };
     struct WheelState {
         float angularVelocity = 0.0f;
-        float suspension = 0.0f;
-        float lateral = 0.0f;
+        float longitudinalDeformation = 0.0f; // WheeledVehicle::Wheel::Dy
+        float lateralDeformation = 0.0f;      // WheeledVehicle::Wheel::Dx
         bool valid = false;
     };
     MountedImage mountedImages[8]{};
     WheelState wheels[6]{};
     float wheelRotation[6]{};
+    float wheelSupportExtension[6]{1, 1, 1, 1, 1, 1};
+    float wheelSupportTimer = 0.0f;
+    int wheelSupportDatablockId = -1;
+    std::string wheelSupportShapeFile;
+    float wheelSupportTireRadius = -1.0f;
+    Vec3 wheelSupportPosition{};
+    Vec4 wheelSupportRotation{0,0,0,1};
+    uint8_t wheelSupportMask = 0;
+    bool wheelSupportSampled = false;
 
     // Turret barrel aiming
     float barrelPitch = 0.0f;
@@ -875,7 +884,12 @@ struct GhostEntry {
 
     // Shield state
     float shieldLevel = 0.0f;  // 0-1 normalized shield strength
+    Vec3 shieldNormal{0,0,1};
+    uint32_t shieldRevision = 0;
     bool hasShield = false;
+    float invincibleTime = 0.0f, invincibleSpeed = 0.0f;
+    uint32_t invincibleRevision = 0;
+    bool hasInvincible = false;
 
     // Head rotation (aim direction)
     float headPitch = 0.0f;

@@ -3,9 +3,24 @@
 // selectCurrentDetail), as ported by t2-mapper DTSModel.selectDetail
 // without its hysteresis. Pure math.
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <string>
 
 namespace DTSDetail {
+
+// ShapeBaseData finds Collision-N with a case-insensitive substring search.
+inline bool isCollisionDetailName(const std::string& name) {
+    constexpr char token[]="collision-";
+    if (name.size()<sizeof(token)-1) return false;
+    for (size_t start=0;start+sizeof(token)-1<=name.size();++start) {
+        size_t i=0;
+        for (;i<sizeof(token)-1;++i)
+            if (std::tolower((unsigned char)name[start+i])!=token[i]) break;
+        if (i==sizeof(token)-1) return true;
+    }
+    return false;
+}
 
 // The shape's projected radius in pixels, scaled by $pref::TS::detailAdjust:
 // radius x scale / distance x (viewport height / 2 / tan(vfov / 2)).

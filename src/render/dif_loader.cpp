@@ -1178,6 +1178,7 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
         for (size_t i = light.nameIndex; i < names.size() && names[i]; ++i) name += names[i];
         result.lightNames.push_back(std::move(name));
     }
+    result.lighting.lightNames=result.lightNames;
     result.hasAlarmState = interiors[0].hasAlarmState;
     for (int i = 0; i < 3; ++i) {
         result.boundsMin[i] = interiors[0].bbox[i];
@@ -1212,6 +1213,56 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
     }
     for (const auto& node : interiors[0].bspNodes)
         result.interiorBSP.push_back({node.planeIndex, node.frontIndex, node.backIndex});
+    result.interiorSurfaces.resize(interiors[0].surfaces.size());
+    for (size_t zone = 0; zone < interiors[0].zones.size(); ++zone) {
+        const auto& z = interiors[0].zones[zone];
+        for (uint32_t i = 0; i < z.surfaceCount && z.surfaceStart + i < interiors[0].zoneSurfaces.size(); ++i) {
+            const uint16_t surfaceIndex = interiors[0].zoneSurfaces[z.surfaceStart + i];
+            if (surfaceIndex < result.interiorSurfaces.size())
+                result.interiorSurfaces[surfaceIndex].zones.push_back((uint16_t)zone);
+        }
+    }
+    for (size_t index = 0; index < interiors[0].surfaces.size(); ++index) {
+        const DIFSurface& surface = interiors[0].surfaces[index];
+        auto& retained = result.interiorSurfaces[index];
+        retained.planeIndex = surface.planeIndex;
+        retained.textureIndex = surface.textureIndex;
+        retained.flags = surface.surfaceFlags;
+        std::vector<uint32_t> loop;
+        if (surface.windingCount >= 3) {
+            loop.push_back(0);
+            for (uint32_t i = 1; i < surface.windingCount; i += 2) loop.push_back(i);
+            for (uint32_t i = (surface.windingCount - 1) & ~1u; i > 0; i -= 2) loop.push_back(i);
+        }
+        retained.vertices.reserve(loop.size());
+        for (size_t i = 0; i < loop.size() && i < 32; ++i) {
+            if (!(surface.fanMask & (uint32_t(1) << i))) continue;
+            const uint32_t winding = surface.windingStart + loop[i];
+            if (winding >= interiors[0].windings.size()) continue;
+            const uint32_t point = interiors[0].windings[winding];
+            const size_t offset = (size_t)point * 3;
+            if (offset > interiors[0].points.size() || interiors[0].points.size() - offset < 3) continue;
+            retained.vertices.push_back({interiors[0].points[offset], interiors[0].points[offset + 1],
+                                         interiors[0].points[offset + 2]});
+        }
+    }
+    for (const auto& surface:interiors[0].nullSurfaces) {
+        DIFLoadResult::InteriorSurface retained;
+        retained.planeIndex=surface.planeIndex;
+        retained.textureIndex=UINT16_MAX;
+        retained.flags=surface.surfaceFlags;
+        retained.collisionOnly=true;
+        retained.vertices.reserve(surface.windingCount);
+        for (uint32_t i=0;i<surface.windingCount;++i) {
+            const size_t winding=(size_t)surface.windingStart+i;
+            if (winding>=interiors[0].windings.size()) break;
+            const size_t offset=(size_t)interiors[0].windings[winding]*3;
+            if (offset>interiors[0].points.size()||interiors[0].points.size()-offset<3) break;
+            retained.vertices.push_back({interiors[0].points[offset],interiors[0].points[offset+1],
+                                         interiors[0].points[offset+2]});
+        }
+        if (retained.vertices.size()>=3) result.interiorSurfaces.push_back(std::move(retained));
+    }
     result.interiorZoneNeighbors.resize(interiors[0].zones.size());
     for (size_t zone = 0; zone < interiors[0].zones.size(); zone++) {
         const auto& z = interiors[0].zones[zone];

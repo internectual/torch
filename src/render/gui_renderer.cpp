@@ -8,9 +8,11 @@
 #include "render/shader.h"
 #include "core/console.h"
 #include "core/engine.h"
+#include "audio/audio_system.h"
 #include "core/timer.h"
 #include "core/gui_input.h"
 #include "core/gui_geometry.h"
+#include "core/input_parity.h"
 #include "game/hud_parity.h"
 #include "script/script_engine.h"
 #include "sim/engine_classes.h"
@@ -21,6 +23,127 @@
 #include <set>
 #include <cstdio>
 #include <cmath>
+#include <limits>
+#include <chrono>
+#include <cstring>
+#include <cerrno>
+#include <cstdlib>
+#ifdef TORCH_HAVE_FFMPEG
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
+}
+#endif
+
+struct GuiAviPlayback {
+    std::shared_ptr<SoundBuffer> audioBuffer;
+    SoundSource* audioSource=nullptr;
+#ifdef TORCH_HAVE_FFMPEG
+    std::vector<uint8_t> bytes;
+    size_t cursor=0;
+    AVFormatContext* format=nullptr;
+    AVIOContext* io=nullptr;
+    AVCodecContext* codec=nullptr;
+    AVPacket* packet=nullptr;
+    AVFrame* frame=nullptr;
+    SwsContext* scaler=nullptr;
+    int streamIndex=-1;
+    int width=0,height=0;
+    double frameInterval=1.0/30.0;
+    std::chrono::steady_clock::time_point nextFrame{};
+    bool sentFlush=false;
+
+    ~GuiAviPlayback() {
+        if (audioBuffer) audioBuffer->destroy();
+        if (scaler) sws_freeContext(scaler);
+        if (frame) av_frame_free(&frame);
+        if (packet) av_packet_free(&packet);
+        if (codec) avcodec_free_context(&codec);
+        if (format) avformat_close_input(&format);
+        if (io) avio_context_free(&io);
+    }
+    static int readMemory(void* opaque,uint8_t* buffer,int amount) {
+        auto* self=static_cast<GuiAviPlayback*>(opaque);
+        if (self->cursor>=self->bytes.size()) return AVERROR_EOF;
+        const size_t count=std::min((size_t)amount,self->bytes.size()-self->cursor);
+        std::memcpy(buffer,self->bytes.data()+self->cursor,count);
+        self->cursor+=count;
+        return (int)count;
+    }
+    static int64_t seekMemory(void* opaque,int64_t offset,int whence) {
+        auto* self=static_cast<GuiAviPlayback*>(opaque);
+        if (whence&AVSEEK_SIZE) return (int64_t)self->bytes.size();
+        whence&=~AVSEEK_FORCE;
+        int64_t base=0;
+        if (whence==SEEK_CUR) base=(int64_t)self->cursor;
+        else if (whence==SEEK_END) base=(int64_t)self->bytes.size();
+        else if (whence!=SEEK_SET) return AVERROR(EINVAL);
+        const int64_t next=base+offset;
+        if (next<0||next>(int64_t)self->bytes.size()) return AVERROR(EINVAL);
+        self->cursor=(size_t)next;
+        return next;
+    }
+    bool open(std::vector<uint8_t> data) {
+        if (data.empty()) return false;
+        bytes=std::move(data);
+        constexpr int ioBufferSize=32768;
+        auto* buffer=(uint8_t*)av_malloc(ioBufferSize);
+        if (!buffer) return false;
+        io=avio_alloc_context(buffer,ioBufferSize,0,this,&readMemory,nullptr,&seekMemory);
+        if (!io) { av_free(buffer); return false; }
+        format=avformat_alloc_context();
+        if (!format) return false;
+        format->pb=io;
+        format->flags|=AVFMT_FLAG_CUSTOM_IO;
+        if (avformat_open_input(&format,nullptr,nullptr,nullptr)<0||avformat_find_stream_info(format,nullptr)<0)
+            return false;
+        streamIndex=av_find_best_stream(format,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
+        if (streamIndex<0) return false;
+        const AVCodec* decoder=avcodec_find_decoder(format->streams[streamIndex]->codecpar->codec_id);
+        if (!decoder) return false;
+        codec=avcodec_alloc_context3(decoder);
+        if (!codec||avcodec_parameters_to_context(codec,format->streams[streamIndex]->codecpar)<0||
+            avcodec_open2(codec,decoder,nullptr)<0) return false;
+        width=codec->width; height=codec->height;
+        if (width<=0||height<=0||width>4096||height>4096) return false;
+        scaler=sws_getContext(width,height,codec->pix_fmt,width,height,AV_PIX_FMT_RGBA,SWS_BILINEAR,nullptr,nullptr,nullptr);
+        packet=av_packet_alloc(); frame=av_frame_alloc();
+        if (!scaler||!packet||!frame) return false;
+        const AVRational rate=av_guess_frame_rate(format,format->streams[streamIndex],nullptr);
+        const double fps=rate.num>0&&rate.den>0?av_q2d(rate):30.0;
+        frameInterval=std::clamp(1.0/fps,1.0/120.0,1.0);
+        return true;
+    }
+    bool decode(std::vector<uint8_t>& rgba) {
+        while (true) {
+            const int received=avcodec_receive_frame(codec,frame);
+            if (received==0) {
+                rgba.resize((size_t)width*height*4);
+                uint8_t* destination[4]={rgba.data(),nullptr,nullptr,nullptr};
+                int strides[4]={width*4,0,0,0};
+                sws_scale(scaler,frame->data,frame->linesize,0,height,destination,strides);
+                av_frame_unref(frame);
+                return true;
+            }
+            if (received==AVERROR_EOF) return false;
+            if (received!=AVERROR(EAGAIN)) return false;
+            if (sentFlush) return false;
+            int status=av_read_frame(format,packet);
+            if (status<0) {
+                sentFlush=true;
+                avcodec_send_packet(codec,nullptr);
+                continue;
+            }
+            if (packet->stream_index==streamIndex) avcodec_send_packet(codec,packet);
+            av_packet_unref(packet);
+        }
+    }
+#else
+    bool open(std::vector<uint8_t>) { return false; }
+#endif
+};
 
 // Torque control lookup is case-insensitive ("OP_VIDEOPane" must find
 // "OP_VideoPane" — the Settings dialog builds names from the pane field's
@@ -230,6 +353,9 @@ GuiRenderer::~GuiRenderer() {
         const auto children = ctl->children;
         ctl->children.clear();
         for (auto* child : children) self(self, child);
+        ctl->terraformerPreview.destroy();
+        ctl->aviFrameTexture.destroy();
+        GuiShared::stopAvi(*ctl);
         delete ctl;
     };
     s_openPopups.clear();
@@ -258,9 +384,13 @@ static std::string normalizeGuiClassName(const std::string& cn) {
         {"ShellSliderCtrl",          "GuiSliderCtrl"},
         {"ShellPopupMenu",           "GuiPopUpMenuCtrl"},
         {"ShellFancyTextList",       "GuiTextListCtrl"},
+        {"GuiAviBitmapCtrl",         "GuiBitmapCtrl"},
+        {"CreatorTree",              "GuiTreeView"},
+        {"GuiTreeViewCtrl",           "GuiTreeView"},
         {"ShellFancyArrayScrollCtrl","GuiScrollCtrl"},
         {"VirtualScrollCtrl",        "GuiScrollCtrl"},
         {"ShellChatMemberList",      "GuiTextListCtrl"},
+        {"DbgFileView",              "GuiTextListCtrl"},
         {"ShellLoadFileDlg",         "GuiFileDialogCtrl"},
         {"ShellSaveFileDlg",         "GuiFileDialogCtrl"},
         {"GuiCommanderMapCheckbox",  "GuiCheckBoxCtrl"},
@@ -1089,8 +1219,434 @@ std::shared_ptr<GuiControlBehavior> GuiBehaviors::create(const std::string& clas
     return it == behaviorFactories().end() ? nullptr : it->second();
 }
 
+namespace {
+
+struct EditorRay { Point3F origin{}, direction{0,0,-1}; float maxDistance=0.0f; };
+
+static bool editorUnproject(const MatrixF& inverse, float x, float y, float z, Point3F& result) {
+    const float in[4]={x,y,z,1.0f};
+    float out[4]{};
+    for (int row=0;row<4;++row)
+        for (int col=0;col<4;++col) out[row]+=inverse.m[row][col]*in[col];
+    if (!std::isfinite(out[3])||std::abs(out[3])<1e-8f) return false;
+    result={out[0]/out[3],out[1]/out[3],out[2]/out[3]};
+    return std::isfinite(result.x)&&std::isfinite(result.y)&&std::isfinite(result.z);
+}
+
+static bool editorRay(const GuiControl& ctl, const GuiEvent& event, EditorRay& ray) {
+    Renderer& renderer=Engine::instance().renderer();
+    if (!renderer.hasSceneCamera||ctl.extentX<=0||ctl.extentY<=0) return false;
+    float left,top;
+    GuiShared::canvasPosition(ctl,left,top);
+    const float x=2.0f*(event.x-left)/ctl.extentX-1.0f;
+    const float y=1.0f-2.0f*(event.y-top)/ctl.extentY;
+    const MatrixF inverse=renderer.sceneViewProjection.inverse();
+    Point3F nearPoint,farPoint;
+    if (!editorUnproject(inverse,x,y,-1.0f,nearPoint)||!editorUnproject(inverse,x,y,1.0f,farPoint)) return false;
+    ray.origin=nearPoint;
+    const float dx=farPoint.x-nearPoint.x,dy=farPoint.y-nearPoint.y,dz=farPoint.z-nearPoint.z;
+    const float length=std::sqrt(dx*dx+dy*dy+dz*dz);
+    if (length<1e-8f) return false;
+    ray.direction={dx/length,dy/length,dz/length};
+    ray.maxDistance=length;
+    return true;
+}
+
+static bool editorRayTriangle(const EditorRay& ray, const Point3F& a, const Point3F& b,
+                              const Point3F& c, float& distance) {
+    const Point3F edge1{b.x-a.x,b.y-a.y,b.z-a.z};
+    const Point3F edge2{c.x-a.x,c.y-a.y,c.z-a.z};
+    const Point3F p{ray.direction.y*edge2.z-ray.direction.z*edge2.y,
+                    ray.direction.z*edge2.x-ray.direction.x*edge2.z,
+                    ray.direction.x*edge2.y-ray.direction.y*edge2.x};
+    const float determinant=edge1.x*p.x+edge1.y*p.y+edge1.z*p.z;
+    if (std::abs(determinant)<1e-8f) return false;
+    const float inverse=1.0f/determinant;
+    const Point3F t{ray.origin.x-a.x,ray.origin.y-a.y,ray.origin.z-a.z};
+    const float u=(t.x*p.x+t.y*p.y+t.z*p.z)*inverse;
+    if (u<0||u>1) return false;
+    const Point3F q{t.y*edge1.z-t.z*edge1.y,t.z*edge1.x-t.x*edge1.z,t.x*edge1.y-t.y*edge1.x};
+    const float v=(ray.direction.x*q.x+ray.direction.y*q.y+ray.direction.z*q.z)*inverse;
+    if (v<0||u+v>1) return false;
+    const float hit=(edge2.x*q.x+edge2.y*q.y+edge2.z*q.z)*inverse;
+    if (hit<=0) return false;
+    distance=hit;
+    return true;
+}
+
+class WorldEditorBehavior final : public GuiControlBehavior {
+    struct DragItem { std::string name; Point3F start,axis,scale{1,1,1}; float angle=0; };
+    std::vector<DragItem> dragItems;
+    bool dragging=false;
+    bool orbiting=false;
+    bool hadFreeCam=false;
+    Point3F savedFreeCamPos{},savedFreeCamTarget{};
+    int lastMouseX=0,lastMouseY=0;
+    int dragStartX=0;
+    float dragPlaneZ=0;
+    Point3F dragAnchor{};
+
+    static std::vector<int> selection(const GuiControl& ctl) {
+        std::vector<int> ids;
+        const int count=std::clamp(std::atoi(GuiShared::field(ctl,"worldEditorSelectionCount").c_str()),0,65536);
+        for (int i=0;i<count;++i) {
+            const std::string key="worldEditorSelection"+std::to_string(i);
+            const int id=std::atoi(GuiShared::field(ctl,key.c_str()).c_str());
+            if (id>0) ids.push_back(id);
+        }
+        return ids;
+    }
+
+    static bool intersectPlane(const EditorRay& ray, float z, Point3F& point) {
+        // GUI world rays are Y-up; mission object transforms use Torque Z-up.
+        const Point3F origin{ray.origin.x,-ray.origin.z,ray.origin.y};
+        const Point3F direction{ray.direction.x,-ray.direction.z,ray.direction.y};
+        if (std::abs(direction.z)<1e-8f) return false;
+        const float t=(z-origin.z)/direction.z;
+        if (t<0||!std::isfinite(t)) return false;
+        point={origin.x+direction.x*t,origin.y+direction.y*t,z};
+        return true;
+    }
+
+    static std::string pickObject(const EditorRay& ray) {
+        const auto& objects=Engine::instance().game().world().objects();
+        float nearest=std::numeric_limits<float>::infinity();
+        std::string selected;
+        for (const auto& object:objects) {
+            if (!object.visible||!object.collidable) continue;
+            const Point3F center=Math::torquePointToYUp(object.pos);
+            const float radius=std::max(0.1f,object.boundsRadius*
+                std::max({std::abs(object.scale.x),std::abs(object.scale.y),std::abs(object.scale.z)}));
+            const float ox=ray.origin.x-center.x,oy=ray.origin.y-center.y,oz=ray.origin.z-center.z;
+            const float b=ox*ray.direction.x+oy*ray.direction.y+oz*ray.direction.z;
+            const float c=ox*ox+oy*oy+oz*oz-radius*radius;
+            const float discriminant=b*b-c;
+            if (discriminant<0) continue;
+            const float sphereHit=-b-std::sqrt(discriminant);
+            if (sphereHit<0||sphereHit>=nearest) continue;
+            float objectHit=std::numeric_limits<float>::infinity();
+            if (object.shape&&object.shape->loaded) {
+                MatrixF rotation;
+                const float axisLength=std::sqrt(object.rot.x*object.rot.x+object.rot.y*object.rot.y+object.rot.z*object.rot.z);
+                if (axisLength>1e-8f)
+                    rotation=Math::torqueRotationToYUp({object.rot.x/axisLength,object.rot.y/axisLength,object.rot.z/axisLength},
+                                                       -Math::DEG2RAD(object.rotAngleDeg));
+                rotation=rotation*Math::torqueScaleToYUp(object.scale);
+                rotation.setTranslation(center);
+                rotation=rotation*object.shape->upOrientation();
+                for (const auto& mesh:object.shape->meshes) {
+                    for (size_t i=0;i+2<mesh.indices.size();i+=3) {
+                        Point3F vertices[3];
+                        bool valid=true;
+                        for (int k=0;k<3;++k) {
+                            const uint32_t index=mesh.indices[i+k];
+                            if (index>=mesh.vertices.size()) { valid=false; break; }
+                            vertices[k]=rotation.transform(mesh.vertices[index].pos);
+                        }
+                        float t;
+                        if (valid&&editorRayTriangle(ray,vertices[0],vertices[1],vertices[2],t)&&t<objectHit)
+                            objectHit=t;
+                    }
+                }
+            }
+            const float hit=std::isfinite(objectHit)?objectHit:sphereHit;
+            if (hit>ray.maxDistance) continue;
+            if (hit<nearest) nearest=hit,selected=object.objectName;
+        }
+        return selected;
+    }
+
+    static bool project(const Renderer& renderer, const Point3F& point, float& x, float& y) {
+        if (!renderer.hasSceneCamera) return false;
+        const auto& m=renderer.sceneViewProjection.m;
+        const Point3F yUp=Math::torquePointToYUp(point);
+        const float clipX=m[0][0]*yUp.x+m[0][1]*yUp.y+m[0][2]*yUp.z+m[0][3];
+        const float clipY=m[1][0]*yUp.x+m[1][1]*yUp.y+m[1][2]*yUp.z+m[1][3];
+        const float clipZ=m[2][0]*yUp.x+m[2][1]*yUp.y+m[2][2]*yUp.z+m[2][3];
+        const float clipW=m[3][0]*yUp.x+m[3][1]*yUp.y+m[3][2]*yUp.z+m[3][3];
+        if (clipW<=1e-8f) return false;
+        const float ndcX=clipX/clipW,ndcY=clipY/clipW,ndcZ=clipZ/clipW;
+        if (ndcZ<-1.0f||ndcZ>1.0f) return false;
+        x=(ndcX+1.0f)*512.0f;
+        y=(1.0f-ndcY)*384.0f;
+        return true;
+    }
+
+public:
+    bool onWake(GuiControl&) override {
+        Game& game=Engine::instance().game();
+        hadFreeCam=game.isFreeCamActive();
+        savedFreeCamPos=game.getFreeCamPos();
+        savedFreeCamTarget=game.getFreeCamTarget();
+        if (Engine::instance().hasRenderer()) {
+            auto& renderer=Engine::instance().renderer();
+            if (renderer.hasSceneCamera) {
+                game.setFreeCamPos(renderer.cameraPos);
+                game.setFreeCamTarget(renderer.cameraTarget);
+                game.setFreeCamActive(true);
+            }
+        }
+        awake=true;
+        return true;
+    }
+    void onSleep(GuiControl&) override {
+        Game& game=Engine::instance().game();
+        if (!hadFreeCam) game.setFreeCamActive(false);
+        else {
+            game.setFreeCamPos(savedFreeCamPos);
+            game.setFreeCamTarget(savedFreeCamTarget);
+            game.setFreeCamActive(true);
+        }
+        awake=false;
+        dragging=false;
+        orbiting=false;
+        dragItems.clear();
+    }
+
+    void onMouseDown(GuiControl& ctl,const GuiEvent& event) override {
+        EditorRay ray;
+        if (!editorRay(ctl,event,ray)) return;
+        const std::string objectName=pickObject(ray);
+        auto* ts=Engine::instance().script().ts();
+        if (!ts) return;
+        if (!(event.modifier&modifierShift)) ts->callObjectMethod(ctl.name,"clearSelection",{});
+        if (!objectName.empty()) {
+            int id=0;
+            if (ScriptObject* object=ScriptEngine::instance().findObject(objectName.c_str()))
+                id=ScriptEngine::instance().objectId(object);
+            else for (const auto& mission:ScriptEngine::instance().missionObjects())
+                if (mission.name==objectName) { id=mission.id; break; }
+            if (id) ts->callObjectMethod(ctl.name,"selectObject",{VMValue(id)});
+        }
+        dragItems.clear();
+        const auto ids=selection(ctl);
+        for (int id:ids) {
+            ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str());
+            std::string name=object?object->name:std::string();
+            if (name.empty()) for (const auto& mission:ScriptEngine::instance().missionObjects())
+                if (mission.id==id) { name=mission.name; break; }
+            if (name.empty()) continue;
+            Point3F position{};
+            auto& world=Engine::instance().game().world();
+            if (world.getMissionObjectPosition(name,position)) {
+                DragItem item;
+                item.name=name;
+                item.start=position;
+                world.getMissionObjectRotation(item.name,item.axis,item.angle);
+                world.getMissionObjectScale(item.name,item.scale);
+                dragItems.push_back(item);
+            }
+        }
+        if (!objectName.empty()&&!dragItems.empty()) {
+            ts->callObjectMethod(ctl.name,"addUndoState",{});
+            dragPlaneZ=dragItems.front().start.z;
+            dragStartX=event.x;
+            dragging=intersectPlane(ray,dragPlaneZ,dragAnchor);
+        } else dragging=false;
+    }
+
+    void onMouseDragged(GuiControl& ctl,const GuiEvent& event) override {
+        if (orbiting) {
+            Game& game=Engine::instance().game();
+            const Point3F target=game.getFreeCamTarget();
+            const Point3F camera=game.getFreeCamPos();
+            Point3F offset{target.x-camera.x,target.y-camera.y,target.z-camera.z};
+            const float distance=std::sqrt(offset.x*offset.x+offset.y*offset.y+offset.z*offset.z);
+            if (distance>0.01f) {
+                float yaw=std::atan2(offset.x,offset.z);
+                float pitch=std::asin(Math::clamp(offset.y/distance,-1.0f,1.0f));
+                yaw-=(event.x-lastMouseX)*0.005f;
+                pitch=Math::clamp(pitch+(lastMouseY-event.y)*0.005f,-1.45f,1.45f);
+                const float cp=std::cos(pitch);
+                game.setFreeCamPos({target.x-std::sin(yaw)*cp*distance,
+                                    target.y-std::sin(pitch)*distance,
+                                    target.z-std::cos(yaw)*cp*distance});
+                game.setFreeCamTarget(target);
+            }
+            lastMouseX=event.x; lastMouseY=event.y;
+            return;
+        }
+        if (!dragging) return;
+        const std::string mode=GuiShared::field(ctl,"worldEditorMode","move");
+        auto& world=Engine::instance().game().world();
+        if (mode=="move") {
+            EditorRay ray;
+            Point3F point;
+            if (!editorRay(ctl,event,ray)||!intersectPlane(ray,dragPlaneZ,point)) return;
+            const Point3F delta{point.x-dragAnchor.x,point.y-dragAnchor.y,0};
+            for (const auto& item:dragItems)
+                world.setMissionObjectPosition(item.name,{item.start.x+delta.x,item.start.y+delta.y,item.start.z});
+        } else if (mode=="rotate") {
+            const float delta=(event.x-dragStartX)*0.5f;
+            for (const auto& item:dragItems) {
+                const Point3F axis=(item.axis.x==0&&item.axis.y==0&&item.axis.z==0)
+                    ? Point3F{0,0,1} : item.axis;
+                world.setMissionObjectRotation(item.name,axis,item.angle+delta);
+            }
+        } else if (mode=="scale") {
+            const float factor=std::clamp(std::exp((event.x-dragStartX)*0.01f),0.01f,100.0f);
+            for (const auto& item:dragItems)
+                world.setMissionObjectScale(item.name,{item.scale.x*factor,item.scale.y*factor,item.scale.z*factor});
+        }
+    }
+
+    void onMouseUp(GuiControl&,const GuiEvent&) override { dragging=false; dragItems.clear(); }
+    void onRightMouseDown(GuiControl&,const GuiEvent& event) override {
+        orbiting=true;
+        lastMouseX=event.x;
+        lastMouseY=event.y;
+    }
+    void onRightMouseUp(GuiControl&,const GuiEvent&) override { orbiting=false; }
+
+    void onRender(GuiControl&,float,float) override {
+        if (!Engine::instance().hasRenderer()) return;
+        Renderer& renderer=Engine::instance().renderer();
+        auto& world=Engine::instance().game().world();
+        for (const auto& object:world.objects()) {
+            ScriptObject* script=ScriptEngine::instance().findObject(object.objectName.c_str());
+            bool selected=script&&script->fields["selected"].toBool();
+            if (!selected) for (const auto& mission:ScriptEngine::instance().missionObjects())
+                if (mission.name==object.objectName) {
+                    auto it=mission.fields.find("selected");
+                    selected=it!=mission.fields.end()&&it->second.toBool();
+                    break;
+                }
+            if (!selected) continue;
+            float x,y;
+            if (!project(renderer,object.pos,x,y)) continue;
+            const float radius=std::clamp(object.boundsRadius*2.0f,5.0f,40.0f);
+            constexpr float width=2.0f;
+            const ColorF color{1.0f,0.85f,0.15f,1.0f};
+            renderer.drawRectFill({x-radius,y-radius,0},{x+radius,y-radius+width,0},color);
+            renderer.drawRectFill({x-radius,y+radius-width,0},{x+radius,y+radius,0},color);
+            renderer.drawRectFill({x-radius,y-radius,0},{x-radius+width,y+radius,0},color);
+            renderer.drawRectFill({x+radius-width,y-radius,0},{x+radius,y+radius,0},color);
+        }
+    }
+};
+
+} // namespace
+
+void registerWorldEditorBehavior() {
+    GuiBehaviors::registerClass("WorldEditor", [] { return std::make_shared<WorldEditorBehavior>(); });
+}
+
 Texture* GuiShared::bitmap(const std::string& name) {
     return t2Bitmap(Engine::instance().renderer(), name);
+}
+
+static std::shared_ptr<GuiAviPlayback> openGuiAviPlayback(GuiControl& control,const std::string& filename) {
+#ifdef TORCH_HAVE_FFMPEG
+    const auto bytes=Engine::instance().fs().read(filename.c_str());
+    if (bytes.empty()) return {};
+    auto playback=std::make_shared<GuiAviPlayback>();
+    if (!playback->open(bytes)) return {};
+    const std::string waveFile=GuiShared::field(control,"wavFilename");
+    if (!waveFile.empty()) {
+        const auto waveBytes=Engine::instance().fs().read(waveFile.c_str());
+        if (!waveBytes.empty()) {
+            auto buffer=std::make_shared<SoundBuffer>();
+            if (buffer->loadWav(waveBytes.data(),waveBytes.size())) playback->audioBuffer=std::move(buffer);
+            else buffer->destroy();
+        }
+    }
+    return playback;
+#else
+    (void)filename;
+    return {};
+#endif
+}
+
+void GuiShared::setAviFilename(GuiControl& control,const std::string& filename) {
+    stopAvi(control);
+    if (control.aviPlayback&&control.aviPlayback->audioBuffer)
+        control.aviPlayback->audioBuffer->destroy();
+    control.aviPlayback.reset();
+    control.aviFrameTexture.destroy();
+    control.fields["aviFileName"]=filename;
+    control.bitmap=filename;
+#ifdef TORCH_HAVE_FFMPEG
+    control.aviPlayback=openGuiAviPlayback(control,filename);
+    control.fields["done"]=control.aviPlayback?"0":"1";
+#else
+    control.fields["done"]="1";
+#endif
+}
+
+bool GuiShared::playAvi(GuiControl& control,const std::string& filename) {
+    if (control.aviPlayback&&GuiShared::field(control,"aviPlaying")=="1") return false;
+#ifdef TORCH_HAVE_FFMPEG
+    auto playback=control.aviPlayback;
+    if (!playback||GuiShared::field(control,"aviFileName",control.bitmap)!=filename) {
+        stopAvi(control);
+        playback=openGuiAviPlayback(control,filename);
+    }
+    if (!playback) {
+        control.fields["aviPlaying"]="0";
+        control.fields["done"]="1";
+        return false;
+    }
+    std::vector<uint8_t> frame;
+    if (!playback->decode(frame)) {
+        control.aviPlayback.reset();
+        control.fields["aviPlaying"]="0";
+        control.fields["done"]="1";
+        return false;
+    }
+    control.aviFrameTexture.loadRaw(frame.data(),playback->width,playback->height,4);
+    playback->nextFrame=std::chrono::steady_clock::now()+
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(playback->frameInterval));
+    control.aviPlayback=playback;
+    control.fields["aviFileName"]=filename;
+    control.fields["aviPlaying"]="1";
+    control.fields["aviFrame"]="1";
+    control.fields["done"]="0";
+    if (playback->audioBuffer&&Engine::instance().audio().isInitialized()) {
+        if (SoundSource* source=Engine::instance().audio().createSource(false,5)) {
+            source->setRelative(true);
+            source->setVolume(1.0f);
+            source->play(playback->audioBuffer.get());
+            playback->audioSource=source;
+        }
+    }
+    return true;
+#else
+    (void)filename;
+    control.fields["aviPlaying"]="0";
+    control.fields["done"]="1";
+    return false;
+#endif
+}
+
+void GuiShared::stopAvi(GuiControl& control) {
+    if (control.aviPlayback) {
+        if (control.aviPlayback->audioSource) {
+            Engine::instance().audio().releaseSource(control.aviPlayback->audioSource);
+            control.aviPlayback->audioSource=nullptr;
+        }
+    }
+    control.fields["aviPlaying"]="0";
+    control.fields["done"]="1";
+}
+
+void GuiShared::updateAvi(GuiControl& control) {
+#ifdef TORCH_HAVE_FFMPEG
+    auto playback=control.aviPlayback;
+    if (!playback||GuiShared::field(control,"aviPlaying")!="1"||
+        std::chrono::steady_clock::now()<playback->nextFrame) return;
+    std::vector<uint8_t> frame;
+    if (!playback->decode(frame)) {
+        stopAvi(control);
+        return;
+    }
+    control.aviFrameTexture.loadRaw(frame.data(),playback->width,playback->height,4);
+    playback->nextFrame=std::chrono::steady_clock::now()+
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(playback->frameInterval));
+    const int index=std::max(0,std::atoi(GuiShared::field(control,"aviFrame","0").c_str()));
+    control.fields["aviFrame"]=std::to_string(index+1);
+#else
+    (void)control;
+#endif
 }
 
 void GuiShared::mouseLock(GuiControl* ctl) { s_mouseCaptured = ctl; }
@@ -1451,6 +2007,10 @@ static float textListRowHeight(const GuiControl& ctl, float* headerH = nullptr) 
     return lineH;
 }
 
+float GuiRenderer::textListRowHeightForControl(const GuiControl* ctl) {
+    return ctl ? textListRowHeight(*ctl) : 14.0f;
+}
+
 static void computeContentExtent(GuiControl* ctl) {
     float maxX = 0, maxY = 0;
     auto* font = Engine::instance().renderer().getFont();
@@ -1501,6 +2061,7 @@ static void computeContentExtent(GuiControl* ctl) {
             const float listLineH = textListRowHeight(*n, &listHeader);
             float listH = listHeader + (float)n->listRows.size() * listLineH;
             if (listH > h) h = listH;
+            if (n->contentW > w) w = n->contentW;
         } else if (n->className == "GuiMLTextCtrl") {
             int lines = 1;
             auto vectorIt = n->fields.find("messageVector");
@@ -1706,6 +2267,12 @@ static void drawPopupDropdownList(Renderer& r, GuiControl* ctl, float x, float y
                 r.drawRectFill({popX + 2, iy, 0}, {popX + popW - 2, iy + lineH, 0}, {0.32f, 0.42f, 0.6f, 1});
             if (font) {
                 ColorF ic = sel ? ColorF{0.3f,0.5f,0.8f,0.9f} : ColorF{0.85f,0.92f,1,1};
+                if (item.scheme) {
+                    const char* state=hovered?"HL":(sel?"SEL":"");
+                    const std::string key=std::string("schemeColor")+state+std::to_string(item.scheme);
+                    auto color=ctl->fields.find(key);
+                    if (color!=ctl->fields.end()) parseColor(color->second,ic);
+                }
                 font->render(item.text.c_str(), popX + 6, iy + (lineH - (float)font->charHeight) * 0.5f, ic, 1.0f);
             }
         }
@@ -1815,10 +2382,14 @@ static const std::array<std::array<int, 4>, 5>& toggleBitmapCells(Texture* tex) 
     return cache.emplace(tex->id, cells).first->second;
 }
 
+static std::vector<int> frameSetOffsets(const GuiControl* control, const char* field);
+
 static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canvas,
     float scrollOfsX, float scrollOfsY, const ClipRect* clip)
 {
     if (!ctl || !ctl->visible) return;
+
+    if (ctl->className == "GuiFrameSetCtrl") GuiRenderer::layoutFrameSet(ctl);
 
     auto& r = Engine::instance().renderer();
     auto* font = r.getFont();
@@ -1878,7 +2449,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         // Check if PlayGui (GameTSCtrl) is a child — if so, skip background so 3D scene shows through
         bool has3D = false;
         for (auto* ch : ctl->children)
-            if (ch->className == "GameTSCtrl" || ch->className == "GuiTSCtrl") { has3D = true; break; }
+            if (ch->className == "GameTSCtrl" || EngineClasses::isA(ch->className, "GuiTSCtrl")) { has3D = true; break; }
         if (!has3D)
             r.drawRectFill({0,0,0}, {1024,768,0}, {0.15f,0.15f,0.2f,1});
         for (auto* child : ctl->children) renderControlRec(gr, child, canvas, 0, 0, nullptr);
@@ -1886,7 +2457,103 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
     }
 
     // GameTSCtrl / PlayGui: transparent 3D viewport, render children only
-    if (cn == "GameTSCtrl" || cn == "GuiTSCtrl") {
+    if (cn == "GameTSCtrl" ||
+        (cn != "GuiPlayerView" && EngineClasses::isA(cn, "GuiTSCtrl"))) {
+        if (r.hasSceneCamera&&!ctl->editPrimitives.empty()) {
+            auto drawWorldLine=[&](const Point3F& a,const Point3F& b,float width,const ColorF& color) {
+                struct ClipPoint { float x,y,z,w; };
+                const auto& m=r.sceneViewProjection.m;
+                auto clipPoint=[&](const Point3F& torque) {
+                    const Point3F p=Math::torquePointToYUp(torque);
+                    return ClipPoint{
+                        m[0][0]*p.x+m[0][1]*p.y+m[0][2]*p.z+m[0][3],
+                        m[1][0]*p.x+m[1][1]*p.y+m[1][2]*p.z+m[1][3],
+                        m[2][0]*p.x+m[2][1]*p.y+m[2][2]*p.z+m[2][3],
+                        m[3][0]*p.x+m[3][1]*p.y+m[3][2]*p.z+m[3][3]};
+                };
+                ClipPoint start=clipPoint(a),end=clipPoint(b);
+                float first=0.0f,last=1.0f;
+                const auto plane=[](const ClipPoint& p,int index) {
+                    switch (index) {
+                        case 0:return p.w+p.x;
+                        case 1:return p.w-p.x;
+                        case 2:return p.w+p.y;
+                        case 3:return p.w-p.y;
+                        case 4:return p.w+p.z;
+                        default:return p.w-p.z;
+                    }
+                };
+                for (int side=0;side<6;++side) {
+                    const float from=plane(start,side),to=plane(end,side);
+                    if (from<0.0f&&to<0.0f) return;
+                    if ((from<0.0f)!=(to<0.0f)) {
+                        const float crossing=from/(from-to);
+                        if (from<0.0f) first=std::max(first,crossing);
+                        else last=std::min(last,crossing);
+                        if (first>last) return;
+                    }
+                }
+                const ClipPoint originalStart=start,originalEnd=end;
+                auto interpolate=[&](float t) {
+                    return ClipPoint{originalStart.x+(originalEnd.x-originalStart.x)*t,
+                                     originalStart.y+(originalEnd.y-originalStart.y)*t,
+                                     originalStart.z+(originalEnd.z-originalStart.z)*t,
+                                     originalStart.w+(originalEnd.w-originalStart.w)*t};
+                };
+                start=interpolate(first); end=interpolate(last);
+                if (start.w<=1e-7f||end.w<=1e-7f) return;
+                const float x0=(start.x/start.w+1.0f)*512.0f;
+                const float y0=(1.0f-start.y/start.w)*384.0f;
+                const float x1=(end.x/end.w+1.0f)*512.0f;
+                const float y1=(1.0f-end.y/end.w)*384.0f;
+                if (!std::isfinite(x0)||!std::isfinite(y0)||!std::isfinite(x1)||!std::isfinite(y1)) return;
+                const int thickness=std::clamp((int)std::lround(width),1,8);
+                for (int i=0;i<thickness;++i) {
+                    const float offset=(float)i-(thickness-1)*0.5f;
+                    r.drawLine({x0,y0+offset,0},{x1,y1+offset,0},color);
+                }
+            };
+            auto drawCircle=[&](const Point3F& center,const Point3F& normal,float radius,int segments,
+                                const ColorF& color) {
+                Point3F n=normal;
+                const float nlen=std::sqrt(n.x*n.x+n.y*n.y+n.z*n.z);
+                if (nlen<1e-8f) n={0,0,1};
+                else n={n.x/nlen,n.y/nlen,n.z/nlen};
+                Point3F axis=std::abs(n.z)<0.9f?Point3F{0,0,1}:Point3F{0,1,0};
+                Point3F u{axis.y*n.z-axis.z*n.y,axis.z*n.x-axis.x*n.z,axis.x*n.y-axis.y*n.x};
+                const float ul=std::sqrt(u.x*u.x+u.y*u.y+u.z*u.z);
+                if (ul<1e-8f) return;
+                u={u.x/ul,u.y/ul,u.z/ul};
+                Point3F v{n.y*u.z-n.z*u.y,n.z*u.x-n.x*u.z,n.x*u.y-n.y*u.x};
+                Point3F previous{};
+                for (int i=0;i<=segments;++i) {
+                    const float angle=(float)i*6.28318530718f/segments;
+                    Point3F point{center.x+radius*(u.x*std::cos(angle)+v.x*std::sin(angle)),
+                                  center.y+radius*(u.y*std::cos(angle)+v.y*std::sin(angle)),
+                                  center.z+radius*(u.z*std::cos(angle)+v.z*std::sin(angle))};
+                    if (i) drawWorldLine(previous,point,1.0f,color);
+                    previous=point;
+                }
+            };
+            for (const auto& primitive:ctl->editPrimitives) {
+                switch (primitive.type) {
+                    case GuiControl::EditPrimitive::Line:
+                        drawWorldLine(primitive.a,primitive.b,primitive.width,primitive.color); break;
+                    case GuiControl::EditPrimitive::Triangle:
+                        drawWorldLine(primitive.a,primitive.b,1.0f,primitive.color);
+                        drawWorldLine(primitive.b,primitive.c,1.0f,primitive.color);
+                        drawWorldLine(primitive.c,primitive.a,1.0f,primitive.color);
+                        break;
+                    case GuiControl::EditPrimitive::Circle:
+                        drawCircle(primitive.a,primitive.b,primitive.radius,primitive.segments,primitive.color); break;
+                    case GuiControl::EditPrimitive::Sphere:
+                        drawCircle(primitive.a,{1,0,0},primitive.radius,primitive.segments,primitive.color);
+                        drawCircle(primitive.a,{0,1,0},primitive.radius,primitive.segments,primitive.color);
+                        drawCircle(primitive.a,{0,0,1},primitive.radius,primitive.segments,primitive.color);
+                        break;
+                }
+            }
+        }
         for (auto* child : ctl->children)
             renderControlRec(gr, child, canvas, scrollOfsX, scrollOfsY, clip);
         return;
@@ -2024,6 +2691,20 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         // controls can't paint over the open list.
         if (ctl->menuOpen && !ctl->menuItems.empty())
             s_openPopups.push_back(ctl);
+    } else if (cn == "HudChat" || cn == "HudCommandMsg") {
+        auto* prof = getProfile(ctl->profileName);
+        font = getProfileFont(prof);
+        if (font && !ctl->hudLines.empty()) {
+            ColorF colors[10];
+            profileFontColors(prof, colors);
+            const float lineHeight = (float)font->charHeight;
+            const int visible = std::max(1, (int)(ctl->extentY / std::max(1.0f, lineHeight)));
+            const int first = std::max(0, (int)ctl->hudLines.size() - visible);
+            const float startY = y + std::max(0.0f, ctl->extentY - (float)(std::min(visible, (int)ctl->hudLines.size())) * lineHeight);
+            for (int i = first; i < (int)ctl->hudLines.size(); ++i)
+                font->render(ctl->hudLines[i].c_str(), x, startY + (float)(i - first) * lineHeight,
+                             colors[0], 1.0f);
+        }
     } else if (cn == "GuiTextCtrl") {
         // GuiTextCtrl::onRender -> renderJustifiedText: the profile's
         // justification (left when the text is wider than the control),
@@ -2071,6 +2752,42 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 saved.restore();
             }
         }
+    } else if (cn == "DebugView") {
+        auto* prof = getProfile(ctl->profileName);
+        font = getProfileFont(prof);
+        if (font) {
+            ColorF colors[10];
+            profileFontColors(prof, colors);
+            for (size_t i = 0; i < ctl->debugTextLines.size(); ++i) {
+                const std::string& line = ctl->debugTextLines[i];
+                if (line.empty()) continue;
+                ColorF color = colors[0];
+                if (!ctl->debugTextColors[i].empty())
+                    parseColor(ctl->debugTextColors[i], color);
+                font->render(line.c_str(), x, y + (float)i * font->charHeight, color, 1.0f);
+            }
+        }
+        if (r.hasSceneCamera) {
+            auto project=[&](const Point3F& torque,float& sx,float& sy) {
+                const Point3F p=Math::torquePointToYUp(torque);
+                const auto& m=r.sceneViewProjection.m;
+                const float cx=m[0][0]*p.x+m[0][1]*p.y+m[0][2]*p.z+m[0][3];
+                const float cy=m[1][0]*p.x+m[1][1]*p.y+m[1][2]*p.z+m[1][3];
+                const float cw=m[3][0]*p.x+m[3][1]*p.y+m[3][2]*p.z+m[3][3];
+                if (cw<=1e-7f) return false;
+                sx=(cx/cw+1.0f)*512.0f;
+                sy=(1.0f-cy/cw)*384.0f;
+                return std::isfinite(sx)&&std::isfinite(sy);
+            };
+            for (const auto& source:ctl->debugLines) {
+                Point3F a{},b{},rgb{};
+                if (std::sscanf(source.c_str(),"%f %f %f\t%f %f %f\t%f %f %f",
+                    &a.x,&a.y,&a.z,&b.x,&b.y,&b.z,&rgb.x,&rgb.y,&rgb.z)!=9) continue;
+                float x0,y0,x1,y1;
+                if (!project(a,x0,y0)||!project(b,x1,y1)) continue;
+                r.drawLine({x0,y0,0},{x1,y1,0},{rgb.x,rgb.y,rgb.z,1.0f});
+            }
+        }
     } else if (cn == "GuiMLTextCtrl" || cn == "GuiMessageVectorCtrl") {
         // Rich text renderer — parses GuiMLTextCtrl markup tags
         auto vectorIt = ctl->fields.find("messageVector");
@@ -2113,7 +2830,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         Justify curJust = Justify::Left;
         // kind: 0 text/bitmap, 1 line break, 2 tab, 3 left-margin move.
         struct RichSpan { std::string text; std::string fontName; int fontSize{}; ColorF color{1,1,1,1}; Justify justify{Justify::Left}; bool isLink{}; std::string linkTarget; std::string bitmap;
-                          int kind = 0; float lmargin = 0; float rmargin = -1; int tabSet = -1;
+                          int kind = 0; int tagId = 0; float lmargin = 0; float rmargin = -1; int tabSet = -1;
                           int clipId = -1; float clipW = 0; };
         // GuiMLTextCtrl <tab:a,b,...> stop lists, in control pixels.
         std::vector<std::vector<float>> tabSets;
@@ -2176,6 +2893,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             cur.color = styleStack.back().color;
                             styleStack.pop_back();
                         }
+                    }
+                    else if (tag.rfind("tag:", 0) == 0) {
+                        flushSpan(spans, cur);
+                        RichSpan marker = cur;
+                        marker.kind = 4;
+                        marker.tagId = std::atoi(tag.c_str() + 4);
+                        spans.push_back(std::move(marker));
                     }
                     else if (tag.rfind("clip:", 0) == 0 || tag.rfind("clip%:", 0) == 0) {
                         flushSpan(spans, cur);
@@ -2248,6 +2972,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             flushSpan(spans, cur);
             return spans;
         };
+        ctl->mlTagPositions.clear();
         auto spans = parseRich(ctl->text);
         // GuiMLTextCtrl::reflow: text flows from the left margin and wraps at
         // the right margin; a tab moves to the next stop; once a line is done
@@ -2287,6 +3012,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         float pen = 0;
         for (int si = 0; si < (int)spans.size(); ++si) {
             const RichSpan& sp = spans[si];
+            if (sp.kind == 4) {
+                ctl->mlTagPositions.emplace(sp.tagId,(float)mlLines.size() * (font ? font->charHeight : 12));
+                continue;
+            }
             if (sp.kind == 1) { finishLine(); pen = sp.lmargin; continue; }
             // A margin set before anything is on the line starts the line
             // there; later on the line it only moves the pen forward.
@@ -2387,6 +3116,12 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
             lineY += lineH;
         }
+    } else if (cn == "GuiTerrPreviewCtrl") {
+        r.drawRectFill({x,y,0},{x+ctl->extentX,y+ctl->extentY,0},{0.08f,0.09f,0.12f,1.0f});
+        if (ctl->terraformerPreview.loaded)
+            r.drawTexturedRect({x,y,0},{x+ctl->extentX,y+ctl->extentY,0},ctl->terraformerPreview.id);
+        r.drawRectFill({x,y,0},{x+ctl->extentX,y+1,0},{0.4f,0.5f,0.7f,0.9f});
+        r.drawRectFill({x,y+ctl->extentY-1,0},{x+ctl->extentX,y+ctl->extentY,0},{0.4f,0.5f,0.7f,0.9f});
     } else if (cn == "GuiBitmapCtrl" || cn == "GuiChunkedBitmapCtrl" || cn == "GuiFadeinBitmapCtrl") {
         std::string bmpPath;
         auto* prof = getProfile(ctl->profileName);
@@ -2405,13 +3140,54 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         ColorF bgColor{0.15f, 0.15f, 0.2f, 1};
         if (prof) { auto bi = prof->fields.find("fillColor"); if (bi != prof->fields.end()) parseColor(bi->second.toString(), bgColor); }
         // GuiChunkedBitmapCtrl without a bitmap draws a dark background (not the profile's fillColor)
-        if (bmpPath.empty() && cn == "GuiChunkedBitmapCtrl") {
+        if (ctl->aviPlayback) GuiShared::updateAvi(*ctl);
+        if (ctl->aviFrameTexture.loaded) {
+            r.drawTexturedRect({x,y,0},{x+ctl->extentX,y+ctl->extentY,0},ctl->aviFrameTexture.id);
+        } else if (ctl->terraformerPreview.loaded) {
+            r.drawTexturedRect({x,y,0},{x+ctl->extentX,y+ctl->extentY,0},ctl->terraformerPreview.id);
+        } else if (bmpPath.empty() && cn == "GuiChunkedBitmapCtrl") {
             r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.08f, 0.08f, 0.12f, 1});
         } else if (!bmpPath.empty()) {
             Texture* tex = t2Bitmap(r, bmpPath);
-            if (tex && tex->loaded)
-                r.drawTexturedRect({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, tex->id);
-            else
+            if (tex && tex->loaded) {
+                const std::string wrapValue=GuiShared::field(*ctl,"wrap");
+                const bool wrap=wrapValue=="1"||strcasecmp(wrapValue.c_str(),"true")==0;
+                if (cn=="GuiBitmapCtrl"&&wrap) {
+                    int startX=0,startY=0;
+                    const std::string start=GuiShared::field(*ctl,"bitmapStartPoint");
+                    if (!start.empty()) std::sscanf(start.c_str(),"%d %d",&startX,&startY);
+                    const float shiftX=(float)(startX%tex->width);
+                    const float shiftY=(float)(startY%tex->height);
+                    const float firstX=x-shiftX, firstY=y-shiftY;
+                    for (float tileY=firstY;tileY<y+ctl->extentY;tileY+=tex->height) {
+                        for (float tileX=firstX;tileX<x+ctl->extentX;tileX+=tex->width) {
+                            const float left=std::max(x,tileX), top=std::max(y,tileY);
+                            const float right=std::min(x+ctl->extentX,tileX+tex->width);
+                            const float bottom=std::min(y+ctl->extentY,tileY+tex->height);
+                            if (right>left&&bottom>top)
+                                drawTexRegion(r,tex,left-tileX,top-tileY,right-left,bottom-top,
+                                              left,top,right-left,bottom-top);
+                        }
+                    }
+                } else if (cn=="GuiChunkedBitmapCtrl") {
+                    const float widthScale=ctl->extentX/(float)tex->width;
+                    const float heightScale=ctl->extentY/(float)tex->height;
+                    for (int sourceY=0;sourceY<tex->height;sourceY+=256) {
+                        const int sourceHeight=std::min(256,tex->height-sourceY);
+                        for (int sourceX=0;sourceX<tex->width;sourceX+=256) {
+                            const int sourceWidth=std::min(256,tex->width-sourceX);
+                            const float destX=x+sourceX*widthScale;
+                            const float destY=y+sourceY*heightScale;
+                            const float destW=sourceWidth*widthScale;
+                            const float destH=sourceHeight*heightScale;
+                            drawTexRegion(r,tex,(float)sourceX,(float)sourceY,(float)sourceWidth,
+                                          (float)sourceHeight,destX,destY,destW,destH);
+                        }
+                    }
+                } else {
+                    r.drawTexturedRect({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, tex->id);
+                }
+            } else
                 r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.08f, 0.08f, 0.12f, 1});
         } else if (strcmp(ctl->name.c_str(), "LaunchGui") == 0) {
             // LaunchGui background: try menu background, then gradient
@@ -2618,16 +3394,40 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         columnX += width;
                     }
                 } else {
-                    rowFont->render(command.c_str(), x + 3, rowY + 1, rowColor, 1.0f);
-                    if (!key.empty())
-                        rowFont->render(key.c_str(), x + 136, rowY + 1, rowColor, 1.0f);
+                    if (ctl->className=="DbgFileView") {
+                        const std::string lineNumber=std::to_string(i+1);
+                        ColorF gutterColor{0.55f,0.58f,0.62f,1.0f};
+                        if (font)
+                            font->render(lineNumber.c_str(),x+2.0f,rowY+1.0f,gutterColor,1.0f);
+                        const std::string marker="debugBreak:"+lineNumber;
+                        const std::string possible="debugBreakPosition:"+lineNumber;
+                        const bool hasBreak=ctl->fields.find(marker)!=ctl->fields.end();
+                        const bool canBreak=ctl->fields.find(possible)!=ctl->fields.end();
+                        if (hasBreak||canBreak) {
+                            const ColorF markerColor=hasBreak?ColorF{1.0f,0.15f,0.12f,1.0f}:
+                                                             ColorF{0.48f,0.52f,0.58f,1.0f};
+                            const float markerX=x+34.0f;
+                            const float markerY=rowY+(lineH-6.0f)*0.5f;
+                            r.drawRectFill({markerX,markerY,0},{markerX+6.0f,markerY+6.0f,0},markerColor);
+                        }
+                        rowFont->render(row.c_str(),x+44.0f,rowY+1.0f,rowColor,1.0f);
+                    } else {
+                        rowFont->render(command.c_str(), x + 3, rowY + 1, rowColor, 1.0f);
+                        if (!key.empty())
+                            rowFont->render(key.c_str(), x + 136, rowY + 1, rowColor, 1.0f);
+                    }
                 }
             }
         }
-    } else if (cn == "GuiTreeView") {
+    } else if (cn == "GuiTreeView" || cn == "GuiTreeViewCtrl") {
         r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.08f, 0.09f, 0.12f, 1.0f});
         const float rowHeight = font ? font->charHeight + 3.0f : 16.0f;
         float rowY = y + 2.0f;
+        Texture* treeIcons=nullptr;
+        if (auto* prof=getProfile(ctl->profileName)) {
+            auto bitmap=prof->fields.find("bitmap");
+            if (bitmap!=prof->fields.end()) treeIcons=GuiShared::bitmap(bitmap->second.toString());
+        }
         std::function<void(int, int)> drawBranch = [&](int parent, int depth) {
             for (const auto& item : ctl->treeItems) {
                 if (item.parent != parent || rowY > y + ctl->extentY) continue;
@@ -2635,8 +3435,23 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 if (selected)
                     r.drawRectFill({x, rowY, 0}, {x + ctl->extentX, rowY + rowHeight, 0},
                                    {0.2f, 0.35f, 0.55f, 0.8f});
+                const int image=item.expanded?item.expandedImage:item.normalImage;
+                constexpr float iconWidth=18.0f,iconHeight=12.0f;
+                Texture* itemIcons=item.icon.empty()?nullptr:GuiShared::bitmap(item.icon);
+                if (!itemIcons||!itemIcons->loaded) itemIcons=treeIcons;
+                if (itemIcons&&itemIcons->loaded&&item.icon.size()&&
+                    itemIcons!=treeIcons) {
+                    drawTexRegion(r,itemIcons,0.0f,0.0f,(float)itemIcons->width,(float)itemIcons->height,
+                                  x+4.0f+depth*14.0f,rowY+(rowHeight-iconHeight)*0.5f,
+                                  iconWidth,iconHeight);
+                } else if (itemIcons&&itemIcons->loaded&&image>=0&&
+                    (float)(image+1)*iconHeight<=itemIcons->height) {
+                    drawTexRegion(r,treeIcons,0.0f,(float)image*iconHeight,iconWidth,iconHeight,
+                                  x+4.0f+depth*14.0f,rowY+(rowHeight-iconHeight)*0.5f,
+                                  iconWidth,iconHeight);
+                }
                 if (font)
-                    font->render(item.text.c_str(), x + 4.0f + depth * 14.0f,
+                    font->render(item.text.c_str(), x + 24.0f + depth * 14.0f,
                                  rowY + 1.0f, selected ? ColorF{1,1,1,1} : ColorF{0.8f,0.85f,0.9f,1}, 1.0f);
                 rowY += rowHeight;
                 if (item.expanded) drawBranch(item.id, depth + 1);
@@ -3655,7 +4470,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         std::map<int, Texture*> tabTexCache;
         auto tabTexFor = [&](int setId) -> Texture* {
             auto cit = tabTexCache.find(setId);
-            if (cit != tabTexCache.end()) return cit->second->loaded ? cit->second : nullptr;
+            if (cit != tabTexCache.end())
+                return cit->second && cit->second->loaded ? cit->second : nullptr;
             std::string base = tabBmpBase;
             auto sit = ctl->tabSets.find(setId);
             if (sit != ctl->tabSets.end() && !sit->second.empty()) base = sit->second;
@@ -4129,8 +4945,15 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         ghost->isFlag,
                         className.find("Player") != std::string::npos,
                         ObserverParity::isVehicleClass(className),
-                        className.find("Beacon") != std::string::npos,
-                        className.find("Flag") != std::string::npos);
+                         className.find("Beacon") != std::string::npos,
+                         className.find("Flag") != std::string::npos);
+                };
+                auto ghostMarkerVisible = [ctl](const GhostEntry* ghost) {
+                    if (!ghost) return false;
+                    const bool missionWaypoint=ghost->isFlag||
+                        ghost->className.find("Flag")!=std::string::npos;
+                    return ctl->navMarkerVisible[missionWaypoint?GuiControl::NavMissionWaypoint:
+                                                               GuiControl::NavTarget];
                 };
                  auto drawMarker = [&](const GhostEntry* ghost) {
                      if (!ghost) return;
@@ -4225,14 +5048,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     if (!kept || !HUDTargetList::keepAlive(kept)) ctl->navKeptTarget.clear();
                 }
                 // Sensor targets are Target markers.
-                if (!ctl->navMarkerVisible[GuiControl::NavTarget]) {
-                } else if (Engine::instance().game().isDemoPlaying()) {
+                if (Engine::instance().game().isDemoPlaying()) {
                     if (auto* parser = Engine::instance().game().getDemoParser()) {
                         // The control object never marks itself.
                         const int control = Engine::instance().game().getControlGhostIndex();
                         for (int index : parser->getGhostTracker().getAllIndices()) {
                             const auto* ghost = parser->getGhostTracker().getGhost(index);
-                            if (ghost && index != control && isNavMarker(ghost))
+                            if (ghost && index != control && isNavMarker(ghost)&&ghostMarkerVisible(ghost))
                                 drawMarker(ghost);
                         }
                     }
@@ -4240,9 +5062,49 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const int control = Engine::instance().game().getControlGhostIndex();
                     for (int index : Engine::instance().game().getLiveGhostIndices()) {
                         const auto* ghost = Engine::instance().game().getLiveGhost(index);
-                        if (ghost && index != control && isNavMarker(ghost))
+                        if (ghost && index != control && isNavMarker(ghost)&&ghostMarkerVisible(ghost))
                             drawMarker(ghost);
                     }
+                }
+                // Client tasks and waypoints live in HUDTargetList rather
+                // than the ghost table. Apply the matching marker-type toggle
+                // before projecting their last known target positions.
+                for (uint32_t index=0;index<HUDTargetList::count();++index) {
+                    const auto* entry=HUDTargetList::entry(index);
+                    const ClientTargetObject* target=entry?entry->target:nullptr;
+                    if (!target) continue;
+                    int markerType=-1;
+                    ColorF color{0.95f,0.8f,0.25f,0.95f};
+                    if (target->type==ClientTargetObject::AssignedTask) {
+                        markerType=GuiControl::NavAssignedTask;
+                        color={1.0f,0.72f,0.2f,0.95f};
+                    } else if (target->type==ClientTargetObject::PotentialTask) {
+                        markerType=GuiControl::NavPotentialTask;
+                        color={0.35f,0.85f,1.0f,0.95f};
+                    } else if (target->type==ClientTargetObject::Waypoint) {
+                        markerType=GuiControl::NavClientWaypoint;
+                        color={0.9f,0.55f,1.0f,0.95f};
+                    }
+                    if (markerType<0||!ctl->navMarkerVisible[markerType]) continue;
+                    if (target->targetId>=0&&Engine::instance().game().activeConnection()&&
+                        !Engine::instance().game().isClientTargetVisible(target->targetId)) continue;
+                    const Point3F world=Math::torquePointToYUp(
+                        {target->lastTargetPos[0],target->lastTargetPos[1],target->lastTargetPos[2]});
+                    const auto& m=r.sceneViewProjection.m;
+                    const float cx=m[0][0]*world.x+m[0][1]*world.y+m[0][2]*world.z+m[0][3];
+                    const float cy=m[1][0]*world.x+m[1][1]*world.y+m[1][2]*world.z+m[1][3];
+                    const float cw=m[3][0]*world.x+m[3][1]*world.y+m[3][2]*world.z+m[3][3];
+                    if (!r.hasSceneCamera||cw<=0.1f) continue;
+                    const float mx=x+ctl->extentX*(0.5f+(cx/cw)*0.5f);
+                    const float my=y+ctl->extentY*(0.5f-(cy/cw)*0.5f);
+                    const float markerX=std::clamp(mx,x+5.0f,x+ctl->extentX-5.0f);
+                    const float markerY=std::clamp(my,y+5.0f,y+ctl->extentY-5.0f);
+                    r.drawRectFill({markerX-4,markerY-4,0},{markerX+4,markerY+4,0},color);
+                    auto textIt=ctl->fields.find("renderMarkerText");
+                    const bool renderText=textIt==ctl->fields.end()||
+                        (textIt->second!="0"&&textIt->second!="false");
+                    if (renderText&&hf&&!target->text.empty())
+                        hf->render(target->text.c_str(),markerX+7,markerY-6,color,0.8f);
                 }
             }
         } else {
@@ -4423,7 +5285,12 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 MatrixF rx; rx.setRotationX(ctl->modelPitch);
                 MatrixF sc2; sc2.setScale({fitScale, fitScale, fitScale});
                 MatrixF tr; tr.setTranslation({-center.x, -center.y, -center.z});
-                MatrixF model = ry * rx * sc2 * tr;
+                // Native DTS vertices have the loader's y/z mirror; use the
+                // same proper native model-frame correction as -shapeviewer.
+                // Omitting it made stock player bodies face/move in the wrong
+                // local frame even though the DTS itself loaded successfully.
+                MatrixF model = ry * rx * (shape.nativeDTS ? Math::nativeDtsFrame() : MatrixF{}) *
+                                shape.upOrientation() * sc2 * tr;
                 r.setModel(model);
 
                 // Render the shape
@@ -4516,6 +5383,34 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             if (justify == "center") tx = x + (ctl->extentX - tw) * 0.5f;
             else if (justify == "right") tx = x + ctl->extentX - tw - textOfsX;
             gf->render(ctl->text.c_str(), tx, ty, tc, 1.0f);
+        }
+    }
+
+    if (cn == "GuiFrameSetCtrl") {
+        const float borderWidth = std::max(0.0f, (float)std::atof(
+            GuiShared::field(*ctl, "borderWidth", "4").c_str()));
+        const std::string defaultMode = GuiShared::field(*ctl, "borderEnable", "dynamic");
+        ColorF borderColor{0.8f,0.8f,0.8f,0.8f};
+        const std::string color = GuiShared::field(*ctl, "borderColor");
+        if (!color.empty()) parseColor(color, borderColor);
+        auto drawBorder = [&](const char* prefix, int index, float x0, float y0, float x1, float y1) {
+            const std::string mode = GuiShared::field(*ctl,
+                (std::string(prefix) + std::to_string(index)).c_str(), defaultMode);
+            if (mode == "alwaysOff" || mode == "0" || strcasecmp(mode.c_str(), "false") == 0 || borderWidth <= 0)
+                return;
+            r.drawRectFill({x0,y0,0},{x1,y1,0},borderColor);
+        };
+        const auto columns = frameSetOffsets(ctl, "columns");
+        const auto rows = frameSetOffsets(ctl, "rows");
+        for (size_t i = 1; i < columns.size(); ++i) {
+            const float center = x + columns[i];
+            drawBorder("frameBorder", (int)i, center-borderWidth*0.5f, y,
+                       center+borderWidth*0.5f, y+ctl->extentY);
+        }
+        for (size_t i = 1; i < rows.size(); ++i) {
+            const float center = y + rows[i];
+            drawBorder("frameBorder", (int)i, x, center-borderWidth*0.5f,
+                       x+ctl->extentX, center+borderWidth*0.5f);
         }
     }
 
@@ -5015,6 +5910,44 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         if (canvas) closePopups(canvas);
     }
     if (!hit) return false;
+    for (GuiControl* frameSet = hit; frameSet; frameSet = frameSet->parent) {
+        if (frameSet->className != "GuiFrameSetCtrl") continue;
+        const auto [frameX, frameY] = guiControlAbsolutePosition(frameSet, canvas);
+        const float borderWidth = std::max(1.0f, (float)std::atof(
+            GuiShared::field(*frameSet, "borderWidth", "4").c_str()));
+        auto movable = [&](int index) {
+            const std::string suffix = std::to_string(index);
+            const std::string visible = GuiShared::field(*frameSet, ("frameBorder" + suffix).c_str(),
+                GuiShared::field(*frameSet, "borderEnable", "dynamic"));
+            const std::string enabled = GuiShared::field(*frameSet, ("frameMovable" + suffix).c_str(),
+                GuiShared::field(*frameSet, "borderMovable", "dynamic"));
+            return visible != "alwaysOff" && visible != "0" && strcasecmp(visible.c_str(), "false") != 0 &&
+                   enabled != "alwaysOff" && enabled != "0" && strcasecmp(enabled.c_str(), "false") != 0;
+        };
+        const auto columns = frameSetOffsets(frameSet, "columns");
+        for (size_t i = 1; i < columns.size(); ++i) {
+            const float splitX = frameX + columns[i];
+            if (movable((int)i) && std::fabs((float)x - splitX) <= borderWidth + 2.0f &&
+                y >= frameY && y < frameY + frameSet->extentY) {
+                frameSet->frameDragAxis = 1;
+                frameSet->frameDragIndex = (int)i;
+                pressedCtrl = frameSet;
+                return true;
+            }
+        }
+        const auto rows = frameSetOffsets(frameSet, "rows");
+        for (size_t i = 1; i < rows.size(); ++i) {
+            const float splitY = frameY + rows[i];
+            if (movable((int)i) && std::fabs((float)y - splitY) <= borderWidth + 2.0f &&
+                x >= frameX && x < frameX + frameSet->extentX) {
+                frameSet->frameDragAxis = 2;
+                frameSet->frameDragIndex = (int)i;
+                pressedCtrl = frameSet;
+                return true;
+            }
+        }
+        break;
+    }
     pressedCtrl = hit;
     if (auto* ts = Engine::instance().script().ts()) {
         const std::string mouseDown = hit->name + "::onMouseDown";
@@ -5413,6 +6346,14 @@ bool GuiRenderer::handleDrag(int x, int y) {
     // Find any control that is being dragged
     std::function<bool(GuiControl*)> findDrag = [&](GuiControl* ctl) -> bool {
         if (!ctl) return false;
+        if (ctl->frameDragAxis && ctl->frameDragIndex >= 0) {
+            const auto [frameX, frameY] = guiControlAbsolutePosition(ctl, canvas);
+            if (ctl->frameDragAxis == 1)
+                GuiRenderer::setFrameSetColumnOffset(ctl, ctl->frameDragIndex, (int)std::lround(x - frameX));
+            else
+                GuiRenderer::setFrameSetRowOffset(ctl, ctl->frameDragIndex, (int)std::lround(y - frameY));
+            return true;
+        }
         if (ctl->sliderDragging) {
             float ax = ctl->posX;
             for (auto* p = ctl->parent; p && p != canvas; p = p->parent) ax += p->posX;
@@ -5537,6 +6478,8 @@ void GuiRenderer::handleDragRelease() {
         ctl->modelZooming = false;
         ctl->vThumbDragging = false;
         ctl->hThumbDragging = false;
+        ctl->frameDragAxis = 0;
+        ctl->frameDragIndex = -1;
         ctl->lastDragX = -1;
         ctl->lastDragY = -1;
         for (auto* c : ctl->children) clearDrag(c);
@@ -5846,7 +6789,7 @@ void GuiRenderer::handleKeyboard() {
 GuiControl* GuiRenderer::soToGui(const std::string& handle, GuiControl* parent) {
     ScriptObject* so = ScriptEngine::instance().findObject(handle.c_str());
     const std::string key = so ? ScriptEngine::instance().objectKey(so) : std::string();
-    if (!so || !(so->className.find("Gui") == 0 || so->className.find("Shell") == 0 || so->className.find("Hud") == 0 || so->className == "GameTSCtrl"))
+    if (!so || !(EngineClasses::isA(so->className, "GuiControl") || so->className == "GameTSCtrl"))
         return nullptr;
     // Canonical identity: reuse the registered instance if one exists.
     {
@@ -5893,7 +6836,7 @@ GuiControl* GuiRenderer::soToGui(const std::string& handle, GuiControl* parent) 
     return ctl;
 }
 
-void GuiRenderer::pushDialog(const std::string& name) {
+void GuiRenderer::pushDialog(const std::string& name, int layer) {
     GuiControl* ctl = findControl(name);
     if (!ctl) {
         // Try creating the GuiControl from the ScriptObject on-the-fly
@@ -5927,9 +6870,13 @@ void GuiRenderer::pushDialog(const std::string& name) {
         ctl->visible = true;
         ctl->isBaseDialog = inBaseDialogPush;
         if (!ctl->name.empty()) lastPushed[ctl->name] = ctl;
-        dialogStack.push_back(ctl);
+        ctl->layer = layer;
+        dialogStack.insert(std::find_if(dialogStack.begin(), dialogStack.end(),
+                                        [layer](const GuiControl* other) { return other && other->layer > layer; }),
+                           ctl);
         // A pushed GUI owns the pointer while gameplay is running.
-        if (Engine::instance().game().state() == Game::Playing) {
+        if (Engine::instance().hasGame() && Engine::instance().game().state() == Game::Playing &&
+            Engine::instance().hasPlatform()) {
             Engine::instance().platform().setRelativeMouse(false);
             Engine::instance().platform().showMouse(true);
         }
@@ -5960,6 +6907,19 @@ void GuiRenderer::pushDialog(const std::string& name) {
         Console::instance().printf(LogLevel::Warn, "GUI: pushDialog '%s' not found", name.c_str());
     }
     updateCursorState();
+}
+
+void GuiRenderer::popTopDialog() {
+    if (dialogStack.empty() || !dialogStack.back()) return;
+    popDialog(dialogStack.back()->name);
+}
+
+void GuiRenderer::popLayer(int layer) {
+    for (auto it = dialogStack.rbegin(); it != dialogStack.rend(); ++it)
+        if (*it && (*it)->layer == layer) {
+            popDialog((*it)->name);
+            return;
+        }
 }
 
 void GuiRenderer::popDialog(const std::string& name) {
@@ -6011,8 +6971,8 @@ void GuiRenderer::popDialog(const std::string& name) {
                     stillReachable = std::find(dialogStack.begin(), dialogStack.end(), current) != dialogStack.end();
                 if (stillReachable) makeFirstResponder(restore->name, true);
             }
-            if (dialogStack.size() <= 2 &&
-                Engine::instance().game().state() == Game::Playing) {
+            if (dialogStack.size() <= 2 && Engine::instance().hasGame() &&
+                Engine::instance().game().state() == Game::Playing && Engine::instance().hasPlatform()) {
                 Engine::instance().platform().setRelativeMouse(true);
                 Engine::instance().platform().showMouse(false);
             }
@@ -6053,17 +7013,21 @@ void GuiRenderer::clearDialogs() {
         ctl->modelZooming = false;
         ctl->vThumbDragging = false;
         ctl->hThumbDragging = false;
+        ctl->frameDragAxis = 0;
+        ctl->frameDragIndex = -1;
         ctl->lastDragX = ctl->lastDragY = -1;
         ctl->menuOpen = false;
         for (auto* child : ctl->children) clearDrag(child);
     };
     for (auto* dialog : dialogs) clearDrag(dialog);
     clearDrag(canvas);
-    Engine::instance().platform().stopTextInput();
-    // Dialog teardown is also used by disconnect and mission transitions. Do
-    // not leave relative input or a hidden pointer behind for the next menu.
-    Engine::instance().platform().setRelativeMouse(false);
-    Engine::instance().platform().showMouse(true);
+    if (Engine::instance().hasPlatform()) {
+        Engine::instance().platform().stopTextInput();
+        // Dialog teardown is also used by disconnect and mission transitions. Do
+        // not leave relative input or a hidden pointer behind for the next menu.
+        Engine::instance().platform().setRelativeMouse(false);
+        Engine::instance().platform().showMouse(true);
+    }
     dialogStack.clear();
     lastPushed.clear();
     focusBeforeDialog.clear();
@@ -6097,7 +7061,7 @@ bool GuiRenderer::makeFirstResponder(const std::string& name, bool focus) {
                 if (ts->hasFunction(callback)) ts->callFunction(callback, {VMValue(ctl->name)});
             }
             focusedCtrl = nullptr;
-            Engine::instance().platform().stopTextInput();
+            if (Engine::instance().hasPlatform()) Engine::instance().platform().stopTextInput();
         }
         return true;
     }
@@ -6107,8 +7071,9 @@ bool GuiRenderer::makeFirstResponder(const std::string& name, bool focus) {
             if (ts->hasFunction(callback)) ts->callFunction(callback, {VMValue(focusedCtrl->name)});
         }
     }
-    if (focusedCtrl != ctl && ctl->className == "GuiTextEditCtrl")
-        Engine::instance().platform().startTextInput();
+    if (focusedCtrl != ctl && ctl->className == "GuiTextEditCtrl") {
+        if (Engine::instance().hasPlatform()) Engine::instance().platform().startTextInput();
+    }
     focusedCtrl = ctl;
     focusedCtrl->cursorPos = (int)focusedCtrl->text.size();
     if (auto* ts = Engine::instance().script().ts()) {
@@ -6133,10 +7098,12 @@ void GuiRenderer::callOnAddOnce(GuiControl* ctl) {
 void GuiRenderer::setContent(const std::string& name) {
     // A live client uses the demo playback renderer; returning to PlayGui from
     // the shell must also restore the gameplay state and full game viewport.
-    auto& game = Engine::instance().game();
-    if (LiveMovePolicy::shouldResumeLiveGameForContent(
-            name, game.isLiveClient(), game.isDemoPlaying()))
-        game.setState(Game::Playing);
+    if (Engine::instance().hasGame()) {
+        auto& game = Engine::instance().game();
+        if (LiveMovePolicy::shouldResumeLiveGameForContent(
+                name, game.isLiveClient(), game.isDemoPlaying()))
+            game.setState(Game::Playing);
+    }
 
     GuiControl* ctl = soToGui(name, nullptr);
     if (!ctl) {
@@ -6209,10 +7176,12 @@ void GuiRenderer::setContentImmediate(const std::string& name) {
     };
     for (auto* dialog : oldDialogs) clearDrag(dialog);
     clearDrag(canvas);
-            if (ctl->className == "GuiTextEditCtrl")
-                Engine::instance().platform().stopTextInput();
-    Engine::instance().platform().setRelativeMouse(false);
-    Engine::instance().platform().showMouse(true);
+    if (Engine::instance().hasPlatform()) {
+        if (ctl->className == "GuiTextEditCtrl")
+            Engine::instance().platform().stopTextInput();
+        Engine::instance().platform().setRelativeMouse(false);
+        Engine::instance().platform().showMouse(true);
+    }
     dialogStack.clear();
     focusedCtrl = nullptr;
     pressedCtrl = nullptr;
@@ -6250,6 +7219,125 @@ GuiControl* GuiRenderer::activeKeyCapture() const {
         }
     }
     return nullptr;
+}
+
+static std::vector<int> frameSetOffsets(const GuiControl* control, const char* field) {
+    std::vector<int> result;
+    if (!control) return result;
+    std::istringstream input(GuiShared::field(*control, field));
+    int value;
+    while (input >> value) result.push_back(value);
+    if (result.empty()) result.push_back(0);
+    return result;
+}
+
+static int frameSetCellMinimum(const GuiControl* control, int cell, bool horizontal) {
+    if (!control || cell < 0) return 0;
+    const std::string key = "frameMinExtent" + std::to_string(cell);
+    const std::string value = GuiShared::field(*control, key.c_str());
+    int width = 0, height = 0;
+    if (!value.empty() && std::sscanf(value.c_str(), "%d %d", &width, &height) == 2)
+        return std::max(0, horizontal ? width : height);
+    if (cell >= (int)control->children.size() || !control->children[(size_t)cell]) return 0;
+    const auto* child = control->children[(size_t)cell];
+    return std::max(0, (int)std::ceil(horizontal ? child->minExtentX : child->minExtentY));
+}
+
+static void storeFrameSetOffsets(GuiControl* control, const char* field, const std::vector<int>& offsets) {
+    if (!control) return;
+    std::ostringstream output;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        if (i) output << ' ';
+        output << offsets[i];
+    }
+    const std::string value = output.str();
+    control->fields[field] = value;
+    if (auto* object = control->scriptObject()) object->fields[field] = VMValue(value);
+}
+
+bool GuiRenderer::setFrameSetColumnOffset(GuiControl* control, int index, int offset) {
+    if (!control || control->className != "GuiFrameSetCtrl") return false;
+    auto columns = frameSetOffsets(control, "columns");
+    if (index < 0 || index >= (int)columns.size()) return false;
+    const auto rows = frameSetOffsets(control, "rows");
+    const int rowCount = std::max(1, (int)rows.size());
+    int minBefore = 0, minAfter = 0;
+    for (int row = 0; row < rowCount; ++row) {
+        minAfter = std::max(minAfter, frameSetCellMinimum(control, row * (int)columns.size() + index, true));
+        if (index > 0)
+            minBefore = std::max(minBefore, frameSetCellMinimum(control, row * (int)columns.size() + index - 1, true));
+    }
+    const int border = std::max(0, (int)std::atof(GuiShared::field(*control, "borderWidth", "4").c_str()));
+    const int lower = index > 0 ? columns[(size_t)index - 1] + minBefore + border : 0;
+    const int upper = index + 1 < (int)columns.size()
+        ? columns[(size_t)index + 1] - minAfter - border
+        : (int)control->extentX - minAfter;
+    if (offset < lower || offset > upper) return false;
+    columns[(size_t)index] = offset;
+    storeFrameSetOffsets(control, "columns", columns);
+    layoutFrameSet(control);
+    return true;
+}
+
+bool GuiRenderer::setFrameSetRowOffset(GuiControl* control, int index, int offset) {
+    if (!control || control->className != "GuiFrameSetCtrl") return false;
+    auto rows = frameSetOffsets(control, "rows");
+    if (index < 0 || index >= (int)rows.size()) return false;
+    const auto columns = frameSetOffsets(control, "columns");
+    const int columnCount = std::max(1, (int)columns.size());
+    int minBefore = 0, minAfter = 0;
+    for (int column = 0; column < columnCount; ++column) {
+        minAfter = std::max(minAfter, frameSetCellMinimum(control, index * columnCount + column, false));
+        if (index > 0)
+            minBefore = std::max(minBefore, frameSetCellMinimum(control, (index - 1) * columnCount + column, false));
+    }
+    const int border = std::max(0, (int)std::atof(GuiShared::field(*control, "borderWidth", "4").c_str()));
+    const int lower = index > 0 ? rows[(size_t)index - 1] + minBefore + border : 0;
+    const int upper = index + 1 < (int)rows.size()
+        ? rows[(size_t)index + 1] - minAfter - border
+        : (int)control->extentY - minAfter;
+    if (offset < lower || offset > upper) return false;
+    rows[(size_t)index] = offset;
+    storeFrameSetOffsets(control, "rows", rows);
+    layoutFrameSet(control);
+    return true;
+}
+
+void GuiRenderer::layoutFrameSet(GuiControl* control) {
+    if (!control || control->className != "GuiFrameSetCtrl") return;
+    auto offsets = [control](const char* field, float limit) {
+        std::vector<float> values;
+        std::istringstream input(GuiShared::field(*control, field));
+        float value;
+        while (input >> value)
+            if (std::isfinite(value)) values.push_back(std::clamp(value, 0.0f, limit));
+        if (values.empty()) values.push_back(0.0f);
+        return values;
+    };
+    const auto columns = offsets("columns", control->extentX);
+    const auto rows = offsets("rows", control->extentY);
+    const float border = std::max(0.0f, (float)std::atof(GuiShared::field(*control, "borderWidth", "4").c_str()));
+    for (size_t i = 0; i < control->children.size(); ++i) {
+        const size_t row = i / columns.size(), column = i % columns.size();
+        if (row >= rows.size()) break;
+        GuiControl* child = control->children[i];
+        if (!child) continue;
+        const float left = columns[column], top = rows[row];
+        const bool hasNextColumn = column + 1 < columns.size();
+        const bool hasNextRow = row + 1 < rows.size();
+        const float right = hasNextColumn ? columns[column + 1] : control->extentX;
+        const float bottom = hasNextRow ? rows[row + 1] : control->extentY;
+        child->posX = left;
+        child->posY = top;
+        child->extentX = std::max(0.0f, right - left - (hasNextColumn ? border : 0.0f));
+        child->extentY = std::max(0.0f, bottom - top - (hasNextRow ? border : 0.0f));
+        if (ScriptObject* object = child->scriptObject()) {
+            object->fields["position"] = VMValue(std::to_string((int)child->posX) + " " +
+                                                  std::to_string((int)child->posY));
+            object->fields["extent"] = VMValue(std::to_string((int)child->extentX) + " " +
+                                                std::to_string((int)child->extentY));
+        }
+    }
 }
 
 GuiControl* GuiRenderer::findControl(const std::string& handle) {
@@ -6307,6 +7395,9 @@ bool GuiRenderer::removeControl(const std::string& name) {
         s_behaviorsRendered.erase(current);
         if (s_mouseCaptured == current) s_mouseCaptured = nullptr;
         if (s_mouseControl == current) s_mouseControl = nullptr;
+        current->terraformerPreview.destroy();
+        current->aviFrameTexture.destroy();
+        GuiShared::stopAvi(*current);
         delete current;
     };
     // Remove every raw pointer into the subtree before freeing it. A child can
@@ -6424,7 +7515,7 @@ bool GuiRenderer::contentShowsWorld() const {
     if (dialogStack.empty()) return true;
     std::function<bool(const GuiControl*)> has = [&](const GuiControl* ctl) {
         if (!ctl || !ctl->visible) return false;
-        if (ctl->className == "GameTSCtrl") return true;
+        if (ctl->className == "GameTSCtrl" || EngineClasses::isA(ctl->className, "GuiTSCtrl")) return true;
         for (const auto* child : ctl->children)
             if (has(child)) return true;
         return false;

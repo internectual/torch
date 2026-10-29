@@ -1821,6 +1821,12 @@ GameState DemoParser::readGameState(BitStream& bs) {
                         }
                         gs.compressionPoint = pos;
                         gs.compressionPointUpdated = true;
+                    } else if (piloted && piloted->classId == 48) {
+                        // Turret::readPacketData delegates to ShapeBase, then
+                        // sends its turret state and three barrel rotations.
+                        bs.readF32(); bs.readF32(); // energy/recharge
+                        bs.readRangedU32(0, 4);      // turret state
+                        bs.readF32(); bs.readF32(); bs.readF32(); // rotations
                     } else if (piloted && (piloted->classId == 10 ||
                                              piloted->classId == 14 ||
                                              piloted->classId == 52)) {
@@ -2324,17 +2330,25 @@ static void readShapeBaseData(BitStream& bs, bool isInitial, GhostEntry* entry =
             if (bs.readFlag()) {
                 bs.readFlag(); // state-B mode
             } else {
-                bs.readNormalVector(8);
+                const Vec3 shieldNormal=bs.readNormalVector(8);
                 const float shield = bs.readFloat(5);
                 if (entry) {
                     entry->shieldLevel = shield;
+                    entry->shieldNormal={shieldNormal.x,shieldNormal.y,shieldNormal.z};
+                    ++entry->shieldRevision;
                     entry->hasShield = true;
                 }
             }
         }
         if (bs.readFlag()) {
-            bs.readU32();
-            bs.readU32();
+            const float invincibleTime = bs.readF32();
+            const float invincibleSpeed = bs.readF32();
+            if (entry) {
+                entry->invincibleTime = invincibleTime;
+                entry->invincibleSpeed = invincibleSpeed;
+                entry->hasInvincible = true;
+                ++entry->invincibleRevision;
+            }
         }
     }
     if (bs.readFlag()) { // MountedMask
@@ -2504,10 +2518,10 @@ static void readWheeledVehicleData(BitStream& bs, bool isInitial, const Vec3& cp
     if (bs.readFlag()) {
         for (int i = 0; i < 6; ++i) {
             const float angularVelocity = bs.readF32();
-            const float suspension = bs.readF32();
-            const float lateral = bs.readF32();
+            const float longitudinalDeformation = bs.readF32();
+            const float lateralDeformation = bs.readF32();
             if (entry)
-                entry->wheels[i] = {angularVelocity, suspension, lateral, true};
+                entry->wheels[i] = {angularVelocity, longitudinalDeformation, lateralDeformation, true};
         }
     }
 }
@@ -3079,19 +3093,46 @@ static void readSkyData(BitStream& bs, bool, const Vec3&, GhostEntry* entry) {
         }
         const Vec3 wind = bs.readPoint3F();
         setSceneProp(entry, "windVelocity", sceneFloats({wind.x, wind.y, wind.z}));
-        bs.readF32(); // current storm
-        if (bs.readFlag()) for (int j = 0; j < 5; ++j) bs.readF32();
+        setSceneProp(entry,"stormFogVolume",std::to_string(bs.readU32()));
+        if (bs.readFlag()) {
+            const float current=bs.readF32(),duration=bs.readF32();
+            const uint32_t state=bs.readU32(),elapsed=bs.readU32();
+            const float target=bs.readF32();
+            setSceneProp(entry,"stormFogPercentage",sceneFloats({current}));
+            setSceneProp(entry,"stormFogTime",sceneFloats({duration}));
+            setSceneProp(entry,"stormFogState",std::to_string(state));
+            setSceneProp(entry,"stormFogElapsed",std::to_string(elapsed));
+            setSceneProp(entry,"stormFogEndPercentage",sceneFloats({target}));
+        }
     }
-    if (bs.readFlag()) bs.readBool();
-    if (bs.readFlag()) bs.readBool();
+    if (bs.readFlag()) setSceneProp(entry,"stormCloudsOn",bs.readBool()?"1":"0");
+    if (bs.readFlag()) setSceneProp(entry,"stormFogOn",bs.readBool()?"1":"0");
     if (bs.readFlag()) {
         const float visible = bs.readF32(), fog = bs.readF32();
         setSceneProp(entry, "visibleDistance", sceneFloats({visible}));
         setSceneProp(entry, "fogDistance", sceneFloats({fog}));
     }
-    if (bs.readFlag()) { bs.readF32(); bs.readF32(); }
-    if (bs.readFlag()) for (int j = 0; j < 3; ++j) bs.readF32();
-    if (bs.readFlag()) for (int j = 0; j < 4; ++j) bs.readF32();
+    if (bs.readFlag()) {
+        const uint32_t state=bs.readU32();
+        const float duration=bs.readF32();
+        setSceneProp(entry,"stormCloudState",std::to_string(state));
+        setSceneProp(entry,"stormCloudTime",sceneFloats({duration}));
+    }
+    if (bs.readFlag()) {
+        const float target=bs.readF32(),duration=bs.readF32();
+        const uint32_t volume=bs.readU32();
+        setSceneProp(entry,"stormFogEndPercentage",sceneFloats({target}));
+        setSceneProp(entry,"stormFogTime",sceneFloats({duration}));
+        setSceneProp(entry,"stormFogVolume",std::to_string(volume));
+    }
+    if (bs.readFlag()) {
+        const uint32_t realFog=bs.readU32();
+        const float maximum=bs.readF32(),minimum=bs.readF32(),speed=bs.readF32();
+        setSceneProp(entry,"realFog",std::to_string(realFog));
+        setSceneProp(entry,"realFogMax",sceneFloats({maximum}));
+        setSceneProp(entry,"realFogMin",sceneFloats({minimum}));
+        setSceneProp(entry,"realFogSpeed",sceneFloats({speed}));
+    }
     if (bs.readFlag()) {
         const Vec3 wind = bs.readPoint3F();
         setSceneProp(entry, "windVelocity", sceneFloats({wind.x, wind.y, wind.z}));
@@ -3453,6 +3494,12 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial, const
     else if (cn == "Precipitation") {
         // Precipitation::unpackUpdate.
         readGameBaseData(bs, isInitial, entry);
+        auto nextStormSerial=[&]() {
+            int serial=0;
+            if (entry) for (const auto& prop:entry->sceneProps)
+                if (prop.first=="stormSerial") { serial=std::atoi(prop.second.c_str()); break; }
+            setSceneProp(entry,"stormSerial",std::to_string(serial+1));
+        };
         if (bs.readFlag()) { // InitMask
             setSceneProp(entry, "percentage", sceneFloats({bs.readF32()}));
             const int colorCount = bs.readS32();
@@ -3473,11 +3520,27 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial, const
             setSceneProp(entry, "maxNumDrops", std::to_string(bs.readS32()));
             // mRadius is an S32 (maxRadius, TypeS32).
             setSceneProp(entry, "maxRadius", std::to_string(bs.readS32()));
-            if (bs.readFlag()) { bs.readF32(); bs.readF32(); bs.readF32(); }
+            if (bs.readFlag()) {
+                setSceneProp(entry,"stormCurrentTime",sceneFloats({bs.readF32()}));
+                setSceneProp(entry,"stormEndPercentage",sceneFloats({bs.readF32()}));
+                setSceneProp(entry,"stormTime",sceneFloats({bs.readF32()}));
+                nextStormSerial();
+            }
         }
-        if (bs.readFlag()) bs.readBool();
-        if (bs.readFlag()) { bs.readF32(); bs.readF32(); }
-        if (bs.readFlag()) setSceneProp(entry, "percentage", sceneFloats({bs.readF32()}));
+        if (bs.readFlag()) setSceneProp(entry, "stormShow", bs.readBool() ? "1" : "0");
+        if (bs.readFlag()) {
+            setSceneProp(entry,"stormEndPercentage",sceneFloats({bs.readF32()}));
+            setSceneProp(entry,"stormTime",sceneFloats({bs.readF32()}));
+            setSceneProp(entry,"stormCurrentTime",sceneFloats({0.0f}));
+            nextStormSerial();
+        }
+        if (bs.readFlag()) {
+            setSceneProp(entry, "percentage", sceneFloats({bs.readF32()}));
+            int revision=0;
+            if (entry) for (const auto& prop:entry->sceneProps)
+                if (prop.first=="percentageRevision") { revision=std::atoi(prop.second.c_str()); break; }
+            setSceneProp(entry,"percentageRevision",std::to_string(revision+1));
+        }
     }
     else if (cn == "StationFXPersonal" || cn == "StationFXVehicle") {
         readGameBaseData(bs, isInitial, entry);

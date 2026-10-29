@@ -651,7 +651,11 @@ int main() {
         rotated["stateSpinThread[2]"] = "FullSpeed";
         roundTrip("ShapeBaseImageData", rotated, refs);
         rotated["rotation"] = "1 0 0 180";
-        roundTrip("ShapeBaseImageData", rotated, refs);
+        const auto rotatedRoundTrip=roundTrip("ShapeBaseImageData", rotated, refs);
+        CHECK(rotatedRoundTrip.decoded.hasImageOffsetTransform);
+        CHECK(near(rotatedRoundTrip.decoded.imageOffsetTransform.position.x,0.1f));
+        CHECK(near(rotatedRoundTrip.decoded.imageOffsetTransform.position.y,0.2f));
+        CHECK(near(rotatedRoundTrip.decoded.imageOffsetTransform.position.z,-0.3f));
     }
     {   // FlyingVehicleData: ScoutFlyer
         auto r = roundTrip("FlyingVehicleData", scoutFlyer(), refs);
@@ -683,6 +687,35 @@ int main() {
         CHECK(r.decoded.shapeFile == "vehicle_land_mpbase.dts");
         CHECK(near(r.decoded.shapeDensity, 20.0f));
         CHECK(near(r.decoded.shapeMaxEnergy, 600.0f));
+        CHECK(r.decoded.isVehicleData);
+        CHECK(near(r.decoded.vehicleBodyRestitution, 0.5f));
+        CHECK(near(r.decoded.vehicleBodyFriction, 0.8f));
+        CHECK(near(r.decoded.vehicleMinImpactSpeed, 12.0f));
+        CHECK(near(r.decoded.vehicleSoftImpactSpeed, 15.0f));
+        CHECK(near(r.decoded.vehicleHardImpactSpeed, 25.0f));
+        CHECK(near(r.decoded.vehicleMinRollSpeed, 3.0f));
+        // Retail registers this field as maxSteerinAngle; maxSteeringAngle
+        // in the mission script is dynamic and leaves the subclass default.
+        CHECK(near(r.decoded.vehicleMaxSteeringAngle, 0.785f));
+        CHECK(near(r.decoded.vehicleMinDrag, 10.0f));
+        CHECK(near(r.decoded.vehicleJetForce, 4000.0f));
+        CHECK(near(r.decoded.vehicleJetEnergyDrain, 2.75f));
+        CHECK(near(r.decoded.vehicleCameraOffset, 6.0f));
+        CHECK(near(r.decoded.vehicleCameraLag, 1.5f));
+        CHECK(r.decoded.vehicleDamageEmitterAreas == 2);
+        CHECK(near(r.decoded.vehicleExitSplashSpeed, 8.0f));
+        CHECK(near(r.decoded.vehicleSoftSplashSpeed, 5.0f));
+        CHECK(near(r.decoded.vehicleMediumSplashSpeed, 8.0f));
+        CHECK(near(r.decoded.vehicleHardSplashSpeed, 12.0f));
+        CHECK(r.decoded.vehicleBodySounds.size() == 2);
+        CHECK(r.decoded.vehicleWaterSounds.size() == 5);
+        CHECK(r.decoded.vehicleDamageEmitters.size() == 3);
+        CHECK(r.decoded.vehicleSplashEmitters.size() == 2);
+        CHECK(near(r.decoded.vehicleDamageEmitterOffsets[0].x, 3.0f));
+        CHECK(near(r.decoded.vehicleDamageEmitterOffsets[1].x, -3.0f));
+        CHECK(near(r.decoded.vehicleDamageLevelTolerance[0], 0.3f));
+        CHECK(near(r.decoded.vehicleCollisionDamageThresholdVel, 18.0f));
+        CHECK(near(r.decoded.vehicleCollisionDamageMultiplier, 0.07f));
     }
     {   // StaticShapeData: StationInventory
         auto r = roundTrip("StaticShapeData", stationInventory(), refs);

@@ -2,6 +2,7 @@
 #include <GL/glew.h>
 #include <algorithm>
 #include <cmath>
+#include <strings.h>
 
 DIFLightingInstance::DIFLightingInstance(double startSec) {
     clock.startSec = startSec;
@@ -14,6 +15,26 @@ DIFLightingInstance::~DIFLightingInstance() {
 
 bool DIFLightingInstance::setAlarm(const DTSShape& shape, bool alarm, double nowSec) {
     return clock.setAlarm(alarm && shape.interiorLighting.hasAlarmState, nowSec);
+}
+
+bool DIFLightingInstance::setLightActive(const DTSShape& shape,const std::string& name,bool active,double nowSec) {
+    if (!std::isfinite(nowSec)||name.empty()) return false;
+    const auto& data=shape.interiorLighting;
+    const size_t count=std::min(data.lights.size(),data.lightNames.size());
+    for (size_t i=0;i<count;++i) {
+        if (strcasecmp(data.lightNames[i].c_str(),name.c_str())!=0) continue;
+        if (data.lights[i].flags&DIFLight_Ambient) return false;
+        auto existing=lightOverrides.find((uint32_t)i);
+        if (existing==lightOverrides.end()&&!active) return false;
+        if (existing!=lightOverrides.end()&&existing->second==active) return false;
+        lightOverrides[(uint32_t)i]=active;
+        lightStartedAt[(uint32_t)i]=clock.lightingTime(nowSec);
+        if (i<sampleBuckets.size()) sampleBuckets[i]=INT64_MIN;
+        if (i<sampleVersions.size()) ++sampleVersions[i];
+        for (auto& [key,atlas]:atlases) { (void)key; atlas.bucket=INT64_MIN; }
+        return true;
+    }
+    return false;
 }
 
 uint32_t DIFLightingInstance::animatedLightmap(int lightmap) const {
@@ -49,8 +70,23 @@ void DIFLightingInstance::prepare(const DTSShape& shape, double nowSec) {
             const uint32_t light = plan.lights[i];
             if (sampleBuckets[light] != bucket) {
                 const DIFLightSample previous = samples[light];
-                sampleDIFLight(data.lights[light], data.states,
-                               (double)bucket * DIFLightUpdateMs, light, samples[light]);
+                auto override=lightOverrides.find(light);
+                if (override==lightOverrides.end()) {
+                    sampleDIFLight(data.lights[light],data.states,
+                                   (double)bucket*DIFLightUpdateMs,light,samples[light]);
+                } else {
+                    DIFAnimatedLight lightData=data.lights[light];
+                    double timeMs=0.0;
+                    if (override->second) {
+                        lightData.flags|=DIFLight_Ambient;
+                        auto started=lightStartedAt.find(light);
+                        if (started!=lightStartedAt.end())
+                            timeMs=std::max(0.0,(double)bucket*DIFLightUpdateMs-started->second*1000.0);
+                    } else {
+                        lightData.flags&=~DIFLight_Ambient;
+                    }
+                    sampleDIFLight(lightData,data.states,timeMs,light,samples[light]);
+                }
                 sampleBuckets[light] = bucket;
                 if (previous.state != samples[light].state ||
                     !std::equal(previous.color, previous.color + 3, samples[light].color))

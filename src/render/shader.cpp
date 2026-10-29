@@ -732,6 +732,7 @@ uniform sampler2D uTexture;
 uniform vec3 uFogColor;
 uniform vec4 uFogBands = vec4(0.0, 60.0, 0.0, 0.0);
 uniform float uSkyRadius = 1.0;
+uniform float uCloudOpacity = 1.0;
 out vec4 FragColor;
 // Sky::calcBans / renderBans: the view ray against the 16-sided strip
 // (rings h0 at alpha 1, h1 at alpha0) and the fan to the apex (alpha1),
@@ -766,7 +767,7 @@ void main() {
     // The fog bands draw over the clouds (walls -> clouds -> strip/fan);
     // blending toward the fog colour by the band alpha reproduces that.
     vec3 color = mix(tex.rgb, uFogColor, skyFogAlpha(normalize(vEyeRay)));
-    FragColor = vec4(color, tex.a * vAlpha);
+    FragColor = vec4(color, tex.a * vAlpha * uCloudOpacity);
 }
 )";
 

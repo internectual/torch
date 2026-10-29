@@ -249,6 +249,75 @@ int main(int argc, char** argv) {
         }
     }
     CHECK(audioProfiles > 0);
+    int wheeledVehicleDataCount = 0;
+    for (const auto& [id, block] : dataBlocks) {
+        if (!block.decoded.isWheeledVehicleData) continue;
+        ++wheeledVehicleDataCount;
+        CHECK(block.className == "WheeledVehicleData");
+        CHECK(block.decoded.wheeledTireRadius > 0.0f);
+        CHECK(block.decoded.hasVehicleMaxSteeringAngle);
+        CHECK(block.decoded.vehicleMaxSteeringAngle > 0.0f);
+        CHECK(std::isfinite(block.decoded.wheeledTireFriction));
+        CHECK(std::isfinite(block.decoded.wheeledTireRestitution));
+        CHECK(std::isfinite(block.decoded.wheeledTireLateralForce));
+        CHECK(std::isfinite(block.decoded.wheeledTireLateralDamping));
+        CHECK(std::isfinite(block.decoded.wheeledTireLateralRelaxation));
+        CHECK(std::isfinite(block.decoded.wheeledTireLongitudinalForce));
+        CHECK(std::isfinite(block.decoded.wheeledTireLongitudinalDamping));
+        CHECK(std::isfinite(block.decoded.wheeledTireLongitudinalRelaxation));
+        CHECK(std::isfinite(block.decoded.wheeledSpringForce));
+        CHECK(std::isfinite(block.decoded.wheeledSpringDamping));
+        CHECK(std::isfinite(block.decoded.wheeledAntiSwayForce));
+        CHECK(std::isfinite(block.decoded.wheeledAntiRockForce));
+        CHECK(std::isfinite(block.decoded.wheeledMaxWheelSpeed));
+        CHECK(std::isfinite(block.decoded.wheeledEngineTorque));
+        CHECK(std::isfinite(block.decoded.wheeledBrakeTorque));
+        CHECK(std::isfinite(block.decoded.wheeledStaticLoadScale));
+        CHECK(std::isfinite(block.decoded.wheeledStabilizerForce));
+        CHECK(std::isfinite(block.decoded.wheeledGyroForce));
+        CHECK(std::isfinite(block.decoded.wheeledGyroDamping));
+    }
+    if (std::string(argv[1]).find("T2-25034-MPB-Tank-2004.rec") != std::string::npos) {
+        CHECK(wheeledVehicleDataCount > 0);
+        const auto mpbData = std::find_if(dataBlocks.begin(), dataBlocks.end(), [](const auto& entry) {
+            return entry.second.decoded.isWheeledVehicleData;
+        });
+        CHECK(mpbData != dataBlocks.end());
+        const auto& mpb=mpbData->second.decoded;
+        CHECK(std::fabs(mpb.wheeledTireRadius - 1.6f) < 1e-4f);
+        CHECK(std::fabs(mpb.vehicleMaxSteeringAngle - 0.785f) < 1e-4f);
+        CHECK(mpb.isVehicleData);
+        CHECK(std::fabs(mpb.vehicleBodyRestitution - 0.5f) < 1e-4f);
+        CHECK(std::fabs(mpb.vehicleBodyFriction - 0.8f) < 1e-4f);
+        CHECK(std::fabs(mpb.vehicleMinImpactSpeed - 12.0f) < 1e-4f);
+        CHECK(std::fabs(mpb.vehicleCollisionDamageThresholdVel - 18.0f) < 1e-4f);
+        CHECK(std::fabs(mpb.vehicleCollisionDamageMultiplier - 0.07f) < 1e-4f);
+        CHECK(mpb.vehicleDamageEmitterAreas >= 0);
+        CHECK(mpb.vehicleDamageEmitters.size() == 3);
+        CHECK(mpb.vehicleSplashEmitters.size() == 2);
+        auto checkVehicleRefs=[&](const std::vector<uint32_t>& refs,const char* expectedClass) {
+            bool valid=true;
+            for (uint32_t ref:refs) {
+                if (!ref) continue;
+                const auto target=dataBlocks.find(ref);
+                if (target==dataBlocks.end()) {
+                    valid=check(false,"vehicle datablock reference resolves");
+                    continue;
+                }
+                valid=check(target->second.className==expectedClass,"vehicle datablock reference class")&&valid;
+            }
+            return valid;
+        };
+        CHECK(checkVehicleRefs(mpb.vehicleBodySounds,"AudioProfile"));
+        CHECK(checkVehicleRefs(mpb.vehicleWaterSounds,"AudioProfile"));
+        if (mpb.vehicleDustEmitter) {
+            const auto dust=dataBlocks.find(mpb.vehicleDustEmitter);
+            CHECK(dust!=dataBlocks.end());
+            if (dust!=dataBlocks.end()) CHECK(dust->second.className=="ParticleEmitterData");
+        }
+        CHECK(checkVehicleRefs(mpb.vehicleDamageEmitters,"ParticleEmitterData"));
+        CHECK(checkVehicleRefs(mpb.vehicleSplashEmitters,"ParticleEmitterData"));
+    }
     // Vehicle jets: flying vehicles carry forward/backward/down/trail
     // emitters, hover vehicles three; emitters are ParticleEmitterData.
     int flyingVehicles = 0;
@@ -265,10 +334,23 @@ int main(int argc, char** argv) {
         if (d.isFlyingVehicleData) {
             ++flyingVehicles;
             CHECK(std::isfinite(d.vehicleMinTrailSpeed) && d.vehicleMinTrailSpeed >= 0.0f);
+            CHECK(std::isfinite(d.vehicleMaxForwardSpeed) && d.vehicleMaxForwardSpeed > 0.0f);
+            CHECK(d.vehicleMaxForwardSpeed >= d.vehicleMinTrailSpeed);
+            CHECK(std::isfinite(d.vehicleVertThrustMultiple));
         }
     }
     if (std::getenv("TORCH_TEST_VERBOSE"))
         std::cerr << "flying vehicle datablocks: " << flyingVehicles << "\n";
+    if (std::string(argv[1]).find("TWL_Minotaur.rec") != std::string::npos) {
+        const auto bomber = std::find_if(dataBlocks.begin(), dataBlocks.end(), [](const auto& entry) {
+            return entry.second.decoded.isFlyingVehicleData &&
+                   entry.second.decoded.shapeFile == "vehicle_air_bomber.dts";
+        });
+        CHECK(bomber != dataBlocks.end());
+        // This recording streams the bomber's explicit maxForwardSpeed, which
+        // is distinct from a maneuvering-force/mass-derived estimate.
+        CHECK(std::fabs(bomber->second.decoded.vehicleMaxForwardSpeed - 87.0f) < 1e-4f);
+    }
     // SniperProjectileData: twelve beam textures and a positive fade.
     for (const auto& [id, block] : dataBlocks) {
         const auto& beam = block.decoded.sniperBeam;

@@ -2,15 +2,20 @@
 #include "sim/client_targets.h"
 #include "render/commander_map.h"
 #include "sim/game_connection.h"
+#include "sim/torque_math.h"
 #include "sim/engine_classes.h"
 #include "sim/sim_state.h"
 #include "sim/sim_natives.h"
 #include "sim/engine_object.h"
 #include "sim/path_manager.h"
+#include "sim/nav_graph.h"
 #include "sim/projectile_aim.h"
 #include "sim/net_string_table.h"
 #include "sim/net_object.h"
+#include "sim/containers.h"
 #include "sim/game_base.h"
+#include "sim/shape_base.h"
+#include "sim/player.h"
 #include "game/material_property_map.h"
 #include <limits>
 #include "script/conversion_parity.h"
@@ -19,15 +24,21 @@
 #include "core/console_args.h"
 #include "core/config.h"
 #include "core/engine.h"
+#include "core/gui_geometry.h"
 #include "core/string_table.h"
+#include "fs/path_policy.h"
 #include "game/damage_parity.h"
 #include "game/mission_parser.h"
 #include "game/mission_discovery.h"
 #include "game/demo.h"
 #include "game/wind.h"
+#include "game/terrain_register.h"
+#include "stb_image.h"
+#include "stb_image_write.h"
 #include "render/environment_commands.h"
 #include "net/master_query.h"
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <stack>
 #include <cstring>
@@ -43,9 +54,18 @@
 #include <array>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <filesystem>
 #include <fnmatch.h>
 #include <chrono>
+#include <curl/curl.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <future>
 
 static bool parseObjectId(const std::string& handle, int& id);
 
@@ -54,6 +74,103 @@ std::string lowerName(const std::string& name) {
     std::string lower = name;
     for (char& c : lower) c = (char)std::tolower((unsigned char)c);
     return lower;
+}
+
+struct WorldEditorSnapshot {
+    struct State { std::string name, transform; Point3F scale{1,1,1}; bool hasScale=false; };
+    std::vector<State> objects;
+};
+struct WorldEditorHistory {
+    std::vector<WorldEditorSnapshot> undo;
+    std::vector<WorldEditorSnapshot> redo;
+};
+std::unordered_map<std::string, WorldEditorHistory> s_worldEditorHistory;
+struct TerrainEditorSnapshot {
+    int size=0;
+    std::vector<float> heights;
+    std::vector<uint8_t> emptySquares,modifiedSquares,materialGroups,splatPixels0,splatPixels1;
+};
+struct TerrainEditorHistory { std::vector<TerrainEditorSnapshot> undo,redo; };
+std::unordered_map<std::string,TerrainEditorHistory> s_terrainEditorHistory;
+struct WorldEditorObjectCopy {
+    World::WorldObject worldObject;
+    ScriptMissionObject missionObject;
+    Point3F origin{};
+};
+std::unordered_map<std::string, std::vector<WorldEditorObjectCopy>> s_worldEditorClipboard;
+uint32_t s_worldEditorCopySerial = 0;
+struct TerraformerNativeState {
+    TerrainRegisters::Context context;
+};
+std::unordered_map<std::string,TerraformerNativeState> s_terraformerStates;
+struct ScriptFileObjectState {
+    std::string path,contents;
+    size_t cursor=0;
+    std::ofstream output;
+    bool open=false;
+};
+std::unordered_map<std::string,ScriptFileObjectState> s_fileObjectStates;
+struct TcpResolvedAddress {
+    sockaddr_storage address{};
+    socklen_t length=0;
+    int family=0,type=0,protocol=0;
+};
+struct TcpResolveResult {
+    int error=0;
+    std::vector<TcpResolvedAddress> addresses;
+};
+struct ScriptTcpObjectState {
+    int socket=-1;
+    int listener=-1;
+    bool connected=false;
+    bool connecting=false;
+    std::future<TcpResolveResult> resolver;
+    std::vector<TcpResolvedAddress> resolvedAddresses;
+    size_t nextAddress=0;
+    std::string pending;
+    std::string outgoing;
+};
+std::unordered_map<std::string,ScriptTcpObjectState> s_tcpObjectStates;
+struct HttpRequestResult {
+    CURLcode result=CURLE_FAILED_INIT;
+    bool gotBody=false;
+    std::vector<std::string> lines;
+};
+struct ScriptHttpRequestState {
+    std::string object;
+    std::future<HttpRequestResult> response;
+};
+std::unordered_map<std::string,ScriptHttpRequestState> s_httpObjectRequests;
+enum class TcpConnectAttempt { Failed, Connecting, Connected };
+TcpConnectAttempt beginNextTcpConnection(ScriptTcpObjectState& state) {
+    while (state.nextAddress<state.resolvedAddresses.size()) {
+        const TcpResolvedAddress& address=state.resolvedAddresses[state.nextAddress++];
+        const int fd=::socket(address.family,address.type,address.protocol);
+        if (fd<0) continue;
+        const int oldFlags=fcntl(fd,F_GETFL,0);
+        if (oldFlags<0||fcntl(fd,F_SETFL,oldFlags|O_NONBLOCK)<0) { ::close(fd); continue; }
+        const int result=::connect(fd,(const sockaddr*)&address.address,address.length);
+        if (result==0) {
+            state.socket=fd; state.connected=true; state.connecting=false;
+            return TcpConnectAttempt::Connected;
+        }
+        if (errno==EINPROGRESS) {
+            state.socket=fd; state.connected=false; state.connecting=true;
+            return TcpConnectAttempt::Connecting;
+        }
+        ::close(fd);
+    }
+    return TcpConnectAttempt::Failed;
+}
+bool flushNativeTcp(ScriptTcpObjectState& state) {
+    while (!state.outgoing.empty()&&state.socket>=0) {
+        const ssize_t sent=::send(state.socket,state.outgoing.data(),state.outgoing.size(),MSG_NOSIGNAL);
+        if (sent>0) state.outgoing.erase(0,(size_t)sent);
+        else if (sent<0&&errno==EINTR) continue;
+        else if (sent<0&&(errno==EAGAIN||errno==EWOULDBLOCK)) return true;
+        else return false;
+    }
+    return true;
 }
 } // namespace
 
@@ -1808,6 +1925,20 @@ bool ScriptEngine::deleteScriptObject(const std::string& name) {
             }
         }
     }
+    const std::string fileObjectKey=lowerName(object->name.empty()?std::to_string(object->id):object->name);
+    auto file=s_fileObjectStates.find(fileObjectKey);
+    if (file!=s_fileObjectStates.end()) {
+        if (file->second.output.is_open()) file->second.output.close();
+        s_fileObjectStates.erase(file);
+    }
+    const std::string tcpKey=lowerName(object->name.empty()?std::to_string(object->id):object->name);
+    auto tcp=s_tcpObjectStates.find(tcpKey);
+    if (tcp!=s_tcpObjectStates.end()) {
+        if (tcp->second.socket>=0) ::close(tcp->second.socket);
+        if (tcp->second.listener>=0) ::close(tcp->second.listener);
+        s_tcpObjectStates.erase(tcp);
+    }
+    s_httpObjectRequests.erase(tcpKey);
     if (object->engine) object->engine->onRemove();
     const auto listeners = object->deleteNotifyListeners;
     for (const auto& listenerName : listeners) {
@@ -1975,6 +2106,24 @@ bool ScriptEngine::init() {
     };
     tsInstance->registerNative("setHidden", setMissionObjectHidden);
     tsInstance->registerNative("setTransform", setMissionObjectTransform);
+    tsInstance->registerNative("Debris::init", [](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue("");
+        Point3F position{0,0,0}, velocity{0,0,0};
+        const std::string positionText=args[1].toString(),velocityText=args[2].toString();
+        std::sscanf(positionText.c_str(),"%f %f %f",&position.x,&position.y,&position.z);
+        std::sscanf(velocityText.c_str(),"%f %f %f",&velocity.x,&velocity.y,&velocity.z);
+        ScriptObject* object = ScriptEngine::instance().findObject(args[0].toString().c_str());
+        if (!object) return VMValue("");
+        char pos[96], vel[96];
+        std::snprintf(pos, sizeof(pos), "%g %g %g", position.x, position.y, position.z);
+        std::snprintf(vel, sizeof(vel), "%g %g %g", velocity.x, velocity.y, velocity.z);
+        object->fields["position"] = VMValue(pos);
+        object->fields["velocity"] = VMValue(vel);
+        if (auto* scene=EngineObjects::get<SceneObject>(args[0].toString())) {
+            scene->transform[3]=position.x; scene->transform[7]=position.y; scene->transform[11]=position.z;
+        }
+        return VMValue("");
+    });
     tsInstance->registerNative("mountImage", mountMissionObjectImage);
     tsInstance->registerNative("unmountImage", unmountMissionObjectImage);
     tsInstance->registerNative("activate", [setMissionObjectEnabled](const auto& args) {
@@ -2501,6 +2650,11 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("getPosition", getPosition);
     tsInstance->registerNative("getScale", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue("1 1 1");
+        if (SceneObject* object=EngineObjects::get<SceneObject>(args[0].toString())) {
+            char value[96];
+            std::snprintf(value,sizeof(value),"%g %g %g",object->scale[0],object->scale[1],object->scale[2]);
+            return VMValue(value);
+        }
         Point3F scale;
         if (!Engine::instance().game().world().getMissionObjectScale(args[0].toString(), scale))
             return VMValue("1 1 1");
@@ -2573,10 +2727,11 @@ bool ScriptEngine::init() {
         return VMValue(ScriptEngine::instance().cameraObjectId());
     };
     tsInstance->registerNative("GameConnection::sendLOSTarget", [](const auto&) -> VMValue {
-        return VMValue(Engine::instance().game().sendLOSTarget() ? 1 : 0);
+        return VMValue(Engine::instance().hasGame() && Engine::instance().game().sendLOSTarget() ? 1 : 0);
     });
     // GameConnection::chaseCam(size): the client's chase camera queue.
     tsInstance->registerNative("GameConnection::chaseCam", [](const auto& args) -> VMValue {
+        if (!Engine::instance().hasGame()) return VMValue(0);
         const int size = args.size() > 1 ? std::atoi(args[1].toString().c_str()) : 0;
         return VMValue(Engine::instance().game().setChaseQueueSize(size) ? 1 : 0);
     });
@@ -3735,9 +3890,11 @@ bool ScriptEngine::init() {
 
     // GUI Canvas methods (called as Canvas.pushDialog() etc.)
     // These are registered globally so the dot-notation lookup finds them
+    // canvas.pushDialog(ctrl[, layer]).
     tsInstance->registerNative("pushDialog", [](const auto& args) -> VMValue {
         if (!args.empty()) {
-            std::string name = args.back().toString();
+            std::string name = args.size() >= 2 ? args[1].toString() : args[0].toString();
+            const int layer = args.size() >= 3 ? std::atoi(args[2].toString().c_str()) : 0;
             if (!name.empty()) {
                 auto& gui = Engine::instance().guiRenderer();
                 if (!gui.findControl(name)) {
@@ -3751,16 +3908,43 @@ bool ScriptEngine::init() {
                         }
                     }
                 }
-                gui.pushDialog(name);
+                gui.pushDialog(name, layer);
             }
         }
         return VMValue(1);
     });
+    // canvas.popDialog([ctrl]): that dialog, else the top one.
     tsInstance->registerNative("popDialog", [](const auto& args) -> VMValue {
-        std::string name = args.empty() ? "" : args.back().toString();
-        // Empty name pops everything (GuiRenderer::popDialog "" match).
-        Engine::instance().guiRenderer().popDialog(name);
+        if (args.size() >= 2) Engine::instance().guiRenderer().popDialog(args[1].toString());
+        else Engine::instance().guiRenderer().popTopDialog();
         return VMValue(1);
+    });
+    // canvas.popLayer([layer]): the top dialog of the layer (0 by default).
+    tsInstance->registerNative("GuiCanvas::popLayer", [](const auto& args) -> VMValue {
+        Engine::instance().guiRenderer().popLayer(args.size() >= 2 ? std::atoi(args[1].toString().c_str()) : 0);
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiCanvas::reset", [](const auto&) -> VMValue {
+        // Retail GuiCanvas::reset only discards update regions; the native
+        // renderer redraws continuously, so no dialog-stack mutation is needed.
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiCanvas::repaint", [](const auto&) -> VMValue {
+        // GuiCanvas::repaint calls paint synchronously. During normal script
+        // execution the platform GL context is current, so render the canvas
+        // immediately instead of waiting for the next frame-loop paint.
+        if (Engine::instance().hasPlatform()&&Engine::instance().hasRenderer()&&
+            Engine::instance().renderer().isInitialized()&&Engine::instance().hasGame())
+            Engine::instance().guiRenderer().render();
+        return VMValue("");
+    });
+    // canvas.renderFront(bool): draw straight to the front buffer, unswapped.
+    tsInstance->registerNative("GuiCanvas::renderFront", [](const auto& args) -> VMValue {
+        const std::string v = args.size() >= 2 ? args[1].toString() : std::string();
+        if (Engine::instance().hasPlatform())
+            Engine::instance().platform().setRenderFront(
+                strcasecmp(v.c_str(), "true") == 0 || std::atof(v.c_str()) != 0.0);
+        return VMValue("");
     });
 
     // GuiPlayerView::setModel(%shape, %skin) — also register on TS interpreter
@@ -3857,7 +4041,7 @@ bool ScriptEngine::init() {
         return VMValue("");
     });
     tsInstance->registerNative("GuiCanvas::getCursorPos", [](const auto&) -> VMValue {
-        if (!Engine::instance().hasGuiRenderer()) return VMValue("0 0");
+        if (!Engine::instance().hasGuiRenderer()||!Engine::instance().hasPlatform()) return VMValue("0 0");
         auto& plat = Engine::instance().platform();
         int x = 0, y = 0;
         Engine::instance().guiRenderer().mapMouse(plat.input().mouseX, plat.input().mouseY, x, y);
@@ -3871,7 +4055,22 @@ bool ScriptEngine::init() {
         } else if (args.size() > 1) {
             std::sscanf(args[1].toString().c_str(), "%d %d", &x, &y);
         }
-        Engine::instance().platform().setMousePos(x, y);
+        if (!Engine::instance().hasPlatform()) return VMValue("");
+        auto& platform=Engine::instance().platform();
+        if (!Engine::instance().hasGuiRenderer()) {
+            platform.setMousePos(x,y);
+            return VMValue("");
+        }
+        const GuiViewport viewport=guiViewport(platform.drawableWidth(),platform.drawableHeight(),
+                                                (float)platform.width(),(float)platform.height());
+        const float logicalX=std::clamp((float)x,0.0f,std::max(0.0f,viewport.logicalWidth-1.0f));
+        const float logicalY=std::clamp((float)y,0.0f,std::max(0.0f,viewport.logicalHeight-1.0f));
+        float pixelX=0.0f,pixelY=0.0f;
+        if (guiLogicalToPhysical(viewport,logicalX,logicalY,pixelX,pixelY)) {
+            const int windowX=(int)std::lround(pixelX*platform.width()/std::max(1,platform.drawableWidth()));
+            const int windowY=(int)std::lround(pixelY*platform.height()/std::max(1,platform.drawableHeight()));
+            platform.setMousePos(windowX,windowY);
+        }
         return VMValue("");
     });
     tsInstance->registerNative("enableMouse", [](const auto&) -> VMValue {
@@ -4529,6 +4728,2888 @@ bool ScriptEngine::init() {
             ctl = g.soToGui(name, nullptr);
         return ctl;
     };
+    tsInstance->registerNative("DbgFileView::open", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2||!TorchPath::isSafeLogicalPath(args[1].toString().c_str())) return VMValue(0);
+        auto* view=getListCtrl(args[0].toString());
+        if (!view) return VMValue(0);
+        const std::string text=Engine::instance().fs().readText(args[1].toString().c_str());
+        if (text.empty()&&!Engine::instance().fs().fileExists(args[1].toString().c_str())) return VMValue(0);
+        view->fields["debugFileName"]=args[1].toString();
+        view->listRows.clear(); view->listRowIds.clear(); view->selectedRow=-1;
+        std::string line;
+        for (char c:text) {
+            if (c=='\n') {
+                if (!line.empty()&&line.back()=='\r') line.pop_back();
+                view->listRowIds.push_back((int)view->listRows.size()+1);
+                view->listRows.push_back(std::move(line)); line.clear();
+            } else line.push_back(c);
+        }
+        if (!line.empty()||text.empty()||text.back()!='\n') {
+            if (!line.empty()&&line.back()=='\r') line.pop_back();
+            view->listRowIds.push_back((int)view->listRows.size()+1);
+            view->listRows.push_back(std::move(line));
+        }
+        view->fields["debugCurrentLine"]="1";
+        view->selectedRow=view->listRows.empty()?-1:0;
+        return VMValue(1);
+    });
+    tsInstance->registerNative("DbgFileView::getCurrentLine", [getListCtrl](const auto& args) -> VMValue {
+        auto* view=getListCtrl(args.empty()?"":args[0].toString());
+        char result[320];
+        const std::string file=view?GuiShared::field(*view,"debugPcFileName"):std::string();
+        const int line=view?std::atoi(GuiShared::field(*view,"debugPcLine","-1").c_str()):-1;
+        std::snprintf(result,sizeof(result),"%s\t%d",file.c_str(),line);
+        return VMValue(result);
+    });
+    tsInstance->registerNative("DbgFileView::setCurrentLine", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        if (auto* view=getListCtrl(args[0].toString())) {
+            const int line=args[1].toInt();
+            if (args[2].toBool()) {
+                view->fields["debugPcFileName"]=GuiShared::field(*view,"debugFileName");
+                view->fields["debugPcLine"]=std::to_string(line);
+            }
+            if (!args[2].toBool()||line>=0) {
+                view->fields["debugCurrentLine"]=std::to_string(line);
+                view->selectedRow=line>0&&line<=(int)view->listRows.size()?line-1:-1;
+                if (line>0&&!view->listRows.empty()) {
+                    const float rowHeight=GuiRenderer::textListRowHeightForControl(view);
+                    view->contentH=(float)view->listRows.size()*rowHeight;
+                    const float rowTop=(float)(line-1)*rowHeight;
+                    GuiControl* scroll=view->parent;
+                    while (scroll&&scroll->className!="GuiScrollCtrl") scroll=scroll->parent;
+                    if (scroll) {
+                        const float extent=scroll->extentY;
+                        if (scroll->contentH<view->contentH) scroll->contentH=view->contentH;
+                        if (rowTop<scroll->scrollY) scroll->scrollY=rowTop;
+                        else if (rowTop+rowHeight>scroll->scrollY+extent)
+                            scroll->scrollY=rowTop+rowHeight-extent;
+                        scroll->scrollY=std::clamp(scroll->scrollY,0.0f,
+                            std::max(0.0f,view->contentH-extent));
+                    } else view->scrollY=rowTop;
+                }
+            }
+            view->fields["debugDisplayLine"]=std::to_string(args[2].toInt());
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("DbgFileView::findString", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(0);
+        auto* view=getListCtrl(args[0].toString());
+        if (!view) return VMValue(0);
+        std::string wanted=lowerName(args[1].toString());
+        const bool continuing=lowerName(GuiShared::field(*view,"debugFindString"))==wanted;
+        const int start=continuing?std::max(0,std::atoi(GuiShared::field(*view,"debugFindLine","0").c_str())):0;
+        const size_t startOffset=continuing
+            ?(size_t)std::max(0,std::atoi(GuiShared::field(*view,"debugFindOffset","-1").c_str())+1):0;
+        for (size_t line=(size_t)start;line<view->listRows.size();++line) {
+            const size_t offset=line==(size_t)start?startOffset:0;
+            const std::string text=lowerName(view->listRows[line]);
+            const size_t found=text.find(wanted,offset);
+            if (found!=std::string::npos) {
+                view->fields["debugCurrentLine"]=std::to_string(line+1);
+                view->fields["debugFindString"]=args[1].toString();
+                view->fields["debugFindLine"]=std::to_string(line);
+                view->fields["debugFindOffset"]=std::to_string(found);
+                view->selectedRow=(int)line;
+                return VMValue(1);
+            }
+        }
+        view->fields["debugFindLine"]="-1";
+        view->fields["debugFindOffset"]="-1";
+        view->selectedRow=-1;
+        return VMValue(0);
+    });
+    tsInstance->registerNative("DbgFileView::setBreakPosition", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>1) if (auto* view=getListCtrl(args[0].toString())) {
+            const int line=args[1].toInt();
+            if (line<=0||line>(int)view->listRows.size()) return VMValue("");
+            view->fields["debugBreakPosition:"+std::to_string(args[1].toInt())]="1";
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("DbgFileView::setBreak", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>1) if (auto* view=getListCtrl(args[0].toString())) {
+            const int line=args[1].toInt();
+            if (line<=0||line>(int)view->listRows.size()) return VMValue("");
+            view->fields["debugBreak:"+std::to_string(args[1].toInt())]="1";
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("DbgFileView::removeBreak", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>1) if (auto* view=getListCtrl(args[0].toString()))
+            view->fields.erase("debugBreak:"+std::to_string(args[1].toInt()));
+        return VMValue("");
+    });
+    tsInstance->registerNative("DbgFileView::clearBreakPositions", [getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty()) if (auto* view=getListCtrl(args[0].toString()))
+            for (auto it=view->fields.begin();it!=view->fields.end();) {
+                if (it->first.rfind("debugBreakPosition:",0)==0||it->first.rfind("debugBreak:",0)==0)
+                    it=view->fields.erase(it);
+                else ++it;
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("EditManager::setBookmark", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2||!Engine::instance().hasGame()) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor) return VMValue("");
+        const int index=args[1].toInt();
+        if (index<0||index>9) return VMValue("");
+        Game& game=Engine::instance().game();
+        const std::string prefix="editBookmark"+std::to_string(index)+".";
+        auto formatPoint=[](const Point3F& point) {
+            char buffer[96];
+            std::snprintf(buffer,sizeof(buffer),"%g %g %g",point.x,point.y,point.z);
+            return std::string(buffer);
+        };
+        editor->fields[prefix+"cameraPosition"]=formatPoint(game.getFreeCamPos());
+        editor->fields[prefix+"cameraTarget"]=formatPoint(game.getFreeCamTarget());
+        editor->fields[prefix+"cameraActive"]=game.isFreeCamActive()?"1":"0";
+        editor->fields[prefix+"hasControlTransform"]="0";
+        editor->fields[prefix+"controlObject"]="";
+        editor->fields[prefix+"controlTransform"]="";
+        if (auto* connection=EngineObjects::get<GameConnection>("ServerConnection")) {
+            const std::string controlObject=connection->controlObject();
+            if (SceneObject* control=EngineObjects::get<SceneObject>(controlObject)) {
+                editor->fields[prefix+"controlObject"]=controlObject;
+                editor->fields[prefix+"controlTransform"]=TorqueMath::format(control->transform);
+                editor->fields[prefix+"hasControlTransform"]="1";
+            }
+        }
+        editor->fields["editBookmark"]=std::to_string(index);
+        return VMValue("");
+    });
+    tsInstance->registerNative("EditManager::gotoBookmark", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2||!Engine::instance().hasGame()) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor) return VMValue("");
+        const int index=args[1].toInt();
+        if (index<0||index>9) return VMValue("");
+        const std::string prefix="editBookmark"+std::to_string(index)+".";
+        const auto cameraPosition=editor->fields.find(prefix+"cameraPosition");
+        const auto cameraTarget=editor->fields.find(prefix+"cameraTarget");
+        if (cameraPosition==editor->fields.end()||cameraTarget==editor->fields.end()) return VMValue("");
+        Game& game=Engine::instance().game();
+        bool restoredControl=false;
+        if (editor->fields[prefix+"hasControlTransform"]=="1")
+            if (SceneObject* control=EngineObjects::get<SceneObject>(editor->fields[prefix+"controlObject"])) {
+                control->transform=TorqueMath::parse(editor->fields[prefix+"controlTransform"]);
+                control->setMaskBits(0xFFFFFFFFu&~1u);
+                if (control->script) {
+                    std::string worldTransform=TorqueMath::format(control->transform);
+                    float values[7]{};
+                    if (std::sscanf(worldTransform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                                    &values[3],&values[4],&values[5],&values[6])==7) {
+                        values[6]*=180.0f/(float)M_PI;
+                        char formatted[160];
+                        std::snprintf(formatted,sizeof(formatted),"%g %g %g %g %g %g %g",values[0],values[1],values[2],
+                                      values[3],values[4],values[5],values[6]);
+                        game.world().setMissionObjectTransform(control->script->name,formatted);
+                    }
+                }
+                restoredControl=true;
+        }
+        if (!restoredControl) {
+            Point3F pos{},target{};
+            std::sscanf(cameraPosition->second.c_str(),"%f %f %f",&pos.x,&pos.y,&pos.z);
+            std::sscanf(cameraTarget->second.c_str(),"%f %f %f",&target.x,&target.y,&target.z);
+            game.setFreeCamPos(pos);
+            game.setFreeCamTarget(target);
+            game.setFreeCamActive(editor->fields[prefix+"cameraActive"]=="1");
+        }
+        editor->fields["editBookmark"]=std::to_string(index);
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiInspector::inspect", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* inspector=getListCtrl(args[0].toString());
+        ScriptObject* object=ScriptEngine::instance().findObject(args[1].toString().c_str());
+        if (!inspector||!object) return VMValue("");
+        inspector->fields["inspectedObject"]=std::to_string(ScriptEngine::instance().objectId(object));
+        inspector->listRows.clear(); inspector->listRowIds.clear();
+        int row=0;
+        for (const auto& [name,value]:object->fields) {
+            inspector->listRows.push_back(name+"\t"+value.toString());
+            inspector->listRowIds.push_back(row++);
+            inspector->fields["inspectorValue:"+name]=value.toString();
+        }
+        inspector->selectedRow=-1;
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiInspector::apply", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        auto* inspector=getListCtrl(args[0].toString());
+        if (!inspector) return VMValue("");
+        ScriptObject* object=ScriptEngine::instance().findObject(
+            GuiShared::field(*inspector,"inspectedObject").c_str());
+        if (!object) return VMValue("");
+        const std::string prefix="inspectorValue:";
+        for (const auto& [key,value]:inspector->fields) {
+            if (key.rfind(prefix,0)!=0) continue;
+            const std::string fieldName=key.substr(prefix.size());
+            VMValue typedValue(value);
+            const auto existing=object->fields.find(fieldName);
+            if (existing!=object->fields.end()) {
+                if (existing->second.type==VMValue::Int) typedValue=VMValue(std::atoi(value.c_str()));
+                else if (existing->second.type==VMValue::Float) typedValue=VMValue(std::strtof(value.c_str(),nullptr));
+            }
+            ScriptEngine::instance().setObjectField(object,fieldName,std::move(typedValue));
+        }
+        if (args.size()>1&&!args[1].toString().empty())
+            ScriptEngine::instance().setObjectName(object,args[1].toString());
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEditCtrl::toggle", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            // GuiEditCtrl starts in edit mode in retail, so an absent script-side
+            // mirror must mean true on the first toggle.
+            const bool editing=GuiShared::field(*editor,"editMode","1")=="1";
+            editor->fields["editMode"]=editing?"0":"1";
+            editor->active=!editing;
+            if (auto* selected=getListCtrl(GuiShared::field(*editor,"editSelectedControl")))
+                selected->selected=false;
+            editor->fields.erase("editSelectedControl");
+            if (!editing) editor->fields.erase("editAddSet");
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEditCtrl::justify", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor||GuiShared::field(*editor,"editMode","1")!="1") return VMValue("");
+        auto* selected=getListCtrl(GuiShared::field(*editor,"editSelectedControl"));
+        if (!selected||!selected->parent) return VMValue("");
+        if (auto* root=getListCtrl(GuiShared::field(*editor,"editRoot"))) {
+            bool withinRoot=false;
+            for (auto* ancestor=selected;ancestor;ancestor=ancestor->parent)
+                if (ancestor==root) { withinRoot=true; break; }
+            if (!withinRoot) return VMValue("");
+        }
+        const std::string mode=lowerName(args[1].toString());
+        const float parentW=selected->parent->extentX,parentH=selected->parent->extentY;
+        if (mode=="left") selected->posX=0;
+        else if (mode=="right") selected->posX=std::max(0.0f,parentW-selected->extentX);
+        else if (mode=="center"||mode=="centerhorizontal") selected->posX=(parentW-selected->extentX)*0.5f;
+        else if (mode=="top") selected->posY=0;
+        else if (mode=="bottom") selected->posY=std::max(0.0f,parentH-selected->extentY);
+        else if (mode=="centervertical") selected->posY=(parentH-selected->extentY)*0.5f;
+        else if (mode=="centerboth") {
+            selected->posX=(parentW-selected->extentX)*0.5f;
+            selected->posY=(parentH-selected->extentY)*0.5f;
+        }
+        return VMValue("");
+    });
+    auto updateTerrainPreview=[getListCtrl](GuiControl* control) {
+        if (!control||!Engine::instance().hasGame()) return;
+        TerrainBlock* terrain=Engine::instance().game().world().terrain();
+        if (!terrain||!terrain->loaded||terrain->heights.empty()) return;
+        constexpr int previewSize=128;
+        const float rootX=std::strtof(GuiShared::field(*control,"terrainPreviewRootX",std::to_string(terrain->size).c_str()).c_str(),nullptr);
+        const float rootY=std::strtof(GuiShared::field(*control,"terrainPreviewRootY",std::to_string(-terrain->size).c_str()).c_str(),nullptr);
+        const float originX=std::strtof(GuiShared::field(*control,"terrainPreviewOriginX","0").c_str(),nullptr);
+        const float originY=std::strtof(GuiShared::field(*control,"terrainPreviewOriginY","0").c_str(),nullptr);
+        if (!std::isfinite(rootX)||!std::isfinite(rootY)||!std::isfinite(originX)||!std::isfinite(originY)) return;
+        const auto [minIt,maxIt]=std::minmax_element(terrain->heights.begin(),terrain->heights.end());
+        const float minimum=*minIt*terrain->heightScale,maximum=*maxIt*terrain->heightScale;
+        const float range=maximum-minimum;
+        std::vector<uint8_t> pixels(previewSize*previewSize*4,255);
+        for (int y=0;y<previewSize;++y) for (int x=0;x<previewSize;++x) {
+            const int sx=TerrainRegisters::Context::wrap((int)std::floor(originX+
+                (float)x/previewSize*std::abs(rootX)),terrain->size);
+            const int sy=TerrainRegisters::Context::wrap((int)std::floor(originY+
+                (float)y/previewSize*std::abs(rootY)),terrain->size);
+            const float height=terrain->heights[(size_t)sy*terrain->size+sx]*terrain->heightScale;
+            const uint8_t grey=(uint8_t)std::lround(range>1e-6f?std::clamp((height-minimum)/range,0.0f,1.0f)*255.0f:127.0f);
+            const size_t index=((size_t)y*previewSize+x)*4;
+            pixels[index]=pixels[index+1]=pixels[index+2]=grey;
+        }
+        control->terraformerPreview.destroy();
+        control->terraformerPreview.loadRaw(pixels.data(),previewSize,previewSize,4);
+    };
+    tsInstance->registerNative("GuiTerrPreviewCtrl::getRoot", [getListCtrl](const auto& args) -> VMValue {
+        auto* control=getListCtrl(args.empty()?"":args[0].toString());
+        char value[64];
+        const float x=control?std::strtof(GuiShared::field(*control,"terrainPreviewRootX","0").c_str(),nullptr):0.0f;
+        const float y=control?-std::strtof(GuiShared::field(*control,"terrainPreviewRootY","0").c_str(),nullptr):0.0f;
+        std::snprintf(value,sizeof(value),"%f %f",(double)x,(double)y);
+        return VMValue(value);
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::getOrigin", [getListCtrl](const auto& args) -> VMValue {
+        auto* control=getListCtrl(args.empty()?"":args[0].toString());
+        char value[64];
+        const float x=control?std::strtof(GuiShared::field(*control,"terrainPreviewOriginX","0").c_str(),nullptr):0.0f;
+        const float y=control?-std::strtof(GuiShared::field(*control,"terrainPreviewOriginY","0").c_str(),nullptr):0.0f;
+        std::snprintf(value,sizeof(value),"%f %f",(double)x,(double)y);
+        return VMValue(value);
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::getValue", [getListCtrl](const auto& args) -> VMValue {
+        auto* control=getListCtrl(args.empty()?"":args[0].toString());
+        char value[96];
+        const float x=control?std::strtof(GuiShared::field(*control,"terrainPreviewRootX","0").c_str(),nullptr):0.0f;
+        const float y=control?-std::strtof(GuiShared::field(*control,"terrainPreviewRootY","0").c_str(),nullptr):0.0f;
+        const float ox=control?std::strtof(GuiShared::field(*control,"terrainPreviewOriginX","0").c_str(),nullptr):0.0f;
+        const float oy=control?-std::strtof(GuiShared::field(*control,"terrainPreviewOriginY","0").c_str(),nullptr):0.0f;
+        std::snprintf(value,sizeof(value),"%f %f %f %f",(double)x,(double)y,(double)ox,(double)oy);
+        return VMValue(value);
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::setRoot", [getListCtrl,updateTerrainPreview](const auto& args) -> VMValue {
+        auto* control=getListCtrl(args.empty()?"":args[0].toString());
+        if (control) {
+            const float x=std::strtof(GuiShared::field(*control,"terrainPreviewRootX","0").c_str(),nullptr)+
+                          std::strtof(GuiShared::field(*control,"terrainPreviewOriginX","0").c_str(),nullptr);
+            const float y=std::strtof(GuiShared::field(*control,"terrainPreviewRootY","0").c_str(),nullptr)+
+                          std::strtof(GuiShared::field(*control,"terrainPreviewOriginY","0").c_str(),nullptr);
+            control->fields["terrainPreviewRootX"]=std::to_string(x);
+            control->fields["terrainPreviewRootY"]=std::to_string(y);
+            control->fields["terrainPreviewOriginX"]="0";
+            control->fields["terrainPreviewOriginY"]="0";
+            updateTerrainPreview(control);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::setOrigin", [getListCtrl,updateTerrainPreview](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        auto* control=getListCtrl(args[0].toString());
+        const float x=args[1].toFloat(),y=args[2].toFloat();
+        if (control&&std::isfinite(x)&&std::isfinite(y)) {
+            control->fields["terrainPreviewOriginX"]=std::to_string(x);
+            control->fields["terrainPreviewOriginY"]=std::to_string(-y);
+            updateTerrainPreview(control);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::setValue", [getListCtrl,updateTerrainPreview](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* control=getListCtrl(args[0].toString());
+        float x=0,y=0,ox=0,oy=0;
+        if (std::sscanf(args[1].toString().c_str(),"%f %f %f %f",&x,&y,&ox,&oy)!=4) return VMValue("");
+        if (control&&std::isfinite(x)&&std::isfinite(y)&&std::isfinite(ox)&&std::isfinite(oy)) {
+            control->fields["terrainPreviewRootX"]=std::to_string(x);
+            control->fields["terrainPreviewRootY"]=std::to_string(-y);
+            control->fields["terrainPreviewOriginX"]=std::to_string(ox);
+            control->fields["terrainPreviewOriginY"]=std::to_string(-oy);
+            updateTerrainPreview(control);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::reset", [getListCtrl,updateTerrainPreview](const auto& args) -> VMValue {
+        auto* control=getListCtrl(args.empty()?"":args[0].toString());
+        if (control) {
+            control->fields["terrainPreviewRootX"]="0";
+            control->fields["terrainPreviewRootY"]="0";
+            control->fields["terrainPreviewOriginX"]="0";
+            control->fields["terrainPreviewOriginY"]="0";
+            updateTerrainPreview(control);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiAviBitmapCtrl::setFilename", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>1) if (auto* control=getListCtrl(args[0].toString()))
+            GuiShared::setAviFilename(*control,args[1].toString());
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiAviBitmapCtrl::play", [getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty()) if (auto* control=getListCtrl(args[0].toString()))
+            GuiShared::playAvi(*control,GuiShared::field(*control,"aviFileName",control->bitmap));
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiAviBitmapCtrl::stop", [getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty()) if (auto* control=getListCtrl(args[0].toString())) GuiShared::stopAvi(*control);
+        return VMValue("");
+    });
+    auto findHudSlot=[](GuiControl* ctl,int index,bool create) -> GuiControl::HudSlot* {
+        if (!ctl||index<0||index>=256) return nullptr;
+        if ((size_t)index>=ctl->hudSlots.size()) {
+            if (!create) return nullptr;
+            ctl->hudSlots.resize((size_t)index+1);
+        }
+        auto& slot=ctl->hudSlots[(size_t)index];
+        if (create) slot.name=std::to_string(index);
+        return &slot;
+    };
+    auto hudAdd=[getListCtrl,findHudSlot](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        auto* ctl=getListCtrl(args[0].toString());
+        auto* slot=findHudSlot(ctl,args[1].toInt(),true);
+        if (slot) { slot->amount=args[2].toInt(); slot->visible=true; }
+        return VMValue("");
+    };
+    auto hudRemove=[getListCtrl,findHudSlot](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        if (auto* slot=findHudSlot(getListCtrl(args[0].toString()),args[1].toInt(),false))
+            slot->visible=slot->active=false;
+        return VMValue("");
+    };
+    auto hudSetActive=[getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        if (auto* ctl=getListCtrl(args[0].toString())) {
+            ctl->activeHudSlot=args[1].toInt();
+            for (size_t i=0;i<ctl->hudSlots.size();++i)
+                ctl->hudSlots[i].active=(int)i==ctl->activeHudSlot;
+        }
+        return VMValue("");
+    };
+    auto hudSetAmount=[getListCtrl,findHudSlot](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        if (auto* slot=findHudSlot(getListCtrl(args[0].toString()),args[1].toInt(),false))
+            slot->amount=args[2].toInt();
+        return VMValue("");
+    };
+    auto hudClearAll=[getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty()) if (auto* ctl=getListCtrl(args[0].toString())) {
+            ctl->hudSlots.clear(); ctl->activeHudSlot=-1;
+        }
+        return VMValue("");
+    };
+    auto hudSetSlotBitmap=[getListCtrl,findHudSlot](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        if (auto* slot=findHudSlot(getListCtrl(args[0].toString()),args[1].toInt(),true))
+            slot->bitmap=args[2].toString();
+        return VMValue("");
+    };
+    auto hudSetBitmapField=[getListCtrl](const auto& args,const char* field) -> VMValue {
+        if (args.size()>=2) if (auto* ctl=getListCtrl(args[0].toString())) ctl->fields[field]=args[1].toString();
+        return VMValue("");
+    };
+    auto registerHudInventory=[&](const char* ns,const char* add,const char* remove,const char* active,
+                                  const char* amount,const char* slotBitmap,const char* infiniteBitmap) {
+        const std::string prefix=std::string(ns)+"::";
+        tsInstance->registerNative(prefix+add,hudAdd);
+        tsInstance->registerNative(prefix+remove,hudRemove);
+        tsInstance->registerNative(prefix+active,hudSetActive);
+        tsInstance->registerNative(prefix+amount,hudSetAmount);
+        tsInstance->registerNative(prefix+slotBitmap,hudSetSlotBitmap);
+        tsInstance->registerNative(prefix+"clearAll",hudClearAll);
+        tsInstance->registerNative(prefix+"setBackGroundBitmap",[hudSetBitmapField](const auto& args) {
+            return hudSetBitmapField(args,"backgroundBitmap");
+        });
+        tsInstance->registerNative(prefix+"setHighLightBitmap",[hudSetBitmapField](const auto& args) {
+            return hudSetBitmapField(args,"highlightBitmap");
+        });
+        tsInstance->registerNative(prefix+infiniteBitmap,[hudSetBitmapField,getListCtrl](const auto& args) {
+            const VMValue result=hudSetBitmapField(args,"infiniteAmmoBitmap");
+            if (args.size()>=2) if (auto* ctl=getListCtrl(args[0].toString()))
+                ctl->fields["infiniteAmountBitmap"]=args[1].toString();
+            return result;
+        });
+    };
+    registerHudInventory("HudInventory","addInventory","removeInventory","setActiveInventory",
+                         "setAmount","setInventoryBitmap","setInfiniteAmountBitmap");
+    registerHudInventory("HudWeapons","addWeapon","removeWeapon","setActiveWeapon",
+                         "setAmmo","setWeaponBitmap","setInfiniteAmmoBitmap");
+    registerHudInventory("HudVehicleWeapon","addWeapon","removeWeapon","setActiveWeapon",
+                         "setAmount","setWeaponBitmap","setInfiniteAmountBitmap");
+    auto editFrameColor = [](GuiControl* viewport) {
+        ColorF color{1.0f,0.78f,0.12f,0.95f};
+        if (!viewport) return color;
+        const std::string value=GuiShared::field(*viewport,"consoleFrameColor");
+        if (value.empty()) return color;
+        float components[4]={1.0f,1.0f,1.0f,1.0f};
+        const int count=std::sscanf(value.c_str(),"%f %f %f %f",
+                                    &components[0],&components[1],&components[2],&components[3]);
+        if (count<3) return color;
+        const float scale=std::max({components[0],components[1],components[2]})>1.0f?1.0f/255.0f:1.0f;
+        color={std::clamp(components[0]*scale,0.0f,1.0f),
+               std::clamp(components[1]*scale,0.0f,1.0f),
+               std::clamp(components[2]*scale,0.0f,1.0f),
+               count>3?std::clamp(components[3]*scale,0.0f,1.0f):0.95f};
+        return color;
+    };
+    tsInstance->registerNative("edittsctrl::renderline", [getListCtrl,editFrameColor](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        auto* viewport=getListCtrl(args[0].toString());
+        Point3F start{},end{};
+        if (!viewport||!parseVector(args[1],start)||!parseVector(args[2],end)||viewport->editPrimitives.size()>=1024)
+            return VMValue("");
+        GuiControl::EditPrimitive primitive;
+        primitive.type=GuiControl::EditPrimitive::Line;
+        primitive.a=start; primitive.b=end;
+        const float width=args.size()>3?args[3].toFloat():
+            std::strtof(GuiShared::field(*viewport,"consoleLineWidth","1").c_str(),nullptr);
+        primitive.width=std::clamp(width,1.0f,8.0f);
+        primitive.color=editFrameColor(viewport);
+        viewport->editPrimitives.push_back(primitive);
+        return VMValue("");
+    });
+    tsInstance->registerNative("edittsctrl::rendersphere", [getListCtrl,editFrameColor](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        auto* viewport=getListCtrl(args[0].toString());
+        Point3F position{};
+        const float radius=args[2].toFloat();
+        if (!viewport||!parseVector(args[1],position)||!std::isfinite(radius)||radius<0||viewport->editPrimitives.size()>=1024)
+            return VMValue("");
+        GuiControl::EditPrimitive primitive;
+        primitive.type=GuiControl::EditPrimitive::Sphere;
+        primitive.a=position; primitive.radius=radius;
+        const int level=std::clamp(args.size()>3?args[3].toInt():
+            std::atoi(GuiShared::field(*viewport,"consoleSphereLevel","1").c_str()),0,4);
+        primitive.segments=std::clamp(8<<level,8,64);
+        primitive.color=editFrameColor(viewport);
+        viewport->editPrimitives.push_back(primitive);
+        return VMValue("");
+    });
+    tsInstance->registerNative("edittsctrl::rendercircle", [getListCtrl,editFrameColor](const auto& args) -> VMValue {
+        if (args.size()<4) return VMValue("");
+        auto* viewport=getListCtrl(args[0].toString());
+        Point3F position{},normal{};
+        const float radius=args[3].toFloat();
+        if (!viewport||!parseVector(args[1],position)||!parseVector(args[2],normal)||
+            !std::isfinite(radius)||radius<0||viewport->editPrimitives.size()>=1024) return VMValue("");
+        GuiControl::EditPrimitive primitive;
+        primitive.type=GuiControl::EditPrimitive::Circle;
+        primitive.a=position; primitive.b=normal; primitive.radius=radius;
+        primitive.segments=std::clamp(args.size()>4?args[4].toInt():
+            std::atoi(GuiShared::field(*viewport,"consoleCircleSegments","24").c_str()),4,64);
+        primitive.color=editFrameColor(viewport);
+        viewport->editPrimitives.push_back(primitive);
+        return VMValue("");
+    });
+    tsInstance->registerNative("edittsctrl::rendertriangle", [getListCtrl,editFrameColor](const auto& args) -> VMValue {
+        if (args.size()<4) return VMValue("");
+        auto* viewport=getListCtrl(args[0].toString());
+        GuiControl::EditPrimitive primitive;
+        primitive.type=GuiControl::EditPrimitive::Triangle;
+        if (!viewport||!parseVector(args[1],primitive.a)||!parseVector(args[2],primitive.b)||
+            !parseVector(args[3],primitive.c)||viewport->editPrimitives.size()>=1024) return VMValue("");
+        primitive.color=editFrameColor(viewport);
+        viewport->editPrimitives.push_back(primitive);
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEditCtrl::setRoot", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() >= 2) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                const std::string rootName=args[1].toString();
+                ctl->fields["editRoot"] = rootName;
+                if (auto* root=getListCtrl(rootName)) {
+                    auto withinRoot=[root](GuiControl* child) {
+                        for (auto* current=child;current;current=current->parent)
+                            if (current==root) return true;
+                        return false;
+                    };
+                    if (auto* selected=getListCtrl(GuiShared::field(*ctl,"editSelectedControl"));
+                        selected&&!withinRoot(selected)) {
+                        selected->selected=false;
+                        ctl->fields.erase("editSelectedControl");
+                    }
+                    if (auto* addSet=getListCtrl(GuiShared::field(*ctl,"editAddSet"));
+                        addSet&&!withinRoot(addSet)) ctl->fields["editAddSet"]=root->name;
+                }
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEditCtrl::setCurrentAddSet", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() >= 2) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                ctl->fields["editAddSet"] = args[1].toString();
+                ctl->fields.erase("editSelectedControl");
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEditCtrl::addNewCtrl", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* editor = getListCtrl(args[0].toString());
+        auto* child = getListCtrl(args[1].toString());
+        if (!editor || !child) return VMValue("");
+        if (auto* previous = getListCtrl(GuiShared::field(*editor, "editSelectedControl"));
+            previous && previous != child) previous->selected = false;
+        std::string parentName = GuiShared::field(*editor, "editAddSet");
+        if (parentName.empty()) parentName = GuiShared::field(*editor, "editRoot");
+        auto* parent = getListCtrl(parentName);
+        if (parent && parent != child) parent->addChild(child);
+        editor->fields["editAddSet"] = parentName;
+        editor->fields["editSelectedControl"] = child->name;
+        child->selected = true;
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEditCtrl::select", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* editor = getListCtrl(args[0].toString());
+        auto* selected = getListCtrl(args[1].toString());
+        if (editor && selected) {
+            if (auto* previous = getListCtrl(GuiShared::field(*editor, "editSelectedControl"));
+                previous && previous != selected) previous->selected = false;
+            editor->fields.erase("editSelectedControl");
+            auto* root=getListCtrl(GuiShared::field(*editor,"editRoot"));
+            if (selected!=root) {
+                editor->fields["editSelectedControl"] = selected->name;
+                selected->selected = true;
+            } else editor->fields["editAddSet"]=selected->name;
+        }
+        return VMValue("");
+    });
+    auto moveEditedControl = [getListCtrl](const auto& args, bool front) -> VMValue {
+        auto* editor = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (!editor) return VMValue("");
+        const std::string name = GuiShared::field(*editor, "editSelectedControl");
+        auto* selected = getListCtrl(name);
+        auto* parent = selected ? selected->parent : nullptr;
+        if (!parent) return VMValue("");
+        auto& children = parent->children;
+        auto it = std::find(children.begin(), children.end(), selected);
+        if (it == children.end()) return VMValue("");
+        children.erase(it);
+        if (front) children.push_back(selected);
+        else children.insert(children.begin(), selected);
+        return VMValue("");
+    };
+    tsInstance->registerNative("GuiEditCtrl::bringToFront", [moveEditedControl](const auto& args) -> VMValue {
+        return moveEditedControl(args, true);
+    });
+    tsInstance->registerNative("GuiEditCtrl::pushToBack", [moveEditedControl](const auto& args) -> VMValue {
+        return moveEditedControl(args, false);
+    });
+    auto syncMissionArea=[](ScriptObject* area) {
+        if (!area||!Engine::instance().hasGame()) return false;
+        const std::string value=area->fields["area"].toString();
+        float x=0,y=0,width=0,height=0;
+        if (std::sscanf(value.c_str(),"%f %f %f %f",&x,&y,&width,&height)!=4||
+            !std::isfinite(x)||!std::isfinite(y)||!std::isfinite(width)||!std::isfinite(height)) return false;
+        auto& mission=Engine::instance().game().world().missionArea;
+        mission.valid=true; mission.x=x; mission.z=-y; mission.width=width; mission.height=height;
+        return true;
+    };
+    tsInstance->registerNative("MissionAreaEditor::getArea", [](const auto&) -> VMValue {
+        ScriptObject* area = ScriptEngine::instance().findObject("MissionArea");
+        if (!area) return VMValue("");
+        auto it = area->fields.find("area");
+        return it == area->fields.end() ? VMValue("768 768 512 512") : it->second;
+    });
+    tsInstance->registerNative("MissionAreaEditor::setArea", [syncMissionArea](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        ScriptObject* area = ScriptEngine::instance().findObject("MissionArea");
+        if (!area) return VMValue("");
+        char value[64];
+        if (args.size() == 2) {
+            int x, y, width, height;
+            const std::string rect = args[1].toString();
+            if (std::sscanf(rect.c_str(), "%d %d %d %d", &x, &y, &width, &height) != 4) return VMValue("");
+            std::snprintf(value, sizeof(value), "%d %d %d %d", x, y, width, height);
+        } else if (args.size() >= 5) {
+            std::snprintf(value, sizeof(value), "%d %d %d %d", args[1].toInt(), args[2].toInt(),
+                          args[3].toInt(), args[4].toInt());
+        } else return VMValue("");
+        ScriptEngine::instance().setObjectField(area, "area", VMValue(value));
+        syncMissionArea(area);
+        return VMValue("");
+    });
+    tsInstance->registerNative("MissionAreaEditor::updateTerrain", [syncMissionArea](const auto&) -> VMValue {
+        syncMissionArea(ScriptEngine::instance().findObject("MissionArea"));
+        return VMValue("");
+    });
+    tsInstance->registerNative("MissionAreaEditor::centerWorld", [syncMissionArea](const auto&) -> VMValue {
+        ScriptObject* area=ScriptEngine::instance().findObject("MissionArea");
+        if (!syncMissionArea(area)) return VMValue("");
+        const auto& mission=Engine::instance().game().world().missionArea;
+        const float x=mission.x+mission.width*0.5f;
+        const float z=mission.z-mission.height*0.5f;
+        float floor=Engine::instance().game().world().getFloorHeight(x,10000.0f,z);
+        if (floor<-1e8f||!std::isfinite(floor)) floor=0.0f;
+        const float altitude=std::max(100.0f,std::max(mission.width,mission.height)*0.35f);
+        auto& game=Engine::instance().game();
+        game.setFreeCamPos({x,floor+altitude,z+altitude});
+        game.setFreeCamTarget({x,floor,z});
+        game.setFreeCamActive(true);
+        return VMValue("");
+    });
+    auto readWorldEditorSelection = [](GuiControl* editor) {
+        std::vector<int> selection;
+        if (!editor) return selection;
+        const int count=std::clamp(std::atoi(GuiShared::field(*editor,"worldEditorSelectionCount").c_str()),0,65536);
+        selection.reserve((size_t)count);
+        for (int i=0;i<count;++i) {
+            const int id=std::atoi(GuiShared::field(*editor,("worldEditorSelection"+std::to_string(i)).c_str()).c_str());
+            if (id>0) selection.push_back(id);
+        }
+        return selection;
+    };
+    auto writeWorldEditorSelection = [](GuiControl* editor, const std::vector<int>& selection) {
+        if (!editor) return;
+        const int oldCount=std::clamp(std::atoi(GuiShared::field(*editor,"worldEditorSelectionCount").c_str()),0,65536);
+        for (int i=0;i<oldCount;++i) editor->fields.erase("worldEditorSelection"+std::to_string(i));
+        editor->fields["worldEditorSelectionCount"]=std::to_string(selection.size());
+        for (size_t i=0;i<selection.size();++i)
+            editor->fields["worldEditorSelection"+std::to_string(i)]=std::to_string(selection[i]);
+    };
+    auto missionRecordForHandle=[](const std::string& handle) -> ScriptMissionObject* {
+        auto& records=ScriptEngine::instance().missionObjects();
+        char* end=nullptr;
+        const long id=std::strtol(handle.c_str(),&end,10);
+        for (auto& record:records)
+            if ((end&&*end=='\0'&&id>0&&record.id==id)||lowerName(record.name)==lowerName(handle)) return &record;
+        return nullptr;
+    };
+    auto readSceneSelection=[readWorldEditorSelection,missionRecordForHandle](GuiControl* editor) {
+        std::vector<int> selection;
+        for (int id:readWorldEditorSelection(editor)) {
+            ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str());
+            ScriptMissionObject* mission=object?nullptr:missionRecordForHandle(std::to_string(id));
+            if ((object&&EngineClasses::isA(object->className,"SceneObject"))||
+                (mission&&EngineClasses::isA(mission->className,"SceneObject")))
+                selection.push_back(id);
+        }
+        return selection;
+    };
+    tsInstance->registerNative("WorldEditor::clearIgnoreList", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString()))
+            for (auto it=editor->fields.begin();it!=editor->fields.end();) {
+                if (it->first.rfind("worldEditorIgnore:",0)==0) it=editor->fields.erase(it);
+                else ++it;
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::ignoreObjClass", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        if (auto* editor=getListCtrl(args[0].toString()))
+            for (size_t i=1;i<args.size();++i)
+                editor->fields["worldEditorIgnore:"+lowerName(args[i].toString())]="1";
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::getMode", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        return VMValue(editor?GuiShared::field(*editor,"worldEditorMode","move"):std::string());
+    });
+    tsInstance->registerNative("WorldEditor::setMode", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        if (auto* editor=getListCtrl(args[0].toString())) {
+            const std::string mode=lowerName(args[1].toString());
+            if (mode=="move"||mode=="rotate"||mode=="scale") editor->fields["worldEditorMode"]=mode;
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::selectObject", [getListCtrl,readWorldEditorSelection,writeWorldEditorSelection](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor||GuiShared::field(*editor,"selectionLocked")=="1") return VMValue("");
+        ScriptObject* object=ScriptEngine::instance().findObject(args[1].toString().c_str());
+        if (!object||!EngineClasses::isA(object->className,"SceneObject")||
+            editor->fields["worldEditorIgnore:"+lowerName(object->className)]=="1") return VMValue("");
+        const int id=ScriptEngine::instance().objectId(object);
+        auto selection=readWorldEditorSelection(editor);
+        if (std::find(selection.begin(),selection.end(),id)==selection.end()) selection.push_back(id);
+        writeWorldEditorSelection(editor,selection);
+        ScriptEngine::instance().setObjectField(object,"selected",VMValue(1));
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::unselectObject", [getListCtrl,readWorldEditorSelection,writeWorldEditorSelection](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor||GuiShared::field(*editor,"selectionLocked")=="1") return VMValue("");
+        ScriptObject* object=ScriptEngine::instance().findObject(args[1].toString().c_str());
+        if (!object||!EngineClasses::isA(object->className,"SceneObject")) return VMValue("");
+        const int id=ScriptEngine::instance().objectId(object);
+        auto selection=readWorldEditorSelection(editor);
+        selection.erase(std::remove(selection.begin(),selection.end(),id),selection.end());
+        writeWorldEditorSelection(editor,selection);
+        ScriptEngine::instance().setObjectField(object,"selected",VMValue(0));
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::clearSelection", [getListCtrl,readSceneSelection,writeWorldEditorSelection](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||GuiShared::field(*editor,"selectionLocked")=="1") return VMValue("");
+        for (int id:readSceneSelection(editor)) {
+            if (ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str()))
+                ScriptEngine::instance().setObjectField(object,"selected",VMValue(0));
+        }
+        writeWorldEditorSelection(editor,{});
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::getSelectionSize", [getListCtrl,readSceneSelection](const auto& args) -> VMValue {
+        return VMValue((int)readSceneSelection(getListCtrl(args.empty()?"":args[0].toString())).size());
+    });
+    tsInstance->registerNative("WorldEditor::getSelectedObject", [getListCtrl,readSceneSelection](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(-1);
+        const auto selection=readSceneSelection(getListCtrl(args[0].toString()));
+        const int index=args[1].toInt();
+        if (index<0||index>=(int)selection.size()) {
+            Console::instance().printf(LogLevel::Error,"WorldEditor::getSelectedObject: index out of range [%d]",index);
+            return VMValue(-1);
+        }
+        return VMValue(selection[(size_t)index]);
+    });
+    tsInstance->registerNative("WorldEditor::getSelectionCentroid", [getListCtrl,readSceneSelection,missionRecordForHandle](const auto& args) -> VMValue {
+        const auto selection=readSceneSelection(getListCtrl(args.empty()?"":args[0].toString()));
+        Point3F min{std::numeric_limits<float>::infinity(),std::numeric_limits<float>::infinity(),
+                    std::numeric_limits<float>::infinity()};
+        Point3F max{-std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity(),
+                    -std::numeric_limits<float>::infinity()};
+        bool haveBounds=false;
+        auto include=[&](const Point3F& lo,const Point3F& hi) {
+            min.x=std::min(min.x,lo.x); min.y=std::min(min.y,lo.y); min.z=std::min(min.z,lo.z);
+            max.x=std::max(max.x,hi.x); max.y=std::max(max.y,hi.y); max.z=std::max(max.z,hi.z);
+            haveBounds=true;
+        };
+        for (int id:selection) {
+            if (ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str())) {
+                Point3F lo{},hi{};
+                if (!SimContainer::worldBox(object,lo,hi)) {
+                    const Point3F p=SimContainer::position(object);
+                    lo=hi=p;
+                }
+                include(lo,hi);
+            } else if (ScriptMissionObject* mission=missionRecordForHandle(std::to_string(id));
+                       mission&&Engine::instance().hasGame()) {
+                Point3F position{};
+                if (Engine::instance().game().world().getMissionObjectPosition(mission->name,position))
+                    include(position,position);
+            }
+        }
+        Point3F center{};
+        if (haveBounds) center={(min.x+max.x)*0.5f,(min.y+max.y)*0.5f,(min.z+max.z)*0.5f};
+        char result[96];
+        std::snprintf(result,sizeof(result),"%f %f %f",center.x,center.y,center.z);
+        return VMValue(result);
+    });
+    tsInstance->registerNative("WorldEditor::canPasteSelection", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        return VMValue(editor&&s_worldEditorClipboard.count(editor->name)&&
+                       !s_worldEditorClipboard[editor->name].empty()?1:0);
+    });
+    auto setMissionField=[](ScriptMissionObject& object,const std::string& field,const std::string& value) {
+        for (auto& [name,current]:object.fields)
+            if (lowerName(name)==lowerName(field)) { current=VMValue(value); return; }
+        object.fields[field]=VMValue(value);
+    };
+    tsInstance->registerNative("WorldEditor::copySelection",
+        [getListCtrl,readWorldEditorSelection,missionRecordForHandle,setMissionField](const auto& args) -> VMValue {
+            auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+            if (!editor||!Engine::instance().hasGame()) return VMValue("");
+            std::vector<WorldEditorObjectCopy> clipboard;
+            auto& world=Engine::instance().game().world();
+            Point3F centroid{};
+            for (int id:readWorldEditorSelection(editor)) {
+                ScriptMissionObject* record=missionRecordForHandle(std::to_string(id));
+                ScriptMissionObject copyRecord;
+                if (record) copyRecord=*record;
+                else {
+                    ScriptObject* source=ScriptEngine::instance().findObject(std::to_string(id).c_str());
+                    if (!source) continue;
+                    copyRecord.className=source->className;
+                    copyRecord.name=source->name;
+                    copyRecord.fields=source->fields;
+                    copyRecord.id=id;
+                }
+                if (copyRecord.className.empty()||copyRecord.name.empty()) continue;
+                auto it=std::find_if(world.objects().begin(),world.objects().end(),[&](const World::WorldObject& object) {
+                    return lowerName(object.objectName)==lowerName(copyRecord.name);
+                });
+                if (it==world.objects().end()) continue;
+                char position[96],rotation[128],scale[96];
+                std::snprintf(position,sizeof(position),"%g %g %g",it->pos.x,it->pos.y,it->pos.z);
+                std::snprintf(rotation,sizeof(rotation),"%g %g %g %g",it->rot.x,it->rot.y,it->rot.z,it->rotAngleDeg);
+                std::snprintf(scale,sizeof(scale),"%g %g %g",it->scale.x,it->scale.y,it->scale.z);
+                setMissionField(copyRecord,"position",position);
+                setMissionField(copyRecord,"rotation",rotation);
+                setMissionField(copyRecord,"scale",scale);
+                if (!it->shapeName.empty()) setMissionField(copyRecord,"shapeName",it->shapeName);
+                WorldEditorObjectCopy item;
+                item.worldObject=*it;
+                item.missionObject=std::move(copyRecord);
+                item.origin=it->pos;
+                centroid.x+=it->pos.x; centroid.y+=it->pos.y; centroid.z+=it->pos.z;
+                clipboard.push_back(std::move(item));
+            }
+            if (!clipboard.empty()) {
+                centroid.x/=clipboard.size(); centroid.y/=clipboard.size(); centroid.z/=clipboard.size();
+                for (auto& item:clipboard) {
+                    item.origin.x-=centroid.x; item.origin.y-=centroid.y; item.origin.z-=centroid.z;
+                    item.missionObject.fields["selected"]=VMValue(0);
+                }
+            }
+            s_worldEditorClipboard[editor->name]=std::move(clipboard);
+            return VMValue("");
+        });
+    auto pasteWorldEditorSelection=[getListCtrl,writeWorldEditorSelection,missionRecordForHandle,setMissionField]
+        (const auto& args,bool drop) -> VMValue {
+            auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+            if (!editor||!Engine::instance().hasGame()||!s_worldEditorClipboard.count(editor->name)) return VMValue(0);
+            const bool selectionLocked=GuiShared::field(*editor,"selectionLocked")=="1";
+            const auto clipboard=s_worldEditorClipboard[editor->name];
+            if (clipboard.empty()) return VMValue(0);
+            Point3F centroid{};
+            for (const auto& item:clipboard) {
+                centroid.x+=item.worldObject.pos.x; centroid.y+=item.worldObject.pos.y; centroid.z+=item.worldObject.pos.z;
+            }
+            centroid.x/=clipboard.size(); centroid.y/=clipboard.size(); centroid.z/=clipboard.size();
+            auto& game=Engine::instance().game();
+            auto toTorquePoint=[](const Point3F& point) { return Point3F{point.x,-point.z,point.y}; };
+            const Point3F camera=toTorquePoint(game.getFreeCamPos());
+            const Point3F cameraTarget=toTorquePoint(game.getFreeCamTarget());
+            const std::string dropType=lowerName(GuiShared::field(*editor,"dropType","screenCenter"));
+            const bool applyCameraRotation=drop&&dropType=="atcamerarot";
+            MatrixF cameraRotation;
+            if (applyCameraRotation) {
+                Point3F forward{cameraTarget.x-camera.x,cameraTarget.y-camera.y,cameraTarget.z-camera.z};
+                const float forwardLength=std::sqrt(forward.x*forward.x+forward.y*forward.y+forward.z*forward.z);
+                if (forwardLength>1e-6f) {
+                    forward.x/=forwardLength; forward.y/=forwardLength; forward.z/=forwardLength;
+                } else forward={0,1,0};
+                Point3F right{forward.y,-forward.x,0};
+                const float rightLength=std::sqrt(right.x*right.x+right.y*right.y);
+                if (rightLength>1e-6f) right.x/=rightLength,right.y/=rightLength;
+                else right={1,0,0};
+                const Point3F up{right.y*forward.z,right.z*forward.x-right.x*forward.z,
+                                 right.x*forward.y-right.y*forward.x};
+                cameraRotation.m[0][0]=right.x;   cameraRotation.m[0][1]=forward.x; cameraRotation.m[0][2]=up.x;
+                cameraRotation.m[1][0]=right.y;   cameraRotation.m[1][1]=forward.y; cameraRotation.m[1][2]=up.y;
+                cameraRotation.m[2][0]=right.z;   cameraRotation.m[2][1]=forward.z; cameraRotation.m[2][2]=up.z;
+            }
+            bool toGround=dropType=="toground";
+            Point3F target=centroid;
+            if (dropType=="atorigin") target={0,0,0};
+            else if (dropType=="atcamera"||dropType=="atcamerarot") target=camera;
+            else if (dropType=="belowcamera") target={camera.x,camera.y,camera.z-15.0f};
+            else if (dropType=="screencenter") {
+                Point3F direction{cameraTarget.x-camera.x,cameraTarget.y-camera.y,cameraTarget.z-camera.z};
+                const float length=std::sqrt(direction.x*direction.x+direction.y*direction.y+direction.z*direction.z);
+                const float projectDistance=std::max(0.0f,std::strtof(
+                    GuiShared::field(*editor,"projectDistance","2000").c_str(),nullptr));
+                if (length>1e-6f) {
+                    const float scale=projectDistance/length;
+                    const Point3F end{camera.x+direction.x*scale,camera.y+direction.y*scale,
+                                      camera.z+direction.z*scale};
+                    SimContainer::RayInfo hit;
+                    target=SimContainer::castRay(camera,end,0xFFFFFFFFu,hit)?hit.point:camera;
+                } else target=camera;
+            }
+            if (args.size()>=4) target={args[1].toFloat(),args[2].toFloat(),args[3].toFloat()};
+            else if (args.size()==2) {
+                const std::string text=args[1].toString();
+                Point3F parsed{};
+                if (std::sscanf(text.c_str(),"%f %f %f",&parsed.x,&parsed.y,&parsed.z)==3) target=parsed;
+            }
+            auto& world=game.world();
+            std::vector<int> pasted;
+            for (const auto& item:clipboard) {
+                ScriptMissionObject record=item.missionObject;
+                std::string name;
+                do { name="WorldEditorCopy"+std::to_string(++s_worldEditorCopySerial); }
+                while (ScriptEngine::instance().findObject(name.c_str())||
+                       std::any_of(ScriptEngine::instance().missionObjects().begin(),ScriptEngine::instance().missionObjects().end(),
+                           [&](const ScriptMissionObject& existing) { return lowerName(existing.name)==lowerName(name); }));
+                record.name=name;
+                Point3F origin=item.origin;
+                Point3F rotationAxis=item.worldObject.rot;
+                float rotationAngle=item.worldObject.rotAngleDeg;
+                if (applyCameraRotation) {
+                    origin=cameraRotation.transformNormal(origin);
+                    MatrixF sourceRotation;
+                    sourceRotation.setRotationAxis(rotationAxis,-Math::DEG2RAD(rotationAngle));
+                    const QuatF rotation=QuatF::fromMatrix(cameraRotation*sourceRotation);
+                    const float vectorLength=std::sqrt(rotation.x*rotation.x+rotation.y*rotation.y+rotation.z*rotation.z);
+                    if (vectorLength>1e-6f) {
+                        rotationAxis={rotation.x/vectorLength,rotation.y/vectorLength,rotation.z/vectorLength};
+                        rotationAngle=-Math::RAD2DEG(2.0f*std::acos(std::clamp(rotation.w,-1.0f,1.0f)));
+                    } else rotationAngle=0.0f;
+                }
+                Point3F position{target.x+origin.x,target.y+origin.y,target.z+origin.z};
+                if (toGround) {
+                    Point3F enginePosition=Math::torquePointToYUp(position);
+                    const float floor=world.getFloorHeight(enginePosition.x,enginePosition.y+10000.0f,enginePosition.z);
+                    if (floor>-1e8f) {
+                        enginePosition.y=floor;
+                        position={enginePosition.x,-enginePosition.z,enginePosition.y};
+                    }
+                }
+                char p[96],r[96],s[96];
+                std::snprintf(p,sizeof(p),"%g %g %g",position.x,position.y,position.z);
+                 std::snprintf(r,sizeof(r),"%g %g %g %g",rotationAxis.x,rotationAxis.y,
+                               rotationAxis.z,rotationAngle);
+                std::snprintf(s,sizeof(s),"%g %g %g",item.worldObject.scale.x,item.worldObject.scale.y,item.worldObject.scale.z);
+                setMissionField(record,"position",p);
+                setMissionField(record,"rotation",r);
+                setMissionField(record,"scale",s);
+                record.fields.erase("selected");
+                if (!world.createMissionObjectCopy(item.worldObject,record)) continue;
+                if (auto* created=missionRecordForHandle(name)) pasted.push_back(created->id);
+            }
+            if (!selectionLocked) {
+                writeWorldEditorSelection(editor,pasted);
+                for (int id:pasted)
+                    if (auto* created=missionRecordForHandle(std::to_string(id)))
+                        created->fields["selected"]=VMValue(1);
+            }
+            return VMValue((int)pasted.size());
+        };
+    tsInstance->registerNative("WorldEditor::pasteSelection", [pasteWorldEditorSelection](const auto& args) {
+        pasteWorldEditorSelection(args,false);
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::dropSelection",
+        [getListCtrl,readSceneSelection,missionRecordForHandle](const auto& args) -> VMValue {
+            auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+            if (!editor||!Engine::instance().hasGame()) return VMValue("");
+            const auto selection=readSceneSelection(editor);
+            if (selection.empty()) return VMValue("");
+            auto& game=Engine::instance().game();
+            auto& world=game.world();
+            auto toTorquePoint=[](const Point3F& point) { return Point3F{point.x,-point.z,point.y}; };
+            const Point3F camera=toTorquePoint(game.getFreeCamPos());
+            const Point3F cameraTarget=toTorquePoint(game.getFreeCamTarget());
+            const std::string dropType=lowerName(GuiShared::field(*editor,"dropType","atcentroid"));
+            Point3F centroid{};
+            VMValue centroidValue;
+            if (Engine::instance().script().ts()->callObjectMethod(editor->name,"getSelectionCentroid",{},&centroidValue))
+                std::sscanf(centroidValue.toString().c_str(),"%f %f %f",&centroid.x,&centroid.y,&centroid.z);
+            Point3F target=centroid;
+            if (dropType=="atorigin") target={0,0,0};
+            else if (dropType=="atcamera"||dropType=="atcamerarot") target=camera;
+            else if (dropType=="belowcamera") target={camera.x,camera.y,camera.z-15.0f};
+            else if (dropType=="screencenter") {
+                Point3F direction{cameraTarget.x-camera.x,cameraTarget.y-camera.y,cameraTarget.z-camera.z};
+                const float length=std::sqrt(direction.x*direction.x+direction.y*direction.y+direction.z*direction.z);
+                if (length>1e-6f) {
+                    const float distance=std::max(0.0f,std::strtof(
+                        GuiShared::field(*editor,"projectDistance","2000").c_str(),nullptr));
+                    direction={direction.x/length,direction.y/length,direction.z/length};
+                    SimContainer::RayInfo hit;
+                    const Point3F end{camera.x+direction.x*distance,camera.y+direction.y*distance,
+                                      camera.z+direction.z*distance};
+                    target=SimContainer::castRay(camera,end,0xFFFFFFFFu,hit)?hit.point:camera;
+                } else target=camera;
+            }
+            const bool rotate=dropType=="atcamerarot";
+            MatrixF cameraRotation;
+            if (rotate) {
+                Point3F forward{cameraTarget.x-camera.x,cameraTarget.y-camera.y,cameraTarget.z-camera.z};
+                const float length=std::sqrt(forward.x*forward.x+forward.y*forward.y+forward.z*forward.z);
+                if (length>1e-6f) forward={forward.x/length,forward.y/length,forward.z/length};
+                else forward={0,1,0};
+                Point3F right{forward.y,-forward.x,0};
+                const float rightLength=std::sqrt(right.x*right.x+right.y*right.y);
+                if (rightLength>1e-6f) right={right.x/rightLength,right.y/rightLength,0};
+                else right={1,0,0};
+                const Point3F up{right.y*forward.z,right.z*forward.x-right.x*forward.z,
+                                 right.x*forward.y-right.y*forward.x};
+                cameraRotation.m[0][0]=right.x; cameraRotation.m[0][1]=forward.x; cameraRotation.m[0][2]=up.x;
+                cameraRotation.m[1][0]=right.y; cameraRotation.m[1][1]=forward.y; cameraRotation.m[1][2]=up.y;
+                cameraRotation.m[2][0]=right.z; cameraRotation.m[2][1]=forward.z; cameraRotation.m[2][2]=up.z;
+            }
+            for (int id:selection) {
+                ScriptMissionObject* record=missionRecordForHandle(std::to_string(id));
+                if (!record) continue;
+                const auto it=std::find_if(world.objects().begin(),world.objects().end(),[&](const World::WorldObject& object) {
+                    return lowerName(object.objectName)==lowerName(record->name);
+                });
+                if (it==world.objects().end()) continue;
+                Point3F position=it->pos;
+                Point3F rotationAxis=it->rot;
+                float rotationAngle=it->rotAngleDeg;
+                if (rotate) {
+                    const Point3F offset{position.x-centroid.x,position.y-centroid.y,position.z-centroid.z};
+                    const Point3F rotated=cameraRotation.transformNormal(offset);
+                    position={target.x+rotated.x,target.y+rotated.y,target.z+rotated.z};
+                    MatrixF sourceRotation;
+                    sourceRotation.setRotationAxis(rotationAxis,-Math::DEG2RAD(rotationAngle));
+                    const QuatF combined=QuatF::fromMatrix(cameraRotation*sourceRotation);
+                    const float qLength=std::sqrt(combined.x*combined.x+combined.y*combined.y+combined.z*combined.z);
+                    if (qLength>1e-6f) {
+                        rotationAxis={combined.x/qLength,combined.y/qLength,combined.z/qLength};
+                        rotationAngle=-Math::RAD2DEG(2.0f*std::acos(std::clamp(combined.w,-1.0f,1.0f)));
+                    } else rotationAngle=0.0f;
+                } else if (dropType!="toground") {
+                    position={target.x+position.x-centroid.x,target.y+position.y-centroid.y,
+                              target.z+position.z-centroid.z};
+                } else {
+                    Point3F enginePosition=Math::torquePointToYUp(position);
+                    const float floor=world.getFloorHeight(enginePosition.x,enginePosition.y+10000.0f,enginePosition.z);
+                    if (floor>-1e8f&&std::isfinite(floor)) {
+                        enginePosition.y=floor;
+                        position={enginePosition.x,-enginePosition.z,enginePosition.y};
+                    }
+                }
+                char transform[160];
+                std::snprintf(transform,sizeof(transform),"%g %g %g %g %g %g %g",position.x,position.y,position.z,
+                              rotationAxis.x,rotationAxis.y,rotationAxis.z,rotationAngle);
+                world.setMissionObjectTransform(record->name,transform);
+            }
+            return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::cutSelection",
+        [getListCtrl,readWorldEditorSelection,writeWorldEditorSelection](const auto& args) -> VMValue {
+            auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+            if (!editor||!Engine::instance().hasGame()) return VMValue(0);
+            Engine::instance().script().ts()->callFunction("WorldEditor::copySelection",{VMValue(editor->name)});
+            const int copied=s_worldEditorClipboard.count(editor->name)&&!s_worldEditorClipboard[editor->name].empty()?1:0;
+            const auto selection=readWorldEditorSelection(editor);
+            int removed=0;
+            for (int id:selection) {
+                ScriptMissionObject* record=nullptr;
+                for (auto& candidate:ScriptEngine::instance().missionObjects())
+                    if (candidate.id==id) { record=&candidate; break; }
+                if (!record) continue;
+                const std::string name=record->name;
+                if (Engine::instance().game().world().deleteMissionObject(name)) ++removed;
+            }
+            writeWorldEditorSelection(editor,{});
+            return VMValue(copied?removed:0);
+        });
+    tsInstance->registerNative("WorldEditor::hideSelection", [getListCtrl,readSceneSelection](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        const bool hide=args[1].toBool();
+        for (int id:readSceneSelection(getListCtrl(args[0].toString())))
+            if (ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str())) {
+                if (auto* shape=dynamic_cast<ShapeBase*>(object->engine.get());shape&&shape->hidden!=hide) {
+                    shape->hidden=hide;
+                    shape->setMaskBits(ShapeBase::CloakMask);
+                }
+                if (Engine::instance().hasGame())
+                    Engine::instance().game().world().setMissionObjectHidden(object->name,hide);
+                object->fields["hidden"]=VMValue(hide?1:0);
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::lockSelection", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=2)
+            if (auto* editor=getListCtrl(args[0].toString())) editor->fields["selectionLocked"]=args[1].toBool()?"1":"0";
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::redirectConsole", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=2)
+            if (auto* editor=getListCtrl(args[0].toString()))
+                editor->fields["worldEditorRedirectConsole"]=std::to_string(args[1].toInt());
+        return VMValue("");
+    });
+    auto captureWorldEditorSelection = [readWorldEditorSelection,missionRecordForHandle](GuiControl* editor) {
+        WorldEditorSnapshot snapshot;
+        if (!editor||!Engine::instance().hasGame()) return snapshot;
+        auto& world=Engine::instance().game().world();
+        for (int id:readWorldEditorSelection(editor)) {
+            ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str());
+            ScriptMissionObject* mission=object?nullptr:missionRecordForHandle(std::to_string(id));
+            if (!object&&!mission) continue;
+            std::string transform;
+            const std::string name=object?object->name:mission->name;
+            if (world.getMissionObjectTransform(name,transform)) {
+                WorldEditorSnapshot::State state;
+                state.name=name;
+                state.transform=std::move(transform);
+                 state.hasScale=world.getMissionObjectScale(name,state.scale);
+                snapshot.objects.push_back(std::move(state));
+            }
+        }
+        return snapshot;
+    };
+    auto applyWorldEditorSnapshot = [](const WorldEditorSnapshot& snapshot) {
+        if (!Engine::instance().hasGame()) return;
+        auto& world=Engine::instance().game().world();
+        for (const auto& object:snapshot.objects) {
+            world.setMissionObjectTransform(object.name,object.transform);
+            if (object.hasScale) world.setMissionObjectScale(object.name,object.scale);
+        }
+    };
+    tsInstance->registerNative("WorldEditor::addUndoState", [getListCtrl,captureWorldEditorSelection](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||!Engine::instance().hasGame()) return VMValue("");
+        auto& history=s_worldEditorHistory[editor->name];
+        history.undo.push_back(captureWorldEditorSelection(editor));
+        const int limit=std::max(0,std::atoi(GuiShared::field(*editor,"undoLimit","40").c_str()));
+        if ((int)history.undo.size()>limit) history.undo.erase(history.undo.begin());
+        history.redo.clear();
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::undo", [getListCtrl,captureWorldEditorSelection,applyWorldEditorSnapshot](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||!Engine::instance().hasGame()) return VMValue("");
+        auto& history=s_worldEditorHistory[editor->name];
+        if (history.undo.empty()) return VMValue("");
+        history.redo.push_back(captureWorldEditorSelection(editor));
+        WorldEditorSnapshot snapshot=std::move(history.undo.back());
+        history.undo.pop_back();
+        applyWorldEditorSnapshot(snapshot);
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::redo", [getListCtrl,captureWorldEditorSelection,applyWorldEditorSnapshot](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||!Engine::instance().hasGame()) return VMValue("");
+        auto& history=s_worldEditorHistory[editor->name];
+        if (history.redo.empty()) return VMValue("");
+        history.undo.push_back(captureWorldEditorSelection(editor));
+        WorldEditorSnapshot snapshot=std::move(history.redo.back());
+        history.redo.pop_back();
+        applyWorldEditorSnapshot(snapshot);
+        return VMValue("");
+    });
+    tsInstance->registerNative("WorldEditor::deleteSelection", [getListCtrl,readSceneSelection,writeWorldEditorSelection](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||GuiShared::field(*editor,"selectionLocked")=="1") return VMValue("");
+        const auto selection=readSceneSelection(editor);
+        for (int id:selection)
+            if (ScriptObject* object=ScriptEngine::instance().findObject(std::to_string(id).c_str())) {
+                const std::string name=object->name;
+                if (Engine::instance().hasGame()) Engine::instance().game().world().deleteMissionObject(name);
+                ScriptEngine::instance().deleteScriptObject(name);
+            }
+        writeWorldEditorSelection(editor,{});
+        return VMValue("");
+    });
+    const std::vector<std::string> terrainEditorActions={
+        "select", "softSelect", "outlineSelect", "raiseHeight", "lowerHeight", "setHeight",
+        "setEmpty", "clearEmpty", "scaleHeight", "brushAdjustHeight", "adjustHeight",
+        "flattenHeight", "smoothHeight", "setMaterialGroup", "setModified", "clearModified"};
+    tsInstance->registerNative("TerrainEditor::attachTerrain", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor) return VMValue("");
+        ScriptObject* terrain = nullptr;
+        if (args.size() > 1) {
+            terrain = ScriptEngine::instance().findObject(args[1].toString().c_str());
+            if (!terrain) {
+                const int id = args[1].toInt();
+                for (const auto& mission : ScriptEngine::instance().missionObjects())
+                    if (mission.id == id && EngineClasses::isA(mission.className,"TerrainBlock")) {
+                        terrain = ScriptEngine::instance().findObject(mission.name.c_str());
+                        break;
+                    }
+            }
+        } else {
+            for (const auto& mission : ScriptEngine::instance().missionObjects())
+                if (EngineClasses::isA(mission.className,"TerrainBlock")) {
+                    terrain = ScriptEngine::instance().findObject(mission.name.c_str());
+                    if (terrain) break;
+                }
+        }
+        if (!terrain || !EngineClasses::isA(terrain->className,"TerrainBlock")) {
+            editor->fields.erase("terrainEditorTerrain");
+            Console::instance().printf(LogLevel::Error,
+                "TerrainEditor::attachTerrain: TerrainBlock was not found");
+            return VMValue("");
+        }
+        editor->fields["terrainEditorTerrain"] = ScriptEngine::instance().objectKey(terrain);
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::setBrushPos", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor) return VMValue("");
+        int x=0,y=0;
+        if (args.size()>=3) x=args[1].toInt(),y=args[2].toInt();
+        else {
+            const std::string value=args[1].toString();
+            if (std::sscanf(value.c_str(),"%d %d",&x,&y)!=2) return VMValue("");
+        }
+        editor->fields["terrainEditorBrushX"]=std::to_string(x);
+        editor->fields["terrainEditorBrushY"]=std::to_string(y);
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::getBrushPos", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor) return VMValue("0 0");
+        return VMValue(GuiShared::field(*editor,"terrainEditorBrushX","0")+" "+
+                       GuiShared::field(*editor,"terrainEditorBrushY","0"));
+    });
+    tsInstance->registerNative("TerrainEditor::setBrushSize", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=3)
+            if (auto* editor=getListCtrl(args[0].toString())) {
+                const int x=args[1].toInt(),y=args[2].toInt();
+                if (x<1||x>40||y<1||y>40) {
+                    Console::instance().printf(LogLevel::Error,
+                        "TerrainEditor::setBrushSize: invalid brush dimension [1-40]");
+                    return VMValue("");
+                }
+                editor->fields["terrainEditorBrushWidth"]=std::to_string(x);
+                editor->fields["terrainEditorBrushHeight"]=std::to_string(y);
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::setBrushType", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=2)
+            if (auto* editor=getListCtrl(args[0].toString())) {
+                const std::string type=lowerName(args[1].toString());
+                if (type=="box"||type=="ellipse"||type=="selection")
+                    editor->fields["terrainEditorBrushType"]=type;
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::setAction", [getListCtrl,terrainEditorActions](const auto& args) -> VMValue {
+        if (args.size()>=2)
+            if (auto* editor=getListCtrl(args[0].toString())) {
+                const std::string requested=lowerName(args[1].toString());
+                auto action=std::find_if(terrainEditorActions.begin(),terrainEditorActions.end(),
+                    [&requested](const std::string& name) { return lowerName(name)==requested; });
+                if (action!=terrainEditorActions.end()) {
+                    editor->fields["terrainEditorCurrentAction"]=*action;
+                    editor->fields["terrainEditorProcessUsesBrush"]=
+                        (*action=="outlineSelect"||*action=="adjustHeight")?"0":"1";
+                }
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::getCurrentAction", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        return VMValue(editor?GuiShared::field(*editor,"terrainEditorCurrentAction","select"):std::string());
+    });
+    tsInstance->registerNative("TerrainEditor::getNumActions", [getListCtrl,terrainEditorActions](const auto& args) -> VMValue {
+        return VMValue(getListCtrl(args.empty()?"":args[0].toString())?(int)terrainEditorActions.size():0);
+    });
+    tsInstance->registerNative("TerrainEditor::getActionName", [getListCtrl,terrainEditorActions](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        const int index=args[1].toInt();
+        return VMValue(editor&&index>=0&&index<(int)terrainEditorActions.size()?terrainEditorActions[(size_t)index]:std::string());
+    });
+    tsInstance->registerNative("TerrainEditor::processAction", [getListCtrl,terrainEditorActions](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor) return VMValue("");
+        const std::string action=lowerName(args.size()>1
+            ? args[1].toString() : GuiShared::field(*editor,"terrainEditorCurrentAction","select"));
+        if (std::none_of(terrainEditorActions.begin(),terrainEditorActions.end(),
+                         [&action](const std::string& name) { return lowerName(name)==action; }))
+            return VMValue("");
+        if (GuiShared::field(*editor,"terrainEditorTerrain").empty()) return VMValue("");
+        if (!Engine::instance().hasGame()) return VMValue("");
+        auto& world=Engine::instance().game().world();
+        TerrainBlock* terrain=world.terrain();
+        if (!terrain||!terrain->loaded||terrain->size<2||terrain->heights.size()!=(size_t)terrain->size*terrain->size)
+            return VMValue("");
+        const bool processUsesBrush=GuiShared::field(*editor,"processUsesBrush","0")=="1";
+        struct SelectionSample { int x=0,y=0; float weight=1.0f; bool primary=true; };
+        std::vector<SelectionSample> selection;
+        const int selectionCount=std::clamp(std::atoi(
+            GuiShared::field(*editor,"terrainEditorSelectionCount","0").c_str()),0,65536);
+        for (int i=0;i<selectionCount;++i) {
+            SelectionSample sample;
+            const std::string selectionField="terrainEditorSelection"+std::to_string(i);
+            const std::string encoded=GuiShared::field(*editor,selectionField.c_str());
+            int primary=1;
+            const int parsed=std::sscanf(encoded.c_str(),"%d %d %f %d",&sample.x,&sample.y,
+                                         &sample.weight,&primary);
+            if (parsed<2) continue;
+            if (parsed<3) sample.weight=1.0f;
+            sample.primary=parsed<4||primary!=0;
+            if (!std::isfinite(sample.weight)) continue;
+            sample.x=std::clamp(sample.x,0,terrain->size-1);
+            sample.y=std::clamp(sample.y,0,terrain->size-1);
+            selection.push_back(sample);
+        }
+        const bool setEmpty=action=="setempty";
+        const bool clearEmpty=action=="clearempty";
+        const bool setModified=action=="setmodified";
+        const bool clearModified=action=="clearmodified";
+        const bool setMaterialGroup=action=="setmaterialgroup";
+        const bool heightAction=action.find("raise")!=std::string::npos||action.find("lower")!=std::string::npos||
+            action.find("smooth")!=std::string::npos||action.find("flatten")!=std::string::npos||
+            action=="setheight"||action=="scaleheight";
+        if (!setModified&&!clearModified&&!setMaterialGroup&&!heightAction&&!setEmpty&&!clearEmpty) {
+            if (action!="softselect") return VMValue("");
+            const float radius=std::max(0.0f,std::strtof(
+                GuiShared::field(*editor,"softSelectRadius","0").c_str(),nullptr));
+            if (!std::isfinite(radius)||radius<=0.0f) return VMValue("");
+            if (processUsesBrush&&selection.empty()) {
+                const float cx=std::strtof(GuiShared::field(*editor,"terrainEditorBrushX","0").c_str(),nullptr);
+                const float cy=std::strtof(GuiShared::field(*editor,"terrainEditorBrushY","0").c_str(),nullptr);
+                const float rx=std::max(0.5f,std::strtof(GuiShared::field(*editor,"terrainEditorBrushWidth","1").c_str(),nullptr)*0.5f);
+                const float ry=std::max(0.5f,std::strtof(GuiShared::field(*editor,"terrainEditorBrushHeight","1").c_str(),nullptr)*0.5f);
+                const std::string brushType=lowerName(GuiShared::field(*editor,"terrainEditorBrushType","ellipse"));
+                for (int y=std::max(0,(int)std::floor(cy-ry));y<=std::min(terrain->size-1,(int)std::ceil(cy+ry));++y)
+                    for (int x=std::max(0,(int)std::floor(cx-rx));x<=std::min(terrain->size-1,(int)std::ceil(cx+rx));++x) {
+                        const float dx=(x-cx)/rx,dy=(y-cy)/ry;
+                        if (brushType!="box"&&dx*dx+dy*dy>1.0f) continue;
+                        selection.push_back({x,y,1.0f,true});
+                    }
+            }
+            if (selection.empty()) return VMValue("");
+            const float square=std::max(0.001f,terrain->squareSize);
+            std::vector<float> filter;
+            std::istringstream filterValues(GuiShared::field(*editor,"softSelectFilter",
+                "1.000000 0.833333 0.666667 0.500000 0.333333 0.166667 0.000000"));
+            float filterValue=0.0f;
+            while (filterValues>>filterValue) if (std::isfinite(filterValue)) filter.push_back(filterValue);
+            if (filter.empty()) filter={1.0f,0.0f};
+            auto weightAt=[&](float t) {
+                t=std::clamp(t,0.0f,1.0f);
+                const float where=t*(filter.size()-1);
+                const size_t index=std::min((size_t)where,filter.size()-1);
+                const size_t next=std::min(index+1,filter.size()-1);
+                return filter[index]+(filter[next]-filter[index])*(where-index);
+            };
+            const size_t originalCount=selection.size();
+            for (size_t i=0;i<originalCount;++i) if (selection[i].primary) {
+                selection[i].weight=weightAt(0.0f);
+                const int extent=(int)std::ceil(radius/square);
+                for (int y=selection[i].y-extent;y<=selection[i].y+extent;++y)
+                    for (int x=selection[i].x-extent;x<=selection[i].x+extent;++x) {
+                        if (x<0||y<0||x>=terrain->size||y>=terrain->size) continue;
+                        const float distance=std::hypot((x-selection[i].x)*square,(y-selection[i].y)*square);
+                        if (distance>radius) continue;
+                        const float weight=weightAt(distance/radius);
+                        auto found=std::find_if(selection.begin(),selection.end(),[&](const SelectionSample& s) {
+                            return s.x==x&&s.y==y;
+                        });
+                        if (found==selection.end()) selection.push_back({x,y,weight,false});
+                        else if (!found->primary&&found->weight<weight) found->weight=weight;
+                    }
+            }
+            editor->fields["terrainEditorSelectionCount"]=std::to_string(selection.size());
+            for (size_t i=0;i<selection.size();++i) {
+                char sample[96];
+                std::snprintf(sample,sizeof(sample),"%d %d %.6f %d",selection[i].x,selection[i].y,
+                              selection[i].weight,selection[i].primary?1:0);
+                editor->fields["terrainEditorSelection"+std::to_string(i)]=sample;
+            }
+            return VMValue("");
+        }
+        if (!processUsesBrush&&selection.empty()) return VMValue("");
+        float centerX=std::strtof(GuiShared::field(*editor,"terrainEditorBrushX","0").c_str(),nullptr);
+        float centerY=std::strtof(GuiShared::field(*editor,"terrainEditorBrushY","0").c_str(),nullptr);
+        const float rawWidth=std::strtof(GuiShared::field(*editor,"terrainEditorBrushWidth","1").c_str(),nullptr);
+        const float rawHeight=std::strtof(GuiShared::field(*editor,"terrainEditorBrushHeight","1").c_str(),nullptr);
+        const float amount=std::strtof(GuiShared::field(*editor,"terrainEditorActionValue","1").c_str(),nullptr);
+        if (!std::isfinite(centerX)||!std::isfinite(centerY)||!std::isfinite(rawWidth)||
+            !std::isfinite(rawHeight)||!std::isfinite(amount)) return VMValue("");
+        centerX=std::clamp(centerX,0.0f,(float)terrain->size-1.0f);
+        centerY=std::clamp(centerY,0.0f,(float)terrain->size-1.0f);
+        const std::string brush=lowerName(GuiShared::field(*editor,"terrainEditorBrushType","ellipse"));
+        TerrainEditorSnapshot before{terrain->size,terrain->heights,terrain->emptySquares,
+                                    terrain->modifiedSquares,terrain->materialGroups,
+                                    terrain->splatPixels0,terrain->splatPixels1};
+        bool changed=false;
+        if (!processUsesBrush) {
+            const size_t squareCount=(size_t)terrain->size*terrain->size;
+            if ((setEmpty||clearEmpty)&&terrain->emptySquares.size()!=squareCount)
+                terrain->emptySquares.assign(squareCount,0);
+            if ((setModified||clearModified||setMaterialGroup||heightAction)&&
+                terrain->modifiedSquares.size()!=squareCount) terrain->modifiedSquares.assign(squareCount,0);
+            if (setMaterialGroup&&terrain->materialGroups.size()!=squareCount)
+                terrain->materialGroups.assign(squareCount,0);
+            const int group=std::clamp(std::atoi(GuiShared::field(*editor,"terrainEditorMaterialGroup",
+                GuiShared::field(*editor,"materialGroup",GuiShared::field(*editor,"terrainEditorActionValue","0"))).c_str()),0,255);
+            float primaryAverage=0.0f;
+            int primaryCount=0;
+            if (action=="flattenheight") for (const SelectionSample& sample:selection)
+                if (sample.primary) {
+                    primaryAverage+=terrain->heights[(size_t)sample.y*terrain->size+sample.x];
+                    ++primaryCount;
+                }
+            if (primaryCount) primaryAverage/=primaryCount;
+            float smoothAverage=0.0f;
+            if (action=="smoothheight") {
+                for (const SelectionSample& sample:selection)
+                    smoothAverage+=terrain->heights[(size_t)sample.y*terrain->size+sample.x];
+                smoothAverage/=selection.size();
+            }
+            const float smoothFactor=std::clamp(std::strtof(
+                GuiShared::field(*editor,"terrainEditorSmoothFactor",
+                    GuiShared::field(*editor,"smoothFactor",GuiShared::field(*editor,"terrainEditorActionValue","1"))).c_str(),nullptr),
+                0.0f,1.0f);
+            for (const SelectionSample& sample:selection) {
+                const size_t index=(size_t)sample.y*terrain->size+sample.x;
+                if (setEmpty||clearEmpty) {
+                    const uint8_t value=setEmpty?1:0;
+                    if (terrain->emptySquares[index]!=value) {
+                        terrain->emptySquares[index]=value;
+                        terrain->modifiedSquares[index]=1;
+                        changed=true;
+                    }
+                } else if (setModified||clearModified) {
+                    const uint8_t value=setModified?1:0;
+                    if (terrain->modifiedSquares[index]!=value) {
+                        terrain->modifiedSquares[index]=value;
+                        changed=true;
+                    }
+                } else if (setMaterialGroup) {
+                    if (terrain->materialGroups[index]!=(uint8_t)group||!terrain->modifiedSquares[index]) {
+                        terrain->materialGroups[index]=(uint8_t)group;
+                        terrain->modifiedSquares[index]=1;
+                        changed=true;
+                    }
+                } else {
+                    float& height=terrain->heights[index];
+                    const float old=height;
+                    if (action=="raiseheight") height+=amount*sample.weight;
+                    else if (action=="lowerheight") height-=amount*sample.weight;
+                    else if (action=="setheight") height=std::strtof(
+                        GuiShared::field(*editor,"terrainEditorSetHeightValue",
+                            GuiShared::field(*editor,"setHeightVal",GuiShared::field(*editor,"terrainEditorActionValue","1"))).c_str(),nullptr);
+                    else if (action=="scaleheight") height*=std::strtof(
+                        GuiShared::field(*editor,"terrainEditorScaleValue",
+                            GuiShared::field(*editor,"scaleVal",GuiShared::field(*editor,"terrainEditorActionValue","1"))).c_str(),nullptr);
+                    else if (action=="flattenheight"&&primaryCount)
+                        height=sample.primary?primaryAverage:height+(primaryAverage-height)*sample.weight;
+                    else if (action=="smoothheight") height+=(smoothAverage-height)*smoothFactor*sample.weight;
+                    height=std::clamp(height,0.0f,2047.0f);
+                    if (height!=old) {
+                        terrain->modifiedSquares[index]=1;
+                        changed=true;
+                    }
+                }
+            }
+            if (!changed) return VMValue("");
+            auto& history=s_terrainEditorHistory[lowerName(editor->name)];
+            history.undo.push_back(std::move(before));
+            const int undoLimit=std::clamp(std::atoi(GuiShared::field(*editor,"undoLimit","40").c_str()),1,256);
+            if ((int)history.undo.size()>undoLimit) history.undo.erase(history.undo.begin());
+            history.redo.clear();
+            for (auto& mesh:terrain->meshes) mesh.destroy();
+            terrain->meshes.clear();
+            terrain->lightmap.destroy();
+            terrain->lightmapNdotL.clear();
+            terrain->lightmapSize=0;
+            terrain->generateMesh();
+            editor->fields["terrainEditorModified"]="1";
+            editor->fields["terrainEditorModifiedSquareCount"]=std::to_string(
+                std::count(terrain->modifiedSquares.begin(),terrain->modifiedSquares.end(),uint8_t(1)));
+            const int processed=std::max(0,std::atoi(GuiShared::field(*editor,"terrainEditorProcessedActions").c_str()));
+            editor->fields["terrainEditorProcessedActions"]=std::to_string(processed+1);
+            return VMValue("");
+        }
+        if (setEmpty||clearEmpty) {
+            const size_t squares=(size_t)terrain->size*terrain->size;
+            if (terrain->emptySquares.size()!=squares) terrain->emptySquares.assign(squares,0);
+            if (terrain->modifiedSquares.size()!=squares) terrain->modifiedSquares.assign(squares,0);
+            const float rx=std::clamp(rawWidth,1.0f,(float)terrain->size*2.0f)*0.5f;
+            const float ry=std::clamp(rawHeight,1.0f,(float)terrain->size*2.0f)*0.5f;
+            for (int y=std::max(0,(int)std::floor(centerY-ry));
+                 y<=std::min(terrain->size-1,(int)std::ceil(centerY+ry));++y)
+                for (int x=std::max(0,(int)std::floor(centerX-rx));
+                     x<=std::min(terrain->size-1,(int)std::ceil(centerX+rx));++x) {
+                    const float dx=(x-centerX)/rx,dy=(y-centerY)/ry;
+                    if (brush!="box"&&dx*dx+dy*dy>1.0f) continue;
+                    const size_t index=(size_t)y*terrain->size+x;
+                    const uint8_t value=setEmpty?1:0;
+                    if (terrain->emptySquares[index]!=value) {
+                        terrain->emptySquares[index]=value;
+                        terrain->modifiedSquares[index]=1;
+                        changed=true;
+                    }
+                }
+        } else if (setModified||clearModified||setMaterialGroup) {
+            const size_t squares=(size_t)terrain->size*terrain->size;
+            if (terrain->modifiedSquares.size()!=squares) terrain->modifiedSquares.assign(squares,0);
+            if (setMaterialGroup&&terrain->materialGroups.size()!=squares) terrain->materialGroups.assign(squares,0);
+            int group=std::clamp(std::atoi(GuiShared::field(*editor,"terrainEditorMaterialGroup",
+                GuiShared::field(*editor,"materialGroup",GuiShared::field(*editor,"terrainEditorActionValue","0"))).c_str()),0,255);
+            if (setMaterialGroup) {
+                int layer=std::atoi(GuiShared::field(*editor,"terrainEditorMaterialIndex","-1").c_str());
+                if (layer<0) {
+                    const std::string wanted=lowerName(GuiShared::field(*editor,"terrainEditorLoneBaseMaterial"));
+                    for (size_t i=0;i<terrain->textureNames.size();++i)
+                        if (lowerName(terrain->textureNames[i])==wanted) { layer=(int)i; break; }
+                }
+                if (layer<0||layer>=(int)terrain->textureNames.size()) return VMValue("");
+                group=layer;
+                changed=TerrainRegisters::paintMaterialBrush(terrain->splatPixels0,terrain->splatPixels1,
+                    terrain->size,layer,centerX,centerY,rawWidth,rawHeight,amount,brush,false);
+                if (changed) {
+                    terrain->splatMap.loadRaw(terrain->splatPixels0.data(),terrain->size,terrain->size,4);
+                    if (terrain->splatPixels1.size()==squares*4)
+                        terrain->splatMap2.loadRaw(terrain->splatPixels1.data(),terrain->size,terrain->size,4);
+                }
+            }
+            const float rx=std::clamp(rawWidth,1.0f,(float)terrain->size*2.0f)*0.5f;
+            const float ry=std::clamp(rawHeight,1.0f,(float)terrain->size*2.0f)*0.5f;
+            for (int y=std::max(0,(int)std::floor(centerY-ry));
+                 y<=std::min(terrain->size-1,(int)std::ceil(centerY+ry));++y)
+                for (int x=std::max(0,(int)std::floor(centerX-rx));
+                     x<=std::min(terrain->size-1,(int)std::ceil(centerX+rx));++x) {
+                    const float dx=(x-centerX)/rx,dy=(y-centerY)/ry;
+                    if (brush!="box"&&dx*dx+dy*dy>1.0f) continue;
+                    const size_t index=(size_t)y*terrain->size+x;
+                    if (setMaterialGroup) {
+                        if (terrain->materialGroups[index]!=(uint8_t)group||!terrain->modifiedSquares[index]) {
+                            terrain->materialGroups[index]=(uint8_t)group;
+                            terrain->modifiedSquares[index]=1;
+                            changed=true;
+                        }
+                    } else {
+                        const uint8_t value=setModified?1:0;
+                        if (terrain->modifiedSquares[index]!=value) {
+                            terrain->modifiedSquares[index]=value;
+                            changed=true;
+                        }
+                    }
+                }
+        } else {
+            changed=TerrainRegisters::applyHeightBrush(terrain->heights,terrain->size,action,centerX,centerY,
+                                                        rawWidth,rawHeight,amount,brush);
+            if (changed) {
+                if (terrain->modifiedSquares.size()!=(size_t)terrain->size*terrain->size)
+                    terrain->modifiedSquares.assign((size_t)terrain->size*terrain->size,0);
+                std::fill(terrain->modifiedSquares.begin(),terrain->modifiedSquares.end(),1);
+            }
+        }
+        if (!changed) return VMValue("");
+        auto& history=s_terrainEditorHistory[lowerName(editor->name)];
+        history.undo.push_back(std::move(before));
+        const int undoLimit=std::clamp(std::atoi(GuiShared::field(*editor,"undoLimit","40").c_str()),1,256);
+        if ((int)history.undo.size()>undoLimit) history.undo.erase(history.undo.begin());
+        history.redo.clear();
+        for (auto& mesh:terrain->meshes) mesh.destroy();
+        terrain->meshes.clear();
+        terrain->lightmap.destroy();
+        terrain->lightmapNdotL.clear();
+        terrain->lightmapSize=0;
+        terrain->generateMesh();
+        editor->fields["terrainEditorModified"]="1";
+        const int processed=std::max(0,std::atoi(GuiShared::field(*editor,"terrainEditorProcessedActions").c_str()));
+        editor->fields["terrainEditorProcessedActions"]=std::to_string(processed+1);
+        return VMValue("");
+    });
+    auto applyTerrainEditorHistory=[getListCtrl](const auto& args,bool redo) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor) return VMValue("");
+        auto& history=s_terrainEditorHistory[lowerName(editor->name)];
+        auto& source=redo?history.redo:history.undo;
+        auto& destination=redo?history.undo:history.redo;
+        if (source.empty()) return VMValue("");
+        if (!Engine::instance().hasGame()) return VMValue("");
+        TerrainBlock* terrain=Engine::instance().game().world().terrain();
+        if (!terrain||!terrain->loaded) return VMValue("");
+        const TerrainEditorSnapshot& latest=source.back();
+        if (terrain->size!=latest.size||latest.heights.size()!=(size_t)latest.size*latest.size)
+            return VMValue("");
+        destination.push_back({terrain->size,terrain->heights,terrain->emptySquares,
+                               terrain->modifiedSquares,terrain->materialGroups,
+                               terrain->splatPixels0,terrain->splatPixels1});
+        TerrainEditorSnapshot snapshot=std::move(source.back());
+        source.pop_back();
+        terrain->heights=std::move(snapshot.heights);
+        terrain->emptySquares=std::move(snapshot.emptySquares);
+        terrain->modifiedSquares=std::move(snapshot.modifiedSquares);
+        terrain->materialGroups=std::move(snapshot.materialGroups);
+        terrain->splatPixels0=std::move(snapshot.splatPixels0);
+        terrain->splatPixels1=std::move(snapshot.splatPixels1);
+        if (terrain->splatPixels0.size()==(size_t)terrain->size*terrain->size*4)
+            terrain->splatMap.loadRaw(terrain->splatPixels0.data(),terrain->size,terrain->size,4);
+        else terrain->splatMap.destroy();
+        if (terrain->splatPixels1.size()==(size_t)terrain->size*terrain->size*4)
+            terrain->splatMap2.loadRaw(terrain->splatPixels1.data(),terrain->size,terrain->size,4);
+        else terrain->splatMap2.destroy();
+        for (auto& mesh:terrain->meshes) mesh.destroy();
+        terrain->meshes.clear();
+        terrain->lightmap.destroy();
+        terrain->lightmapNdotL.clear();
+        terrain->lightmapSize=0;
+        terrain->generateMesh();
+        editor->fields["terrainEditorModified"]="1";
+        return VMValue("");
+    };
+    tsInstance->registerNative("TerrainEditor::undo", [applyTerrainEditorHistory](const auto& args) {
+        return applyTerrainEditorHistory(args,false);
+    });
+    tsInstance->registerNative("TerrainEditor::redo", [applyTerrainEditorHistory](const auto& args) {
+        return applyTerrainEditorHistory(args,true);
+    });
+    tsInstance->registerNative("TerrainEditor::mirrorTerrain", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||args.size()<2||GuiShared::field(*editor,"terrainEditorTerrain").empty()) return VMValue("");
+        if (!Engine::instance().hasGame()) return VMValue("");
+        TerrainBlock* terrain=Engine::instance().game().world().terrain();
+        if (!terrain||!terrain->loaded) return VMValue("");
+        TerrainEditorSnapshot before{terrain->size,terrain->heights,terrain->emptySquares,
+                                    terrain->modifiedSquares,terrain->materialGroups,
+                                    terrain->splatPixels0,terrain->splatPixels1};
+        if (!TerrainRegisters::mirrorTerrainOctant(terrain->heights,terrain->emptySquares,
+                terrain->splatPixels0,terrain->splatPixels1,terrain->size,args[1].toInt(),
+                &terrain->modifiedSquares,&terrain->materialGroups)) return VMValue("");
+        auto& history=s_terrainEditorHistory[lowerName(editor->name)];
+        history.undo.push_back(std::move(before));
+        const int limit=std::clamp(std::atoi(GuiShared::field(*editor,"undoLimit","40").c_str()),1,256);
+        if ((int)history.undo.size()>limit) history.undo.erase(history.undo.begin());
+        history.redo.clear();
+        for (auto& mesh:terrain->meshes) mesh.destroy();
+        terrain->meshes.clear();
+        if (terrain->splatPixels0.size()==(size_t)terrain->size*terrain->size*4)
+            terrain->splatMap.loadRaw(terrain->splatPixels0.data(),terrain->size,terrain->size,4);
+        if (terrain->splatPixels1.size()==(size_t)terrain->size*terrain->size*4)
+            terrain->splatMap2.loadRaw(terrain->splatPixels1.data(),terrain->size,terrain->size,4);
+        terrain->lightmap.destroy();
+        terrain->lightmapNdotL.clear();
+        terrain->lightmapSize=0;
+        terrain->generateMesh();
+        editor->fields["terrainEditorModified"]="1";
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::resetSelWeights", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=2)
+            if (auto* editor=getListCtrl(args[0].toString())) {
+                const bool reset=args[1].toBool();
+                editor->fields["terrainEditorSelectionWeightsReset"]=reset?"1":"0";
+                if (reset) {
+                    editor->fields["terrainEditorSelectionWeightCount"]="0";
+                    for (auto it=editor->fields.begin();it!=editor->fields.end();) {
+                        if (it->first.rfind("terrainEditorSelectionWeight",0)==0&&
+                            it->first!="terrainEditorSelectionWeightCount"&&
+                            it->first!="terrainEditorSelectionWeightsReset") it=editor->fields.erase(it);
+                        else ++it;
+                    }
+                }
+            }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::clearSelection", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            editor->fields["terrainEditorSelectionCount"]="0";
+            for (auto it=editor->fields.begin();it!=editor->fields.end();) {
+                if (it->first.rfind("terrainEditorSelection",0)==0&&it->first!="terrainEditorSelectionCount")
+                    it=editor->fields.erase(it);
+                else ++it;
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::clearModifiedFlags", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            if (Engine::instance().hasGame()) if (TerrainBlock* terrain=Engine::instance().game().world().terrain())
+                terrain->modifiedSquares.assign((size_t)terrain->size*terrain->size,0);
+            editor->fields["terrainEditorModified"]="0";
+            editor->fields["terrainEditorModifiedSquareCount"]="0";
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::getNumTextures", [getListCtrl](const auto& args) -> VMValue {
+        auto* editor=getListCtrl(args.empty()?"":args[0].toString());
+        if (!editor||GuiShared::field(*editor,"terrainEditorTerrain").empty()) return VMValue(0);
+        if (!Engine::instance().hasGame()) return VMValue(0);
+        const auto* terrain=Engine::instance().game().world().terrain();
+        if (!terrain) return VMValue(0);
+        return VMValue((int)std::count_if(terrain->textureNames.begin(),terrain->textureNames.end(),
+            [](const std::string& name) { return !name.empty(); }));
+    });
+    tsInstance->registerNative("TerrainEditor::getTextureName", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* editor=getListCtrl(args[0].toString());
+        if (!editor||GuiShared::field(*editor,"terrainEditorTerrain").empty()) return VMValue("");
+        if (!Engine::instance().hasGame()) return VMValue("");
+        const auto* terrain=Engine::instance().game().world().terrain();
+        if (!terrain) return VMValue("");
+        int index=args[1].toInt();
+        for (const auto& name:terrain->textureNames) {
+            if (name.empty()) continue;
+            if (index--==0) return VMValue("terrain/"+name);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::markEmptySquares", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            if (!Engine::instance().hasGame()) return VMValue("");
+            auto* terrain=Engine::instance().game().world().terrain();
+            int count=0;
+            if (terrain&&terrain->loaded&&terrain->size>1&&
+                terrain->heights.size()==(size_t)terrain->size*terrain->size) {
+                const size_t squareCount=(size_t)terrain->size*terrain->size;
+                terrain->emptySquares.assign(squareCount,0);
+                auto& world=Engine::instance().game().world();
+                std::vector<std::pair<const DTSShape*,MatrixF>> interiorFrames;
+                for (const auto& interior:world.objects())
+                    if (interior.shape&&interior.shape->isInterior&&!interior.shape->interiorBSP.empty())
+                        interiorFrames.emplace_back(interior.shape,world.objectRenderModel(interior).inverse());
+                for (int y=0;y<terrain->size;++y) for (int x=0;x<terrain->size;++x) {
+                    const size_t index=(size_t)y*terrain->size+x;
+                    bool insideInterior=false;
+                    for (const auto& [shape,inverse]:interiorFrames) {
+                        for (int corner=0;corner<4&&!insideInterior;++corner) {
+                            const float gx=(float)x+(corner&1);
+                            const float gy=(float)y+((corner>>1)&1);
+                            const float wx=terrain->worldOffset.x+gx*terrain->squareSize;
+                            const float wz=terrain->worldOffset.z-gy*terrain->squareSize;
+                            const Point3F renderPoint{wx,terrain->sampleHeight(wx,wz),wz};
+                            insideInterior=shape->interiorZoneForPoint(inverse.transform(renderPoint))>=0;
+                        }
+                        if (insideInterior) break;
+                    }
+                    if (insideInterior) {
+                        terrain->emptySquares[index]=1;
+                        ++count;
+                    }
+                }
+                for (auto& mesh:terrain->meshes) mesh.destroy();
+                terrain->meshes.clear();
+                terrain->generateMesh();
+            }
+            editor->fields["terrainEditorEmptySquareCount"]=std::to_string(count);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::buildMaterialMap", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            if (!Engine::instance().hasGame()) return VMValue("");
+            auto* terrain=Engine::instance().game().world().terrain();
+            if (!terrain||!terrain->buildMaterialMap()) return VMValue("");
+            const int count=terrain?(int)std::count_if(terrain->textureNames.begin(),terrain->textureNames.end(),
+                [](const std::string& name) { return !name.empty(); }):0;
+            editor->fields["terrainEditorMaterialMapCount"]=std::to_string(count);
+            editor->fields["terrainEditorMaterialMapBuilt"]="1";
+            if (terrain&&!terrain->splatPixels0.empty()) {
+                const size_t pixels=(size_t)terrain->size*terrain->size;
+                for (int layer=0;layer<count;++layer) {
+                    uint64_t total=0;
+                    for (size_t i=0;i<pixels;++i) {
+                        const auto& map=layer<4?terrain->splatPixels0:terrain->splatPixels1;
+                        const size_t offset=i*4+(layer<4?layer:layer-4);
+                        if (offset<map.size()) total+=map[offset];
+                    }
+                    const double coverage=pixels?static_cast<double>(total)/(255.0*pixels):0.0;
+                    editor->fields["terrainEditorMaterialCoverage"+std::to_string(layer)]=std::to_string(coverage);
+                }
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::setLoneBaseMaterial", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=2)
+            if (auto* editor=getListCtrl(args[0].toString()))
+                editor->fields["terrainEditorLoneBaseMaterial"]=args[1].toString();
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::pushBaseMaterialInfo", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            const int index=std::max(0,std::atoi(GuiShared::field(*editor,"terrainEditorBaseMaterialStackCount").c_str()));
+            editor->fields["terrainEditorBaseMaterialStack"+std::to_string(index)]=
+                GuiShared::field(*editor,"terrainEditorLoneBaseMaterial");
+            editor->fields["terrainEditorBaseMaterialStackCount"]=std::to_string(index+1);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TerrainEditor::popBaseMaterialInfo", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
+            const int count=std::max(0,std::atoi(GuiShared::field(*editor,"terrainEditorBaseMaterialStackCount").c_str()));
+            if (count>0) {
+                const std::string key="terrainEditorBaseMaterialStack"+std::to_string(count-1);
+                editor->fields["terrainEditorLoneBaseMaterial"]=GuiShared::field(*editor,key.c_str());
+                editor->fields.erase(key);
+                editor->fields["terrainEditorBaseMaterialStackCount"]=std::to_string(count-1);
+            } else Console::instance().printf(LogLevel::Warn,
+                "TerrainEditor::popBaseMaterialInfo: material stack is empty");
+        }
+        return VMValue("");
+    });
+    auto terraformerKey=[](const std::vector<VMValue>& args) {
+        if (args.empty()) return std::string("default");
+        const std::string handle=args[0].toString();
+        if (ScriptObject* object=ScriptEngine::instance().findObject(handle.c_str()))
+            return lowerName(object->name.empty()?handle:object->name);
+        return lowerName(handle);
+    };
+    tsInstance->registerNative("Terraformer::setTerrainInfo", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue("");
+        const int blockSize=args[1].toInt(),tileSize=args[2].toInt();
+        const float minHeight=args[3].toFloat(),heightRange=args[4].toFloat(),water=args[5].toFloat();
+        s_terraformerStates[terraformerKey(args)].context.setInfo(
+            blockSize,tileSize,minHeight,heightRange,water);
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::setShift", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()>=3) {
+            auto& state=s_terraformerStates[terraformerKey(args)].context;
+            state.shiftX=static_cast<float>(args[1].toInt());
+            state.shiftY=static_cast<float>(args[2].toInt());
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::setCameraPosition", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()>=3) {
+            const float x=args[1].toFloat(),y=args[2].toFloat();
+            const float z=args.size()>=4?args[3].toFloat():0.0f;
+            if (std::isfinite(x)&&std::isfinite(y)&&std::isfinite(z)) {
+                auto& state=s_terraformerStates[terraformerKey(args)].context;
+                state.cameraX=x; state.cameraY=y; state.cameraZ=z;
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::getCameraPosition", [terraformerKey](const auto& args) -> VMValue {
+        const auto& state=s_terraformerStates[terraformerKey(args)].context;
+        char value[96];
+        std::snprintf(value,sizeof(value),"%f %f %f",state.cameraX,state.cameraY,state.cameraZ);
+        return VMValue(value);
+    });
+    tsInstance->registerNative("Terraformer::clearRegister", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()>=2) {
+            s_terraformerStates[terraformerKey(args)].context.clear(args[1].toString());
+        }
+        return VMValue("");
+    });
+    auto parseTerrainArray=[](std::string text) {
+        for (char& c:text) if (c==','||c=='['||c==']'||c=='('||c==')') c=' ';
+        std::istringstream stream(text);
+        std::vector<float> values;
+        float value=0.0f;
+        while (stream>>value) {
+            if (!std::isfinite(value)||values.size()>=961) return std::vector<float>{};
+            values.push_back(value);
+        }
+        return values;
+    };
+    tsInstance->registerNative("Terraformer::fBm", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue("");
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        context.fillFBm(args[1].toString(),(float)args[2].toInt(),args[3].toFloat(),
+                        TerrainRegisters::octavesFromDetail(args[4].toString()),(uint32_t)args[5].toInt());
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::rigidMultiFractal", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue("");
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        context.fillRigid(args[1].toString(),(float)args[2].toInt(),args[3].toFloat(),
+                          TerrainRegisters::octavesFromDetail(args[4].toString()),(uint32_t)args[5].toInt());
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::canyon", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        return VMValue(context.fillCanyon(args[1].toString(),args[2].toInt(),args[3].toFloat(),
+                                          (uint32_t)args[4].toInt())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::scale", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.scale(
+            args[1].toString(),args[2].toString(),args[3].toFloat(),args[4].toFloat())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::blend", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue(0);
+        const std::string op=lowerName(args[5].toString());
+        int operation=0;
+        if (op=="subtract") operation=1;
+        else if (op=="max") operation=2;
+        else if (op=="min") operation=3;
+        else if (op=="multiply") operation=4;
+        else if (op!="add") return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.blend(
+            args[1].toString(),args[2].toString(),args[3].toString(),args[4].toFloat(),operation)?1:0);
+    });
+    tsInstance->registerNative("Terraformer::smooth", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.smooth(
+            args[1].toString(),args[2].toString(),args[3].toFloat(),args[4].toInt())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::smoothRidges", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.smoothRidges(
+            args[1].toString(),args[2].toString(),args[3].toFloat(),args[4].toInt())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::smoothWater", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.smoothWater(
+            args[1].toString(),args[2].toString(),args[3].toFloat(),args[4].toInt())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::filter", [terraformerKey,parseTerrainArray](const auto& args) -> VMValue {
+        if (args.size()<4) return VMValue(0);
+        const auto kernel=parseTerrainArray(args[3].toString());
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.filter(
+            args[1].toString(),args[2].toString(),kernel)?1:0);
+    });
+    tsInstance->registerNative("Terraformer::sinus", [terraformerKey,parseTerrainArray](const auto& args) -> VMValue {
+        if (args.size()<4) return VMValue("");
+        const auto params=parseTerrainArray(args[2].toString());
+        s_terraformerStates[terraformerKey(args)].context.fillSinus(
+            args[1].toString(),params,(uint32_t)args[3].toInt());
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::maskFBm", [terraformerKey,parseTerrainArray](const auto& args) -> VMValue {
+        if (args.size()<8) return VMValue("");
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const std::string dst=args[1].toString();
+        const auto filters=parseTerrainArray(args[5].toString());
+        if (!context.fillFBm(dst,args[2].toInt(),args[3].toFloat(),3,(uint32_t)args[4].toInt()))
+            return VMValue("");
+        if (!context.scale(dst,dst,0.0f,1.0f)) return VMValue("");
+        if (auto* out=context.find(dst))
+            for (float& value:out->samples) value=TerrainRegisters::Context::sampleFilter(filters,value);
+        if (args[6].toBool()) {
+            const auto* distortion=context.find(args[7].toString());
+            auto* out=context.find(dst);
+            if (distortion&&out) for (size_t i=0;i<out->samples.size();++i)
+                out->samples[i]*=distortion->samples[i];
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::erodeThermal", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.erodeThermal(
+            args[1].toString(),args[2].toString(),args[3].toFloat(),args[4].toFloat(),args[5].toInt())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::erodeHydraulic", [terraformerKey,parseTerrainArray](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        const auto filters=parseTerrainArray(args[4].toString());
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.erodeHydraulic(
+            args[1].toString(),args[2].toString(),args[3].toInt(),filters)?1:0);
+    });
+    tsInstance->registerNative("Terraformer::maskHeight", [terraformerKey,parseTerrainArray](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue(0);
+        const auto limits=parseTerrainArray(args[3].toString());
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const bool result=context.maskHeight(args[1].toString(),args[2].toString(),limits);
+        if (result&&args[4].toBool()) {
+            const auto* distortion=context.find(args[5].toString());
+            auto* out=context.find(args[2].toString());
+            if (distortion&&out) for (size_t i=0;i<out->samples.size();++i)
+                out->samples[i]*=distortion->samples[i];
+        }
+        return VMValue(result?1:0);
+    });
+    tsInstance->registerNative("Terraformer::maskSlope", [terraformerKey,parseTerrainArray](const auto& args) -> VMValue {
+        if (args.size()<6) return VMValue(0);
+        const auto limits=parseTerrainArray(args[3].toString());
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const bool result=context.maskSlope(args[1].toString(),args[2].toString(),limits);
+        if (result&&args[4].toBool()) {
+            const auto* distortion=context.find(args[5].toString());
+            auto* out=context.find(args[2].toString());
+            if (distortion&&out) for (size_t i=0;i<out->samples.size();++i)
+                out->samples[i]*=distortion->samples[i];
+        }
+        return VMValue(result?1:0);
+    });
+    tsInstance->registerNative("Terraformer::maskWater", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const bool result=context.maskWater(args[1].toString(),args[2].toString());
+        if (result&&args[3].toBool()) {
+            const auto* distortion=context.find(args[4].toString());
+            auto* out=context.find(args[2].toString());
+            if (distortion&&out) for (size_t i=0;i<out->samples.size();++i)
+                out->samples[i]*=distortion->samples[i];
+        }
+        return VMValue(result?1:0);
+    });
+    tsInstance->registerNative("Terraformer::mergeMasks", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(0);
+        std::string sourceArray=args[1].toString();
+        for (char& c:sourceArray) if (c==','||c=='['||c==']'||c=='('||c==')') c=' ';
+        std::istringstream stream(sourceArray);
+        std::vector<std::string> sources;
+        for (std::string name;stream>>name;) sources.push_back(std::move(name));
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.mergeMasks(
+            sources,args[2].toString())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::turbulence", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<5) return VMValue(0);
+        return VMValue(s_terraformerStates[terraformerKey(args)].context.turbulence(
+            args[1].toString(),args[2].toString(),args[3].toFloat(),args[4].toFloat())?1:0);
+    });
+    tsInstance->registerNative("Terraformer::terrainData", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(0);
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        TerrainBlock* terrain=Engine::instance().game().world().terrain();
+        if (!terrain||!terrain->loaded||terrain->heights.empty()) return VMValue(0);
+        if (context.width!=terrain->size||context.height!=terrain->size) {
+            if (!context.setInfo(terrain->size,context.tileSize,context.minHeight,context.heightRange,context.waterPercent))
+                return VMValue(0);
+        }
+        auto& grid=context.ensure(args[1].toString());
+        for (size_t i=0;i<grid.samples.size();++i)
+            grid.samples[i]=(terrain->heights[i]-context.minHeight)/context.heightRange;
+        for (size_t layer=0;layer<context.materialSources.size();++layer) {
+            auto& material=context.ensure(context.materialSources[layer]);
+            for (size_t i=0;i<material.samples.size();++i) {
+                const auto& pixels=layer<4?terrain->splatPixels0:terrain->splatPixels1;
+                const size_t pixelOffset=i*4+(layer<4?layer:layer-4);
+                material.samples[i]=pixelOffset<pixels.size()?pixels[pixelOffset]/255.0f:0.0f;
+            }
+        }
+        return VMValue(1);
+    });
+    tsInstance->registerNative("Terraformer::terrainFile", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(0);
+        auto bytes=Engine::instance().fs().read(args[2].toString().c_str());
+        if (bytes.empty()) return VMValue(0);
+        TerrainBlock source;
+        source.collisionOnly=true;
+        if (!source.load(bytes.data(),bytes.size(),false)) return VMValue(0);
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        if (!context.setInfo(source.size,context.tileSize,context.minHeight,context.heightRange,context.waterPercent))
+            return VMValue(0);
+        auto& grid=context.ensure(args[1].toString());
+        for (size_t i=0;i<grid.samples.size();++i)
+            grid.samples[i]=(source.heights[i]-context.minHeight)/context.heightRange;
+        return VMValue(1);
+    });
+    tsInstance->registerNative("Terraformer::setTerrain", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(0);
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const TerrainRegisters::Grid* grid=context.find(args[1].toString());
+        TerrainBlock* terrain=Engine::instance().game().world().terrain();
+        if (!grid||!terrain||grid->width!=terrain->size||grid->height!=terrain->size||
+            terrain->heights.size()!=grid->samples.size()) return VMValue(0);
+        for (size_t i=0;i<grid->samples.size();++i)
+            terrain->heights[i]=context.minHeight+grid->samples[i]*context.heightRange;
+        terrain->textureNames=context.materialNames;
+        const size_t pixelCount=(size_t)terrain->size*terrain->size;
+        terrain->splatPixels0.assign(pixelCount*4,0);
+        terrain->splatPixels1.assign(pixelCount*4,0);
+        std::vector<const TerrainRegisters::Grid*> materialGrids;
+        for (const auto& name:context.materialSources) materialGrids.push_back(context.find(name));
+        for (size_t i=0;i<pixelCount;++i) {
+            uint32_t total=0;
+            std::array<uint8_t,6> weights{};
+            for (size_t layer=0;layer<materialGrids.size();++layer) {
+                const float value=std::clamp(materialGrids[layer]->samples[i],0.0f,1.0f);
+                weights[layer]=(uint8_t)std::lround(value*255.0f);
+                total+=weights[layer];
+            }
+            if (!materialGrids.empty()&&total==0) weights[0]=255,total=255;
+            if (materialGrids.empty()) terrain->splatPixels0[i*4]=255;
+            for (size_t layer=0;layer<materialGrids.size();++layer) {
+                const uint8_t value=total?static_cast<uint8_t>((uint32_t)weights[layer]*255u/total):0;
+                if (layer<4) terrain->splatPixels0[i*4+layer]=value;
+                else terrain->splatPixels1[i*4+layer-4]=value;
+            }
+        }
+        terrain->loadMaterialTextures();
+        terrain->splatMap.loadRaw(terrain->splatPixels0.data(),terrain->size,terrain->size,4);
+        if (materialGrids.size()>4)
+            terrain->splatMap2.loadRaw(terrain->splatPixels1.data(),terrain->size,terrain->size,4);
+        for (auto& mesh:terrain->meshes) mesh.destroy();
+        terrain->meshes.clear();
+        terrain->lightmap.destroy();
+        terrain->lightmapNdotL.clear();
+        terrain->lightmapSize=0;
+        terrain->generateMesh();
+        return VMValue(1);
+    });
+    tsInstance->registerNative("TerrainBlock::save", [](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(0);
+        auto& world=Engine::instance().game().world();
+        TerrainBlock* terrain=world.terrain();
+        if (!terrain) return VMValue(0);
+        bool validReceiver=false;
+        const int receiverId=args[0].toInt();
+        if (ScriptObject* object=ScriptEngine::instance().findObject(args[0].toString().c_str()))
+            validReceiver=EngineClasses::isA(object->className,"TerrainBlock");
+        for (const auto& object:ScriptEngine::instance().missionObjects())
+            if ((lowerName(object.name)==lowerName(args[0].toString())||object.id==receiverId)&&
+                lowerName(object.className)=="terrainblock") { validReceiver=true; break; }
+        if (!validReceiver&&lowerName(args[0].toString())!="terrain") return VMValue(0);
+        return VMValue(terrain->saveToFile(args[1].toString())?1:0);
+    });
+    tsInstance->registerNative("Shockwave::setInitialState", [](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        Point3F position{},normal{};
+        if (!parseVector(args[1],position)||!parseVector(args[2],normal)) return VMValue("");
+        if (ScriptObject* object=ScriptEngine::instance().findObject(args[0].toString().c_str())) {
+            auto format=[](const Point3F& p) {
+                char value[96]; std::snprintf(value,sizeof(value),"%g %g %g",p.x,p.y,p.z); return std::string(value);
+            };
+            object->fields["pos"]=VMValue(format(position));
+            object->fields["normal"]=VMValue(format(normal));
+            object->fields["fade"]=VMValue(1.0f);
+            object->fields["fog"]=VMValue(0.0f);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("Terraformer::setMaterials", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(0);
+        auto parseNames=[](const std::string& text) {
+            std::string normalized=text;
+            for (char& c:normalized) if (c==','||c=='['||c==']'||c=='('||c==')') c=' ';
+            std::istringstream stream(normalized);
+            std::vector<std::string> names;
+            for (std::string name;stream>>name;) names.push_back(std::move(name));
+            return names;
+        };
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        return VMValue(context.setMaterials(parseNames(args[1].toString()),parseNames(args[2].toString()))?1:0);
+    });
+    tsInstance->registerNative("Terraformer::loadGreyscale", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(0);
+        const auto encoded=Engine::instance().fs().read(args[2].toString().c_str());
+        if (encoded.empty()||encoded.size()>static_cast<size_t>(std::numeric_limits<int>::max())) return VMValue(0);
+        int imageWidth=0,imageHeight=0,channels=0;
+        unsigned char* image=stbi_load_from_memory(encoded.data(),(int)encoded.size(),&imageWidth,&imageHeight,&channels,1);
+        if (!image||imageWidth<=0||imageHeight<=0) { if (image) stbi_image_free(image); return VMValue(0); }
+        auto& context=s_terraformerStates[terraformerKey(args)].context;
+        auto& grid=context.ensure(args[1].toString());
+        for (int y=0;y<grid.height;++y) for (int x=0;x<grid.width;++x) {
+            const int sx=std::min(imageWidth-1,(int)((int64_t)x*imageWidth/grid.width));
+            const int sy=std::min(imageHeight-1,(int)((int64_t)y*imageHeight/grid.height));
+            grid.at(x,y)=image[(size_t)sy*imageWidth+sx]/255.0f;
+        }
+        stbi_image_free(image);
+        return VMValue(1);
+    });
+    tsInstance->registerNative("Terraformer::saveGreyscale", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(0);
+        const auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const TerrainRegisters::Grid* grid=context.find(args[1].toString());
+        if (!grid) return VMValue(0);
+        std::vector<uint8_t> pixels(grid->samples.size());
+        for (size_t i=0;i<pixels.size();++i)
+            pixels[i]=(uint8_t)std::lround(std::clamp(grid->samples[i],0.0f,1.0f)*255.0f);
+        std::string path;
+        if (!TorchPath::safeOutputPath(".",args[2].toString().c_str(),path)) return VMValue(0);
+        return VMValue(stbi_write_png(path.c_str(),grid->width,grid->height,1,
+                                      pixels.data(),grid->width)?1:0);
+    });
+    tsInstance->registerNative("Terraformer::saveHeightField", [terraformerKey](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(0);
+        const auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const TerrainRegisters::Grid* grid=context.find(args[1].toString());
+        if (!grid||grid->width!=256||grid->height!=256) return VMValue(0);
+        std::string path;
+        if (!TorchPath::safeOutputPath(".",args[2].toString().c_str(),path)) return VMValue(0);
+        std::ofstream file(path,std::ios::binary|std::ios::trunc);
+        if (!file) return VMValue(0);
+        const uint8_t version=0;
+        file.write(reinterpret_cast<const char*>(&version),1);
+        for (float sample:grid->samples) {
+            const float height=std::clamp(context.minHeight+sample*context.heightRange,0.0f,2047.96875f);
+            const uint16_t fixed=(uint16_t)std::lround(height*32.0f);
+            const uint8_t bytes[2]={(uint8_t)(fixed&0xff),(uint8_t)(fixed>>8)};
+            file.write(reinterpret_cast<const char*>(bytes),2);
+        }
+        std::vector<uint8_t> emptySquares(256u*256u,0);
+        file.write(reinterpret_cast<const char*>(emptySquares.data()),(std::streamsize)emptySquares.size());
+        for (int i=0;i<8;++i) {
+            const std::string name=i<(int)context.materialNames.size()?context.materialNames[(size_t)i]:std::string();
+            if (name.size()>255) return VMValue(0);
+            const uint8_t length=(uint8_t)name.size();
+            file.write(reinterpret_cast<const char*>(&length),1);
+            if (length) file.write(name.data(),length);
+        }
+        for (const auto& source:context.materialSources) {
+            const TerrainRegisters::Grid* material=context.find(source);
+            if (!material||material->samples.size()!=grid->samples.size()) return VMValue(0);
+            std::vector<uint8_t> alpha(material->samples.size());
+            for (size_t i=0;i<alpha.size();++i)
+                alpha[i]=(uint8_t)std::lround(std::clamp(material->samples[i],0.0f,1.0f)*255.0f);
+            file.write(reinterpret_cast<const char*>(alpha.data()),(std::streamsize)alpha.size());
+        }
+        return VMValue(file.good()?1:0);
+    });
+    auto renderTerraformerPreview=[getListCtrl,terraformerKey](const auto& args,bool scaled) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        auto* target=getListCtrl(args[1].toString());
+        if (!target) return VMValue("");
+        const auto& context=s_terraformerStates[terraformerKey(args)].context;
+        const TerrainRegisters::Grid* grid=context.find(args[2].toString());
+        if (!grid) return VMValue("");
+        const auto [minimum,maximum]=std::minmax_element(grid->samples.begin(),grid->samples.end());
+        const float range=*maximum-*minimum;
+        std::vector<uint8_t> pixels(grid->samples.size()*4,255);
+        for (size_t i=0;i<grid->samples.size();++i) {
+            const float value=scaled&&range>1e-12f?(grid->samples[i]-*minimum)/range:grid->samples[i];
+            const uint8_t grey=(uint8_t)std::lround(std::clamp(value,0.0f,1.0f)*255.0f);
+            pixels[i*4]=pixels[i*4+1]=pixels[i*4+2]=grey;
+        }
+        target->terraformerPreview.destroy();
+        target->terraformerPreview.loadRaw(pixels.data(),grid->width,grid->height,4);
+        target->fields["terraformerPreviewSource"]=args[2].toString();
+        target->fields["terraformerPreviewScaled"]=scaled?"1":"0";
+        return VMValue("");
+    };
+    tsInstance->registerNative("Terraformer::preview", [renderTerraformerPreview](const auto& args) {
+        return renderTerraformerPreview(args,false);
+    });
+    tsInstance->registerNative("Terraformer::previewScaled", [renderTerraformerPreview](const auto& args) {
+        return renderTerraformerPreview(args,true);
+    });
+    auto fileObjectKey=[](const std::vector<VMValue>& args) {
+        if (args.empty()) return std::string();
+        const std::string handle=args[0].toString();
+        if (ScriptObject* object=ScriptEngine::instance().findObject(handle.c_str()))
+            return lowerName(object->name.empty()?std::to_string(object->id):object->name);
+        return lowerName(handle);
+    };
+    auto openFileObject=[fileObjectKey](const auto& args,int mode) -> VMValue {
+        if (args.size()<2||!TorchPath::isSafeLogicalPath(args[1].toString().c_str())) return VMValue(0);
+        const std::string key=fileObjectKey(args);
+        if (auto existing=s_fileObjectStates.find(key);existing!=s_fileObjectStates.end()) {
+            if (existing->second.output.is_open()) existing->second.output.close();
+            s_fileObjectStates.erase(existing);
+        }
+        std::string path;
+        if (mode==0) {
+            const std::string logical=args[1].toString();
+            std::ifstream input(logical,std::ios::binary);
+            if (input) {
+                ScriptFileObjectState state;
+                state.path=logical;
+                state.contents.assign(std::istreambuf_iterator<char>(input),{});
+                state.open=true;
+                s_fileObjectStates[key]=std::move(state);
+                return VMValue(1);
+            }
+            if (!Engine::instance().fs().fileExists(logical.c_str())) return VMValue(0);
+            const auto bytes=Engine::instance().fs().read(logical.c_str());
+            ScriptFileObjectState state;
+            state.path=logical;
+            state.contents.assign(bytes.begin(),bytes.end());
+            state.open=true;
+            s_fileObjectStates[key]=std::move(state);
+            return VMValue(1);
+        }
+        if (!TorchPath::safeOutputPath(".",args[1].toString().c_str(),path)) return VMValue(0);
+        ScriptFileObjectState state;
+        state.path=path;
+        state.output.open(path,std::ios::binary|(mode==1?std::ios::trunc:std::ios::app));
+        if (!state.output) return VMValue(0);
+        state.open=true;
+        s_fileObjectStates[key]=std::move(state);
+        return VMValue(1);
+    };
+    tsInstance->registerNative("FileObject::openForRead", [openFileObject](const auto& args) {
+        return openFileObject(args,0);
+    });
+    tsInstance->registerNative("FileObject::openForWrite", [openFileObject](const auto& args) {
+        return openFileObject(args,1);
+    });
+    tsInstance->registerNative("FileObject::openForAppend", [openFileObject](const auto& args) {
+        return openFileObject(args,2);
+    });
+    tsInstance->registerNative("FileObject::isEOF", [fileObjectKey](const auto& args) -> VMValue {
+        auto it=s_fileObjectStates.find(fileObjectKey(args));
+        return VMValue(it==s_fileObjectStates.end()||!it->second.open||it->second.cursor>=it->second.contents.size()?1:0);
+    });
+    tsInstance->registerNative("FileObject::readLine", [fileObjectKey](const auto& args) -> VMValue {
+        auto it=s_fileObjectStates.find(fileObjectKey(args));
+        if (it==s_fileObjectStates.end()||!it->second.open||it->second.output.is_open()||
+            it->second.cursor>=it->second.contents.size()) return VMValue("");
+        const size_t begin=it->second.cursor;
+        const size_t end=it->second.contents.find_first_of("\r\n",begin);
+        if (end==std::string::npos) {
+            it->second.cursor=it->second.contents.size();
+            return VMValue(it->second.contents.substr(begin));
+        }
+        it->second.cursor=end+1;
+        if (it->second.contents[end]=='\r'&&it->second.cursor<it->second.contents.size()&&
+            it->second.contents[it->second.cursor]=='\n') ++it->second.cursor;
+        return VMValue(it->second.contents.substr(begin,end-begin));
+    });
+    tsInstance->registerNative("FileObject::writeLine", [fileObjectKey](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto it=s_fileObjectStates.find(fileObjectKey(args));
+        if (it!=s_fileObjectStates.end()&&it->second.open&&it->second.output.is_open()) {
+            it->second.output<<args[1].toString()<<"\r\n";
+            it->second.output.flush();
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("FileObject::close", [fileObjectKey](const auto& args) -> VMValue {
+        auto it=s_fileObjectStates.find(fileObjectKey(args));
+        if (it!=s_fileObjectStates.end()) {
+            if (it->second.output.is_open()) it->second.output.close();
+            s_fileObjectStates.erase(it);
+        }
+        return VMValue("");
+    });
+    auto tcpObjectKey=[](const std::vector<VMValue>& args) {
+        if (args.empty()) return std::string();
+        const std::string handle=args[0].toString();
+        if (ScriptObject* object=ScriptEngine::instance().findObject(handle.c_str()))
+            return lowerName(object->name.empty()?std::to_string(object->id):object->name);
+        return lowerName(handle);
+    };
+    auto dispatchTcpCallback=[this](const std::string& object,const std::string& method,
+                                          const std::vector<VMValue>& callbackArgs=std::vector<VMValue>{}) {
+        tsInstance->callObjectMethod(object,method,callbackArgs);
+    };
+    tsInstance->registerNative("TCPObject::connect", [tcpObjectKey,dispatchTcpCallback](const auto& args) {
+        if (args.size()<2) return VMValue("");
+        const std::string object=args[0].toString(),key=tcpObjectKey(args);
+        std::string address=args[1].toString();
+        const size_t scheme=address.find("://");
+        if (scheme!=std::string::npos) address.erase(0,scheme+3);
+        const size_t slash=address.find('/');
+        if (slash!=std::string::npos) address.resize(slash);
+        std::string host=address,service="80";
+        if (const size_t colon=address.rfind(':');colon!=std::string::npos&&address.find(':')==colon) {
+            host=address.substr(0,colon);
+            service=address.substr(colon+1);
+        }
+        if (host.empty()||service.empty()) {
+            dispatchTcpCallback(object,"onConnectFailed");
+            return VMValue("");
+        }
+        auto old=s_tcpObjectStates.find(key);
+        if (old!=s_tcpObjectStates.end()) {
+            if (old->second.socket>=0) ::close(old->second.socket);
+            if (old->second.listener>=0) ::close(old->second.listener);
+            s_tcpObjectStates.erase(old);
+        }
+        ScriptTcpObjectState state;
+        state.resolver=std::async(std::launch::async,[host,service]() {
+            TcpResolveResult resolved;
+            addrinfo hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_STREAM;
+            addrinfo* result=nullptr;
+            resolved.error=getaddrinfo(host.c_str(),service.c_str(),&hints,&result);
+            for (addrinfo* entry=result;entry;entry=entry->ai_next) {
+                if (entry->ai_addrlen>sizeof(sockaddr_storage)) continue;
+                TcpResolvedAddress address;
+                std::memcpy(&address.address,entry->ai_addr,entry->ai_addrlen);
+                address.length=(socklen_t)entry->ai_addrlen;
+                address.family=entry->ai_family; address.type=entry->ai_socktype; address.protocol=entry->ai_protocol;
+                resolved.addresses.push_back(address);
+            }
+            if (result) freeaddrinfo(result);
+            return resolved;
+        });
+        s_tcpObjectStates[key]=std::move(state);
+        return VMValue("");
+    });
+    tsInstance->registerNative("TCPObject::listen", [tcpObjectKey,dispatchTcpCallback](const auto& args) {
+        if (args.size()<2) return VMValue("");
+        const std::string key=tcpObjectKey(args),object=args[0].toString();
+        const int port=args[1].toInt();
+        if (port<1||port>65535) return VMValue("");
+        auto old=s_tcpObjectStates.find(key);
+        if (old!=s_tcpObjectStates.end()) {
+            if (old->second.socket>=0) ::close(old->second.socket);
+            if (old->second.listener>=0) ::close(old->second.listener);
+            s_tcpObjectStates.erase(old);
+        }
+        const int fd=::socket(AF_INET,SOCK_STREAM,0);
+        if (fd<0) return VMValue("");
+        int reuse=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+        sockaddr_in address{}; address.sin_family=AF_INET; address.sin_addr.s_addr=htonl(INADDR_ANY);
+        address.sin_port=htons((uint16_t)port);
+        if (::bind(fd,(sockaddr*)&address,sizeof(address))<0||::listen(fd,8)<0) {
+            ::close(fd); dispatchTcpCallback(object,"onListenFailed"); return VMValue("");
+        }
+        const int flags=fcntl(fd,F_GETFL,0);
+        if (flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) { ::close(fd); return VMValue(""); }
+        ScriptTcpObjectState state; state.listener=fd;
+        s_tcpObjectStates[key]=std::move(state);
+        return VMValue("");
+    });
+    tsInstance->registerNative("TCPObject::send", [tcpObjectKey,dispatchTcpCallback](const auto& args) {
+        if (args.size()<2) return VMValue("");
+        const std::string key=tcpObjectKey(args);
+        auto it=s_tcpObjectStates.find(key);
+        if (it==s_tcpObjectStates.end()||
+            (it->second.socket<0&&!it->second.resolver.valid())||
+            (it->second.socket>=0&&!it->second.connected&&!it->second.connecting)) return VMValue("");
+        for (size_t i=1;i<args.size();++i) it->second.outgoing+=args[i].toString();
+        if (it->second.connecting) return VMValue("");
+        if (!flushNativeTcp(it->second)) {
+            const std::string object=args[0].toString();
+            ::close(it->second.socket);
+            const bool listening=it->second.listener>=0;
+            it->second.socket=-1; it->second.connected=false; it->second.outgoing.clear();
+            if (!listening) s_tcpObjectStates.erase(it);
+            dispatchTcpCallback(object,"onDisconnect");
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("TCPObject::disconnect", [tcpObjectKey,dispatchTcpCallback](const auto& args) {
+        if (args.empty()) return VMValue("");
+        const std::string object=args[0].toString(),key=tcpObjectKey(args);
+        auto it=s_tcpObjectStates.find(key);
+        if (it!=s_tcpObjectStates.end()) {
+            const bool wasConnected=it->second.connected;
+            if (it->second.socket>=0) ::close(it->second.socket);
+            if (it->second.listener>=0) ::close(it->second.listener);
+            s_tcpObjectStates.erase(it);
+            if (wasConnected) dispatchTcpCallback(object,"onDisconnect");
+        }
+        return VMValue("");
+    });
+    auto performHttp=[](const auto& args,bool post) -> VMValue {
+        const size_t needed=post?5:3;
+        if (args.size()<needed) return VMValue("");
+        const std::string object=args[0].toString(),address=args[1].toString();
+        std::string url=address.find("://")==std::string::npos?"http://"+address:address;
+        if (!args[2].toString().empty()) {
+            if (url.back()!='/'&&args[2].toString().front()!='/') url+='/';
+            url+=args[2].toString();
+        }
+        const std::string query=post?args[3].toString():(args.size()>3?args[3].toString():std::string());
+        if (!query.empty()) url+=(url.find('?')==std::string::npos?"?":"&")+query;
+        std::string body=post?args[4].toString():std::string();
+        ScriptHttpRequestState state;
+        state.object=object;
+        state.response=std::async(std::launch::async,[url,body,post]() mutable {
+        HttpRequestResult result;
+        std::string pending;
+        struct HttpBodyContext { HttpRequestResult* response; std::string* pending; } context{&result,&pending};
+        auto writeBody=+[](char* data,size_t size,size_t count,void* user)->size_t {
+            const size_t bytes=size*count;
+            auto* context=static_cast<HttpBodyContext*>(user);
+            context->response->gotBody=true;
+            context->pending->append(data,bytes);
+            size_t newline=0;
+            while ((newline=context->pending->find('\n'))!=std::string::npos) {
+                std::string line=context->pending->substr(0,newline);
+                context->pending->erase(0,newline+1);
+                if (!line.empty()&&line.back()=='\r') line.pop_back();
+                context->response->lines.push_back(std::move(line));
+            }
+            return bytes;
+        };
+        auto discardHeaders=+[](char*,size_t size,size_t count,void*)->size_t {
+            return size*count;
+        };
+        static const CURLcode curlInit=(curl_global_init(CURL_GLOBAL_DEFAULT),CURLE_OK);
+        (void)curlInit;
+        CURL* curl=curl_easy_init();
+        if (!curl) return result;
+        curl_easy_setopt(curl,CURLOPT_URL,url.c_str());
+        curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
+        curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT_MS,3000L);
+        curl_easy_setopt(curl,CURLOPT_TIMEOUT_MS,8000L);
+        curl_easy_setopt(curl,CURLOPT_FOLLOWLOCATION,0L);
+        curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,writeBody);
+        curl_easy_setopt(curl,CURLOPT_WRITEDATA,&context);
+        curl_easy_setopt(curl,CURLOPT_HEADERFUNCTION,discardHeaders);
+        if (post) {
+            curl_easy_setopt(curl,CURLOPT_POST,1L);
+            curl_easy_setopt(curl,CURLOPT_POSTFIELDS,body.data());
+            curl_easy_setopt(curl,CURLOPT_POSTFIELDSIZE_LARGE,(curl_off_t)body.size());
+        } else curl_easy_setopt(curl,CURLOPT_HTTPGET,1L);
+        result.result=curl_easy_perform(curl);
+        if (!pending.empty()) {
+            if (pending.back()=='\r') pending.pop_back();
+            result.lines.push_back(std::move(pending));
+        }
+        curl_easy_cleanup(curl);
+        return result;
+        });
+        s_httpObjectRequests[lowerName(object)]=std::move(state);
+        return VMValue("");
+    };
+    tsInstance->registerNative("HTTPObject::get", [performHttp](const auto& args) { return performHttp(args,false); });
+    tsInstance->registerNative("HTTPObject::post", [performHttp](const auto& args) { return performHttp(args,true); });
+    tsInstance->registerNative("Terraformer::generateSeed", [](const auto&) -> VMValue {
+        return VMValue((int32_t)Nav::RandomLCG::generateSeed());
+    });
+    tsInstance->registerNative("GuiPopUpMenuCtrl::forceClose", [getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty()) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                ctl->menuOpen = false;
+                ctl->hoveredItem = -1;
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiPopUpMenuCtrl::forceOnAction", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString())) {
+            ctl->menuOpen = true;
+            ctl->hoveredItem = -1;
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFilterCtrl::identity", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        const int count = std::clamp(std::atoi(GuiShared::field(*ctl, "controlPoints", "7").c_str()), 0, 256);
+        ctl->filterCurve.resize((size_t)count);
+        for (int i = 0; i < count; ++i)
+            ctl->filterCurve[i] = count > 1 ? (float)i / (float)(count - 1) : 0.0f;
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFilterCtrl::setValue", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2 || args.size() > 19) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl) {
+            ctl->filterCurve.clear();
+            if (args.size() == 2) {
+                std::istringstream values(args[1].toString());
+                std::string value;
+                while (values >> value) ctl->filterCurve.push_back((float)std::strtod(value.c_str(), nullptr));
+            } else {
+                for (size_t i = 1; i < args.size() && i <= 18; ++i)
+                    ctl->filterCurve.push_back((float)args[i].toDouble());
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFilterCtrl::getValue", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (!ctl) return VMValue("");
+        std::string value;
+        char buffer[32];
+        for (float point : ctl->filterCurve) {
+            std::snprintf(buffer, sizeof(buffer), "%1.5f ", (double)point);
+            value += buffer;
+        }
+        return VMValue(value);
+    });
+    auto dtsViewSequences = [getListCtrl](const auto& args) {
+        std::vector<std::string> sequences;
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (!ctl) return sequences;
+        std::string shapeName = ctl->modelShape;
+        if (shapeName.empty()) {
+            for (const char* field : {"shapeFile", "shape", "modelShape", "model"}) {
+                shapeName = GuiShared::field(*ctl, field);
+                if (!shapeName.empty()) break;
+            }
+        }
+        if (shapeName.empty()) return sequences;
+
+        std::vector<std::string> paths;
+        paths.push_back(shapeName);
+        if (shapeName.find('/') == std::string::npos)
+            paths.push_back("shapes/" + shapeName);
+        const size_t pathCount = paths.size();
+        for (size_t i = 0; i < pathCount; ++i) {
+            const std::string path = paths[i];
+            if (path.size() < 4 || strcasecmp(path.c_str() + path.size() - 4, ".dts") != 0)
+                paths.push_back(path + ".dts");
+        }
+        for (const auto& path : paths) {
+            const auto data = Engine::instance().fs().read(path.c_str());
+            if (data.empty()) continue;
+            DTSShape shape;
+            shape.name = path;
+            if (!shape.load(data.data(), data.size()) || !shape.loaded) continue;
+            sequences.reserve(shape.animations.size());
+            for (const auto& animation : shape.animations) sequences.push_back(animation.name);
+            return sequences;
+        }
+        return sequences;
+    };
+    tsInstance->registerNative("GuiDTSView::getAnimationSequences", [dtsViewSequences](const auto& args) -> VMValue {
+        const auto sequences = dtsViewSequences(args);
+        std::string value;
+        for (const auto& sequence : sequences) {
+            if (!value.empty()) value += '\t';
+            value += sequence;
+        }
+        return VMValue(value);
+    });
+    tsInstance->registerNative("GuiDTSView::getSeqCount", [dtsViewSequences](const auto& args) -> VMValue {
+        return VMValue(std::to_string(dtsViewSequences(args).size()));
+    });
+    auto updateListContentHeight=[](GuiControl* ctl) {
+        if (!ctl) return;
+        const float configuredHeight=(float)std::atof(GuiShared::field(*ctl,"rowHeight").c_str());
+        auto* font=Engine::instance().hasRenderer()?Engine::instance().renderer().getFont():nullptr;
+        const float rowHeight=configuredHeight>0.0f?configuredHeight:(font?font->charHeight+2.0f:14.0f);
+        ctl->contentH=(float)ctl->listRows.size()*rowHeight;
+        auto textWidth=[font](const std::string& text) {
+            return font?font->measure(text.c_str()).x:(float)text.size()*8.0f;
+        };
+        float contentWidth=0.0f;
+        if (!ctl->listColumns.empty()) {
+            for (const auto& column:ctl->listColumns)
+                contentWidth+=std::max(0.0f,column.width);
+        } else {
+            for (const auto& row:ctl->listRows) {
+                const size_t tab=row.find('\t');
+                const std::string first=row.substr(0,tab);
+                float width=textWidth(first)+8.0f;
+                if (tab!=std::string::npos)
+                    width=std::max(width,136.0f+textWidth(row.substr(tab+1))+8.0f);
+                contentWidth=std::max(contentWidth,width);
+            }
+        }
+        ctl->contentW=contentWidth;
+    };
+    auto scrollToControlTop=[](GuiControl* ctl) {
+        if (!ctl) return;
+        GuiControl* scroll=ctl->parent;
+        while (scroll&&scroll->className!="GuiScrollCtrl") scroll=scroll->parent;
+        if (scroll) scroll->scrollY=std::max(0.0f,scroll->contentH-scroll->extentY);
+        else ctl->scrollY=0.0f;
+    };
+    tsInstance->registerNative("GuiEmailBrowser::addRow", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
+        if (args.size() < 6) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl) {
+            const int id = args[1].toInt();
+            const size_t row = ctl->listRows.size();
+            ctl->listRowIds.push_back(id);
+            ctl->listRows.push_back(args[2].toString() + "\t" + args[3].toString() + "\t" + args[4].toString());
+            ctl->fields["emailFlags" + std::to_string(row)] = args[5].toString();
+            updateListContentHeight(ctl);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEmailBrowser::clear", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
+        if (auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString())) {
+            ctl->listRows.clear();
+            ctl->listRowIds.clear();
+            ctl->selectedRow = -1;
+            updateListContentHeight(ctl);
+            for (auto it = ctl->fields.begin(); it != ctl->fields.end();) {
+                if (it->first.rfind("emailFlags", 0) == 0) it = ctl->fields.erase(it);
+                else ++it;
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEmailBrowser::findById", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(-1);
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl)
+            for (size_t i = 0; i < ctl->listRowIds.size(); ++i)
+                if (ctl->listRowIds[i] == args[1].toInt()) return VMValue((int)i);
+        return VMValue(-1);
+    });
+    tsInstance->registerNative("GuiEmailBrowser::getSelectedId", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (!ctl || ctl->selectedRow < 0 || ctl->selectedRow >= (int)ctl->listRowIds.size()) return VMValue(-1);
+        return VMValue(ctl->listRowIds[ctl->selectedRow]);
+    });
+    tsInstance->registerNative("GuiEmailBrowser::removeRowByIndex", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        const int index = args[1].toInt();
+        if (ctl && index >= 0 && index < (int)ctl->listRows.size()) {
+            ctl->listRows.erase(ctl->listRows.begin() + index);
+            if (index < (int)ctl->listRowIds.size()) ctl->listRowIds.erase(ctl->listRowIds.begin() + index);
+            if (ctl->selectedRow == index) ctl->selectedRow = -1;
+            else if (ctl->selectedRow > index) --ctl->selectedRow;
+            for (int row = index; row < (int)ctl->listRows.size(); ++row) {
+                auto value = ctl->fields.find("emailFlags" + std::to_string(row + 1));
+                if (value == ctl->fields.end()) ctl->fields.erase("emailFlags" + std::to_string(row));
+                else ctl->fields["emailFlags" + std::to_string(row)] = value->second;
+            }
+            ctl->fields.erase("emailFlags" + std::to_string(ctl->listRows.size()));
+            updateListContentHeight(ctl);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEmailBrowser::removeRowById", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        for (size_t i = 0; i < ctl->listRowIds.size(); ++i) {
+            if (ctl->listRowIds[i] != args[1].toInt()) continue;
+            ctl->listRows.erase(ctl->listRows.begin() + i);
+            ctl->listRowIds.erase(ctl->listRowIds.begin() + i);
+            if (ctl->selectedRow == (int)i) ctl->selectedRow = -1;
+            else if (ctl->selectedRow > (int)i) --ctl->selectedRow;
+            for (int row = (int)i; row < (int)ctl->listRows.size(); ++row) {
+                auto value = ctl->fields.find("emailFlags" + std::to_string(row + 1));
+                if (value == ctl->fields.end()) ctl->fields.erase("emailFlags" + std::to_string(row));
+                else ctl->fields["emailFlags" + std::to_string(row)] = value->second;
+            }
+            ctl->fields.erase("emailFlags" + std::to_string(ctl->listRows.size()));
+            updateListContentHeight(ctl);
+            break;
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEmailBrowser::selectRowById", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl)
+            for (size_t i = 0; i < ctl->listRowIds.size(); ++i)
+                if (ctl->listRowIds[i] == args[1].toInt()) { ctl->selectedRow = (int)i; break; }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEmailBrowser::setRow", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
+        if (args.size() < 6) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl)
+            for (size_t i = 0; i < ctl->listRowIds.size(); ++i)
+                if (ctl->listRowIds[i] == args[1].toInt()) {
+                    ctl->listRows[i] = args[2].toString() + "\t" + args[3].toString() + "\t" + args[4].toString();
+                    ctl->fields["emailFlags" + std::to_string(i)] = args[5].toString();
+                    updateListContentHeight(ctl);
+                    break;
+                }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiEmailBrowser::setRowFlags", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl)
+            for (size_t i = 0; i < ctl->listRowIds.size(); ++i)
+                if (ctl->listRowIds[i] == args[1].toInt()) {
+                    ctl->fields["emailFlags" + std::to_string(i)] = args[2].toString();
+                    break;
+                }
+        return VMValue("");
+    });
+    tsInstance->registerNative("DebugView::addLine", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 4) return VMValue("");
+        Point3F start{}, end{}, color{};
+        if (!parseVector(args[1], start) || !parseVector(args[2], end) || !parseVector(args[3], color))
+            return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString()))
+            ctl->debugLines.push_back(args[1].toString() + "\t" + args[2].toString() + "\t" + args[3].toString());
+        return VMValue("");
+    });
+    tsInstance->registerNative("DebugView::clearLines", [getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty())
+            if (auto* ctl = getListCtrl(args[0].toString())) ctl->debugLines.clear();
+        return VMValue("");
+    });
+    tsInstance->registerNative("DebugView::setText", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        const int line = args[1].toInt();
+        if (!ctl || line < 0 || line >= (int)ctl->debugTextLines.size()) return VMValue("");
+        ctl->debugTextLines[line] = args[2].toString().substr(0, 255);
+        ctl->debugTextColors[line].clear();
+        if (args.size() >= 4) {
+            float r, g, b;
+            const std::string color = args[3].toString();
+            if (std::sscanf(color.c_str(), "%f %f %f", &r, &g, &b) == 3)
+                ctl->debugTextColors[line] = color;
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("DebugView::clearText", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        if (args.size() < 2 || args[1].toInt() < 0) {
+            ctl->debugTextLines.fill("");
+            ctl->debugTextColors.fill("");
+        } else {
+            const int line = args[1].toInt();
+            if (line < (int)ctl->debugTextLines.size()) {
+                ctl->debugTextLines[line].clear();
+                ctl->debugTextColors[line].clear();
+            }
+        }
+        return VMValue("");
+    });
+    auto hudChatAddLine = [getListCtrl,ts=tsInstance](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* control=getListCtrl(args[0].toString());
+        if (!control) return VMValue("");
+        ScriptObject* vector=ScriptEngine::instance().findObject("HudMessageVector");
+        if (!vector||!EngineClasses::isA(vector->className,"MessageVector")) {
+            control->hudLines.push_back(args[1].toString());
+            return VMValue("");
+        }
+        const std::string text=args[1].toString();
+        GuiControl* pageDown=getListCtrl("chatPageDown");
+        const bool adjustPosition=pageDown&&pageDown->visible;
+        const int maxLines=std::max(0,ts->getGlobal("$pref::HudMessageLogSize").toInt());
+        int count=std::max(0,vector->internals["__lineCount"].toInt());
+        while (!adjustPosition&&count>0&&count>=maxLines) {
+            const int tag=vector->internals["__lineTag0"].toInt();
+            if (tag!=0) {
+                if (ScriptObject* tagged=ScriptEngine::instance().findObject(std::to_string(tag).c_str()))
+                    ScriptEngine::instance().deleteScriptObject(tagged->name);
+            }
+            for (int i=1;i<count;++i) {
+                vector->internals["__line"+std::to_string(i-1)]=vector->internals["__line"+std::to_string(i)];
+                vector->internals["__lineTag"+std::to_string(i-1)]=vector->internals["__lineTag"+std::to_string(i)];
+            }
+            vector->internals.erase("__line"+std::to_string(count-1));
+            vector->internals.erase("__lineTag"+std::to_string(count-1));
+            --count;
+        }
+        const VMValue lastTarget=ts->getGlobal("$LastHudTarget");
+        vector->internals["__line"+std::to_string(count)]=text;
+        vector->internals["__lineTag"+std::to_string(count)]=lastTarget;
+        vector->internals["__lineCount"]=VMValue(count+1);
+        ts->setGlobal("$LastHudTarget",VMValue(0));
+        if (pageDown) {
+            pageDown->visible=adjustPosition;
+            if (adjustPosition) {
+                if (GuiControl* outer=getListCtrl("outerChatHud")) pageDown->posX=outer->extentX-20.0f;
+                const int length=std::clamp(ts->getGlobal("$pref::chatHudLength").toInt(),1,3);
+                const float scrollHeight=ts->getGlobal("$chatScrollLenY["+std::to_string(length)+"]").toFloat();
+                if (scrollHeight>0.0f) pageDown->posY=scrollHeight-6.0f;
+            }
+        }
+        control->hudLines.clear();
+        for (int i=0;i<count+1;++i)
+            control->hudLines.push_back(vector->internals["__line"+std::to_string(i)].toString());
+        return VMValue("");
+    };
+    auto hudCommandAddLine = [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        if (auto* control=getListCtrl(args[0].toString())) {
+            constexpr size_t maxCommandLines=30;
+            if (control->hudLines.size()>=maxCommandLines) control->hudLines.erase(control->hudLines.begin());
+            control->hudLines.push_back(args[1].toString());
+        }
+        return VMValue("");
+    };
+    tsInstance->registerNative("HudChat::addLine", hudChatAddLine);
+    tsInstance->registerNative("HudCommandMsg::addLine", hudCommandAddLine);
     // HudNavDisplay marker types by name (case-insensitive), -1 otherwise.
     auto navMarkerType = [](const std::string& name) -> int {
         static const std::pair<const char*, int> types[] = {
@@ -4592,7 +7673,36 @@ bool ScriptEngine::init() {
             ctl->listRows.clear();
             ctl->listRowIds.clear();
             ctl->selectedRow = -1;
+            ctl->contentH = 0.0f;
+            ctl->contentW = 0.0f;
+            ctl->hoveredItem = -1;
             ctl->menuItems.clear();
+            for (auto it=ctl->fields.begin();it!=ctl->fields.end();) {
+                if (it->first.rfind("rowColor",0)==0||it->first.rfind("rowStyle",0)==0||
+                    it->first.rfind("rowActive",0)==0||it->first.rfind("emailFlags",0)==0)
+                    it=ctl->fields.erase(it);
+                else ++it;
+            }
+            if (ctl->className == "ShellTabGroupCtrl" || ctl->className == "GuiTabBookCtrl") {
+                ctl->tabs.clear();
+                ctl->selectedTab = -1;
+            }
+            if (ctl->className == "GuiTreeView" || ctl->className == "GuiTreeViewCtrl") {
+                ctl->treeItems.clear();
+                ctl->freeTreeItemIds.clear();
+                ctl->selectedTreeItem = 0;
+                ctl->nextTreeItemId = 1;
+            }
+            if (ctl->className.find("PopUpMenu") != std::string::npos) {
+                ctl->text.clear();
+                ctl->menuOpen = false;
+                ctl->hoveredItem = -1;
+            }
+            for (auto it=ctl->fields.begin();it!=ctl->fields.end();) {
+                if (it->first.rfind("rowColor",0)==0||it->first.rfind("rowStyle",0)==0||
+                    it->first.rfind("rowActive",0)==0) it=ctl->fields.erase(it);
+                else ++it;
+            }
             if (ctl->className == "GuiTreeView") {
                 ctl->treeItems.clear();
                 ctl->selectedTreeItem = 0;
@@ -4602,6 +7712,7 @@ bool ScriptEngine::init() {
                    obj && obj->className == "MessageVector") {
             obj->internals.clear();
             obj->internals["__lineCount"] = VMValue(0);
+            return VMValue("");
         }
         return VMValue(1);
     });
@@ -4660,7 +7771,8 @@ bool ScriptEngine::init() {
             txt = args[1].toString();
             id = (int)args[2].toDouble();
         }
-        ctl->menuItems.push_back({id, txt, false});
+        const int scheme=args.size()>=4?args[3].toInt():0;
+        ctl->menuItems.push_back({id, txt, false,scheme});
         return VMValue(1);
     });
     tsInstance->registerNative("remove", [getListCtrl](const auto& args) -> VMValue {
@@ -4788,7 +7900,7 @@ bool ScriptEngine::init() {
             ctl->selectedTab = (int)ctl->tabs.size() - 1;
         if (auto* ts = Engine::instance().script().ts()) {
             if (ts->hasFunction(ctl->name + "::onSelect") && ctl->selectedTab >= 0)
-                ts->callFunction(ctl->name + "::onSelect", {VMValue(ctl->name), VMValue(ctl->selectedTab), VMValue(ctl->tabs[ctl->selectedTab].text)});
+                ts->callFunction(ctl->name + "::onSelect", {VMValue(ctl->name), VMValue(ctl->tabs[ctl->selectedTab].id), VMValue(ctl->tabs[ctl->selectedTab].text)});
         }
         return VMValue(1);
     });
@@ -4798,20 +7910,38 @@ bool ScriptEngine::init() {
         auto* ctl = getOrCreateCtrl(cname);
         if (ctl && args.size() >= 3) {
             int id = (int)args[1].toDouble();
-            if (id < 0 || id > 65535) return VMValue(1); // reject absurd indices (alloc/overflow guard)
+            if (id < 0 || id > 65535) return VMValue(1); // reject invalid/absurd tab ids
             std::string txt = args[2].toString();
-            if (id >= (int)ctl->tabs.size()) ctl->tabs.resize(id + 1);
-            ctl->tabs[id] = {txt, true, id};
+            const int insertion = args.size() >= 5
+                ? std::clamp(args[4].toInt(), 0, (int)ctl->tabs.size())
+                : (int)ctl->tabs.size();
+            if (ctl->selectedTab >= insertion) ++ctl->selectedTab;
+            ctl->tabs.insert(ctl->tabs.begin() + insertion, {txt, true, id});
             // Optional set argument: GM_TabView.addTab(3, "WARRIOR SETUP", 1)
             // puts that tab in an alternate skin set
             if (args.size() >= 4)
-                ctl->tabs[id].set = (int)args[3].toDouble();
-            // Store gui[i]/key[i] derived from tab text (only if script hasn't already stored them)
+                ctl->tabs[insertion].set = (int)args[3].toDouble();
+            // Store gui[i]/key[i] by the tab's display index, not its script id.
             if (ScriptObject* sobj = ScriptEngine::instance().findObject(args[0].toString().c_str())) {
-                std::string gk = "gui[" + std::to_string(id) + "]";
-                if (sobj->fields.find(gk) == sobj->fields.end()) {
+                if (insertion < (int)ctl->tabs.size() - 1) {
+                    for (int i = (int)ctl->tabs.size() - 1; i > insertion; --i) {
+                        for (const char* prefix : {"gui[", "key["}) {
+                            const std::string from = std::string(prefix) + std::to_string(i - 1) + "]";
+                            const std::string to = std::string(prefix) + std::to_string(i) + "]";
+                            auto value = sobj->fields.find(from);
+                            if (value == sobj->fields.end()) sobj->fields.erase(to);
+                            else {
+                                sobj->fields[to] = value->second;
+                                sobj->fields.erase(from);
+                            }
+                        }
+                    }
+                }
+                std::string gk = "gui[" + std::to_string(insertion) + "]";
+                const bool appended = insertion == (int)ctl->tabs.size() - 1;
+                if (!appended || sobj->fields.find(gk) == sobj->fields.end()) {
                     sobj->fields[gk] = VMValue(txt);
-                    sobj->fields["key[" + std::to_string(id) + "]"] = VMValue("0");
+                    sobj->fields["key[" + std::to_string(insertion) + "]"] = VMValue("0");
                 }
             }
         }
@@ -4835,7 +7965,90 @@ bool ScriptEngine::init() {
         auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
         if (!ctl || args.size() < 2) return VMValue(0);
         int id = (int)args[1].toDouble();
-        return VMValue(id >= 0 && id < (int)ctl->tabs.size() ? ctl->tabs[id].set : 0);
+        for (const auto& tab : ctl->tabs)
+            if (tab.id == id) return VMValue(tab.set);
+        return VMValue(0);
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::clearTabSets", [getOrCreateCtrl](const auto& args) -> VMValue {
+        if (auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString())) ctl->tabSets.clear();
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::getSelectedText", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        if (!ctl || ctl->selectedTab < 0 || ctl->selectedTab >= (int)ctl->tabs.size()) return VMValue("");
+        return VMValue(ctl->tabs[ctl->selectedTab].text);
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::getSelectedId", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        if (!ctl || ctl->selectedTab < 0 || ctl->selectedTab >= (int)ctl->tabs.size()) return VMValue(-1);
+        return VMValue(ctl->tabs[ctl->selectedTab].id);
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::getTabId", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        const int index = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl || index < 0 || index >= (int)ctl->tabs.size()) return VMValue(-1);
+        return VMValue(ctl->tabs[index].id);
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::getTabIndex", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        const int id = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl) return VMValue(-1);
+        for (size_t i = 0; i < ctl->tabs.size(); ++i)
+            if (ctl->tabs[i].id == id) return VMValue((int)i);
+        return VMValue(-1);
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::getTabSetByIndex", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        const int index = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl || index < 0 || index >= (int)ctl->tabs.size()) return VMValue(-1);
+        return VMValue(ctl->tabs[index].set);
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::getTabText", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        const int id = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl) return VMValue("");
+        for (const auto& tab : ctl->tabs)
+            if (tab.id == id) return VMValue(tab.text);
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::setTabText", [getOrCreateCtrl](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue("");
+        auto* ctl = getOrCreateCtrl(args[0].toString());
+        const int id = args[1].toInt();
+        if (ctl)
+            for (auto& tab : ctl->tabs)
+                if (tab.id == id) { tab.text = args[2].toString(); break; }
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::removeTab", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        const int id = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl) return VMValue("");
+        auto it = std::find_if(ctl->tabs.begin(), ctl->tabs.end(), [id](const auto& tab) { return tab.id == id; });
+        if (it != ctl->tabs.end()) {
+            const int index = (int)std::distance(ctl->tabs.begin(), it);
+            ctl->tabs.erase(it);
+            if (ctl->selectedTab == index) ctl->selectedTab = -1;
+            else if (ctl->selectedTab > index) --ctl->selectedTab;
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellTabGroupCtrl::removeSet", [getOrCreateCtrl](const auto& args) -> VMValue {
+        auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
+        const int set = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl) return VMValue("");
+        int selectedIndex = -1;
+        if (ctl->selectedTab >= 0 && ctl->selectedTab < (int)ctl->tabs.size()) {
+            if (ctl->tabs[ctl->selectedTab].set != set) {
+                selectedIndex = ctl->selectedTab;
+                for (int i = 0; i < ctl->selectedTab; ++i)
+                    if (ctl->tabs[i].set == set) --selectedIndex;
+            }
+        }
+        ctl->tabs.erase(std::remove_if(ctl->tabs.begin(), ctl->tabs.end(),
+                                      [set](const auto& tab) { return tab.set == set; }), ctl->tabs.end());
+        ctl->selectedTab = selectedIndex;
+        return VMValue("");
     });
     tsInstance->registerNative("getSelectedTab", [getOrCreateCtrl](const auto& args) -> VMValue {
         auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
@@ -4855,9 +8068,8 @@ bool ScriptEngine::init() {
         }
         return VMValue(1);
     });
-    // setSelected is the T2 alias for setSelectedByIndex.
-    // For popup menus: set selectedRow and update displayed text.
-    // For tab controls: set selectedTab and trigger onSelect.
+    // Popup menus select by item id; tab groups select by tab id. The distinct
+    // setSelectedByIndex native handles index-based tab selection.
     tsInstance->registerNative("setSelected", [getOrCreateCtrl](const auto& args) -> VMValue {
         auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
         if (ctl && args.size() >= 2) {
@@ -4872,11 +8084,28 @@ bool ScriptEngine::init() {
                 if (row != -1) {
                     ctl->selectedRow = row;
                     ctl->text = ctl->menuItems[row].text;
+                } else {
+                    ctl->selectedRow = -1;
+                    ctl->text.clear();
                 }
+            } else if (ctl->className == "GuiPopUpMenuCtrl") {
+                ctl->selectedRow = -1;
+                ctl->text.clear();
             }
-            // Tab control: update selected tab
-            ctl->selectedTab = idx;
+            if (ctl->className == "ShellTabGroupCtrl" || ctl->className == "GuiTabBookCtrl") {
+                for (int tabIndex = 0; tabIndex < (int)ctl->tabs.size(); ++tabIndex) {
+                    if (ctl->tabs[tabIndex].id != idx) continue;
+                    ctl->selectedTab = tabIndex;
+                    auto* ts = Engine::instance().script().ts();
+                    if (ts && ts->hasFunction(ctl->name + "::onSelect"))
+                        ts->callFunction(ctl->name + "::onSelect",
+                            {VMValue(ctl->name), VMValue(ctl->tabs[tabIndex].id), VMValue(ctl->tabs[tabIndex].text)});
+                    return VMValue(1);
+                }
+                return VMValue(0);
+            }
             if (idx >= 0 && idx < (int)ctl->tabs.size()) {
+                ctl->selectedTab = idx;
                 auto* ts = Engine::instance().script().ts();
                 bool has = ts && ts->hasFunction(ctl->name + "::onSelect");
                 if (ts && has)
@@ -4946,9 +8175,10 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("setTabActive", [getOrCreateCtrl](const auto& args) -> VMValue {
         auto* ctl = getOrCreateCtrl(args.empty() ? "" : args[0].toString());
         if (ctl && args.size() >= 3) {
-            int idx = (int)args[1].toDouble();
+            const int id = (int)args[1].toDouble();
             bool act = args[2].toBool();
-            if (idx >= 0 && idx < (int)ctl->tabs.size()) ctl->tabs[idx].active = act;
+            for (auto& tab : ctl->tabs)
+                if (tab.id == id) { tab.active = act; break; }
         }
         return VMValue(1);
     });
@@ -4956,6 +8186,11 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
         if (!ctl) return VMValue(0);
         // Popups report the selected entry's ID (ids survive sorting)
+        if (ctl->className == "GuiPopUpMenuCtrl") {
+            if (ctl->selectedRow >= 0 && ctl->selectedRow < (int)ctl->menuItems.size())
+                return VMValue(ctl->menuItems[ctl->selectedRow].id);
+            return VMValue(0);
+        }
         if (!ctl->menuItems.empty()) {
             if (ctl->selectedRow >= 0 && ctl->selectedRow < (int)ctl->menuItems.size()) {
                 return VMValue(ctl->menuItems[ctl->selectedRow].id);
@@ -4967,6 +8202,8 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("getSelectedId", [getListCtrl](const auto& args) -> VMValue {
         auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
         if (!ctl) return VMValue(0);
+        if (EngineClasses::isA(ctl->className, "GuiTextListCtrl") && ctl->selectedRow < 0)
+            return VMValue(-1);
         // For text lists, return the logical id of the selected row (the id
         // passed to addRow, e.g. the global mission id) rather than the row
         // index — stock T2 lookups (e.g. $HostMissionFile[<id>]) use this id.
@@ -4992,6 +8229,7 @@ bool ScriptEngine::init() {
         for (size_t i = 0; i < ctl->listRowIds.size(); i++) {
             if (ctl->listRowIds[i] == id) { selectListRow(ctl, (int)i); return VMValue(1); }
         }
+        selectListRow(ctl, -1);
         return VMValue(0);
     });
     tsInstance->registerNative("getValue", [getListCtrl](const auto& args) -> VMValue {
@@ -5076,19 +8314,479 @@ bool ScriptEngine::init() {
             if (ctl->listRows[i] == search) return VMValue(i);
         return VMValue(-1);
     });
-    tsInstance->registerNative("scrollToTag", [getListCtrl](const auto& args) -> VMValue {
-        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
-        if (ctl && args.size() >= 2) {
-            std::string tag = args[1].toString();
-            for (size_t i = 0; i < ctl->listRows.size(); i++) {
-                if (ctl->listRows[i].find(tag) != std::string::npos) {
-                    ctl->selectedRow = (int)i;
-                    ctl->scrollY = (float)i * 20.0f;
-                    break;
+    tsInstance->registerNative("GuiTextListCtrl::findTextIndex", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(-1);
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue(-1);
+        const std::string search = args[1].toString();
+        auto equalsNoCase = [](const std::string& a, const std::string& b) {
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+                [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+        };
+        for (size_t i = 0; i < ctl->listRows.size(); ++i)
+            if (equalsNoCase(ctl->listRows[i], search)) return VMValue((int)i);
+        return VMValue(-1);
+    });
+    tsInstance->registerNative("ShellFancyTextList::findTextIndex", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(-1);
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue(-1);
+        const std::string search = args[1].toString();
+        for (size_t i = 0; i < ctl->listRows.size(); ++i)
+            if (ctl->listRows[i] == search) return VMValue((int)i);
+        return VMValue(-1);
+    });
+    tsInstance->registerNative("GuiTextListCtrl::sortNumerical", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        const int column = std::max(0, args[1].toInt());
+        const bool increasing = args.size() < 3 || args[2].toBool();
+        const int selectedRow=ctl->selectedRow;
+        auto columnText = [column](const std::string& row) {
+            size_t start = 0;
+            for (int i = 0; i < column; ++i) {
+                start = row.find('\t', start);
+                if (start == std::string::npos) return std::string();
+                ++start;
+            }
+            const size_t end = row.find('\t', start);
+            return row.substr(start, end == std::string::npos ? end : end - start);
+        };
+        std::vector<size_t> order(ctl->listRows.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const std::string lhs = columnText(ctl->listRows[a]);
+            const std::string rhs = columnText(ctl->listRows[b]);
+            char* lhsEnd = nullptr;
+            char* rhsEnd = nullptr;
+            const long lhsParsed = std::strtol(lhs.c_str(), &lhsEnd, 10);
+            const long rhsParsed = std::strtol(rhs.c_str(), &rhsEnd, 10);
+            const long lhsNumber = lhsEnd == lhs.c_str() ? 0 : lhsParsed;
+            const long rhsNumber = rhsEnd == rhs.c_str() ? 0 : rhsParsed;
+            if (lhsNumber != rhsNumber)
+                return increasing ? lhsNumber < rhsNumber : lhsNumber > rhsNumber;
+            std::string left = ctl->listRows[a], right = ctl->listRows[b];
+            std::transform(left.begin(), left.end(), left.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            std::transform(right.begin(), right.end(), right.begin(),
+                           [](unsigned char c) { return (char)std::tolower(c); });
+            return left<right;
+        });
+        std::vector<std::string> rows;
+        std::vector<int> ids;
+        std::map<std::string,std::string> styles;
+        rows.reserve(order.size());
+        ids.reserve(order.size());
+        for (size_t row=0;row<order.size();++row) {
+            const size_t i=order[row];
+            rows.push_back(ctl->listRows[i]);
+            ids.push_back(i < ctl->listRowIds.size() ? ctl->listRowIds[i] : 0);
+            for (const char* prefix:{"rowColor","rowStyle","rowActive"}) {
+                auto it=ctl->fields.find(std::string(prefix)+std::to_string(i));
+                if (it!=ctl->fields.end()) styles[std::string(prefix)+std::to_string(row)]=it->second;
+            }
+        }
+        ctl->listRows = std::move(rows);
+        ctl->listRowIds = std::move(ids);
+        for (auto it=ctl->fields.begin();it!=ctl->fields.end();) {
+            if (it->first.rfind("rowColor",0)==0||it->first.rfind("rowStyle",0)==0||it->first.rfind("rowActive",0)==0)
+                it=ctl->fields.erase(it);
+            else ++it;
+        }
+        ctl->fields.insert(styles.begin(),styles.end());
+        ctl->selectedRow=selectedRow>=0&&selectedRow<(int)ctl->listRows.size()?selectedRow:-1;
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTextListCtrl::scrollVisible", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        const int row = args[1].toInt();
+        if (!ctl || row < 0 || row >= (int)ctl->listRows.size()) return VMValue("");
+        float rowHeight = 14.0f;
+        if (Engine::instance().hasRenderer()) {
+            if (auto* font = Engine::instance().renderer().getFont()) rowHeight = (float)font->charHeight + 2.0f;
+        }
+        const std::string configuredHeight = GuiShared::field(*ctl, "rowHeight");
+        if (!configuredHeight.empty() && std::atof(configuredHeight.c_str()) > 0.0)
+            rowHeight = (float)std::atof(configuredHeight.c_str());
+        GuiControl* scroll = ctl->parent;
+        while (scroll && scroll->className != "GuiScrollCtrl") scroll = scroll->parent;
+        if (scroll) {
+            const float top = row * rowHeight;
+            if (top < scroll->scrollY) scroll->scrollY = top;
+            else if (top + rowHeight > scroll->scrollY + scroll->extentY)
+                scroll->scrollY = top + rowHeight - scroll->extentY;
+            const float maxScroll = std::max(0.0f, (float)ctl->listRows.size() * rowHeight - scroll->extentY);
+            scroll->scrollY = std::clamp(scroll->scrollY, 0.0f, maxScroll);
+        }
+        return VMValue("");
+    });
+    auto frameOffsets = [](GuiControl* ctl, const char* key) {
+        std::vector<int> offsets;
+        if (!ctl) return offsets;
+        std::istringstream input(GuiShared::field(*ctl, key));
+        int value;
+        while (input >> value) offsets.push_back(value);
+        return offsets;
+    };
+    auto storeFrameOffsets = [](GuiControl* ctl, const char* key, const std::vector<int>& offsets) {
+        if (!ctl) return;
+        std::ostringstream output;
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            if (i) output << ' ';
+            output << offsets[i];
+        }
+        const std::string value = output.str();
+        ctl->fields[key] = value;
+        if (auto* object = ctl->scriptObject()) object->fields[key] = VMValue(value);
+    };
+    auto balanceFrameOffsets = [frameOffsets,storeFrameOffsets](GuiControl* ctl,const char* key,bool horizontal) {
+        if (!ctl) return;
+        auto offsets=frameOffsets(ctl,key);
+        if (offsets.empty()) return;
+        const int extent=(int)(horizontal?ctl->extentX:ctl->extentY);
+        const int border=std::max(0,std::atoi(GuiShared::field(*ctl,"borderWidth","4").c_str()));
+        const int available=std::max(0,extent-(int)(offsets.size()-1)*border);
+        const auto otherOffsets=frameOffsets(ctl,horizontal?"rows":"columns");
+        const int otherCount=std::max(1,(int)otherOffsets.size());
+        std::vector<int> minimums(offsets.size(),0);
+        for (size_t frame=0;frame<offsets.size();++frame) {
+            for (int other=0;other<otherCount;++other) {
+                const int cell=horizontal?other*(int)offsets.size()+(int)frame
+                                         :(int)frame*otherCount+other;
+                int width=0,height=0;
+                const std::string extentText=GuiShared::field(*ctl,
+                    ("frameMinExtent"+std::to_string(cell)).c_str());
+                if (!extentText.empty()&&std::sscanf(extentText.c_str(),"%d %d",&width,&height)==2) {
+                    minimums[frame]=std::max(minimums[frame],std::max(0,horizontal?width:height));
+                } else if (cell>=0&&cell<(int)ctl->children.size()&&ctl->children[(size_t)cell]) {
+                    const GuiControl* child=ctl->children[(size_t)cell];
+                    minimums[frame]=std::max(minimums[frame],std::max(0,(int)std::ceil(
+                        horizontal?child->minExtentX:child->minExtentY)));
                 }
             }
         }
-        return VMValue(1);
+        const int totalMinimum=std::accumulate(minimums.begin(),minimums.end(),0);
+        if (totalMinimum>0&&totalMinimum<=available) {
+            const int extra=available-totalMinimum;
+            const int each=extra/(int)offsets.size(),remainder=extra%(int)offsets.size();
+            int position=0;
+            for (size_t frame=0;frame<offsets.size();++frame) {
+                offsets[frame]=position;
+                position+=minimums[frame]+each+(frame<(size_t)remainder?1:0)+border;
+            }
+        } else {
+            const float frameSize=(float)(extent-(int)(offsets.size()-1)*border)/(float)offsets.size();
+            for (size_t i=0;i<offsets.size();++i)
+                offsets[i]=(int)((float)i*(frameSize+(float)border));
+        }
+        storeFrameOffsets(ctl,key,offsets);
+        GuiRenderer::layoutFrameSet(ctl);
+    };
+    tsInstance->registerNative("GuiFrameSetCtrl::getColumnCount", [getListCtrl, frameOffsets](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue((int)frameOffsets(ctl, "columns").size());
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::getRowCount", [getListCtrl, frameOffsets](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue((int)frameOffsets(ctl, "rows").size());
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::getColumnOffset", [getListCtrl, frameOffsets](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        const auto offsets = frameOffsets(getListCtrl(args[0].toString()), "columns");
+        const int index = args[1].toInt();
+        if (index < 0 || index >= (int)offsets.size()) {
+            Console::instance().printf(LogLevel::Error,"GuiFrameSetCtrl::getColumnOffset: invalid index [%d]",index);
+            return VMValue(0);
+        }
+        return VMValue(offsets[index]);
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::getRowOffset", [getListCtrl, frameOffsets](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        const auto offsets = frameOffsets(getListCtrl(args[0].toString()), "rows");
+        const int index = args[1].toInt();
+        if (index < 0 || index >= (int)offsets.size()) {
+            Console::instance().printf(LogLevel::Error,"GuiFrameSetCtrl::getRowOffset: invalid index [%d]",index);
+            return VMValue(0);
+        }
+        return VMValue(offsets[index]);
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::addColumn", [getListCtrl, frameOffsets, storeFrameOffsets, balanceFrameOffsets](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (ctl) {
+            auto offsets = frameOffsets(ctl, "columns");
+            offsets.push_back(0);
+            storeFrameOffsets(ctl, "columns", offsets);
+            balanceFrameOffsets(ctl,"columns",true);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::addRow", [getListCtrl, frameOffsets, storeFrameOffsets, balanceFrameOffsets](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (ctl) {
+            auto offsets = frameOffsets(ctl, "rows");
+            offsets.push_back(0);
+            storeFrameOffsets(ctl, "rows", offsets);
+            balanceFrameOffsets(ctl,"rows",false);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::setColumnOffset", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl) GuiRenderer::setFrameSetColumnOffset(ctl, args[1].toInt(), args[2].toInt());
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::setRowOffset", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (ctl) GuiRenderer::setFrameSetRowOffset(ctl, args[1].toInt(), args[2].toInt());
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::removeColumn", [getListCtrl, frameOffsets, storeFrameOffsets, balanceFrameOffsets](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        auto offsets = frameOffsets(ctl, "columns");
+        if (offsets.empty()) {
+            Console::instance().printf(LogLevel::Error,"GuiFrameSetCtrl::removeColumn: no columns to remove");
+            return VMValue("");
+        }
+        offsets.pop_back();
+        storeFrameOffsets(ctl, "columns", offsets);
+        balanceFrameOffsets(ctl,"columns",true);
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::removeRow", [getListCtrl, frameOffsets, storeFrameOffsets, balanceFrameOffsets](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        auto offsets = frameOffsets(ctl, "rows");
+        if (offsets.empty()) {
+            Console::instance().printf(LogLevel::Error,"GuiFrameSetCtrl::removeRow: no rows to remove");
+            return VMValue("");
+        }
+        offsets.pop_back();
+        storeFrameOffsets(ctl, "rows", offsets);
+        balanceFrameOffsets(ctl,"rows",false);
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::frameBorder", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString())) {
+            const std::string key = "frameBorder" + std::to_string(args[1].toInt());
+            const std::string value = args.size() > 2 ? args[2].toString() : "dynamic";
+            ctl->fields[key] = value;
+            if (auto* object = ctl->scriptObject()) object->fields[key] = VMValue(value);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::frameMovable", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString())) {
+            const std::string key = "frameMovable" + std::to_string(args[1].toInt());
+            const std::string value = args.size() > 2 ? args[2].toString() : "dynamic";
+            ctl->fields[key] = value;
+            if (auto* object = ctl->scriptObject()) object->fields[key] = VMValue(value);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiFrameSetCtrl::frameMinExtent", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 4) return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString())) {
+            const std::string key = "frameMinExtent" + std::to_string(args[1].toInt());
+            const std::string value = std::to_string(std::max(0, args[2].toInt())) + " " +
+                                      std::to_string(std::max(0, args[3].toInt()));
+            ctl->fields[key] = value;
+            if (auto* object = ctl->scriptObject()) object->fields[key] = VMValue(value);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("scrollToTag", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        if (!ctl || args.size() < 2) return VMValue("");
+        const int tagId = args[1].toInt();
+        float tagY = 0;
+        auto position = ctl->mlTagPositions.find(tagId);
+        if (position != ctl->mlTagPositions.end()) {
+            tagY = position->second;
+        } else {
+            size_t markerAt=std::string::npos;
+            for (size_t open=ctl->text.find("<tag:");open!=std::string::npos;
+                 open=ctl->text.find("<tag:",open+5)) {
+                const size_t close=ctl->text.find('>',open+5);
+                if (close==std::string::npos) break;
+                if (std::atoi(ctl->text.substr(open+5,close-open-5).c_str())==tagId) {
+                    markerAt=open;
+                    break;
+                }
+            }
+            if (markerAt==std::string::npos) {
+                Console::instance().printf(LogLevel::Warn,
+                    "GuiMLTextCtrl::scrollToTag - tag id %d not found!",tagId);
+                return VMValue("");
+            }
+            const float width=std::max(1.0f,ctl->extentX-4.0f);
+            Renderer* renderer=Engine::instance().hasRenderer()?&Engine::instance().renderer():nullptr;
+            Font* baseFont=renderer?renderer->getFont():nullptr;
+            Font* font=baseFont;
+            std::string fontName=font?font->fontName:"";
+            int fontSize=font?font->fontSize:12;
+            std::vector<std::pair<std::string,int>> fontStack;
+            std::vector<float> tabStops;
+            float leftMargin=0.0f,rightMargin=width,pen=0.0f;
+            float clipRight=-1.0f;
+            float lineTop=0.0f,lineHeight=baseFont?(float)baseFont->charHeight:12.0f;
+            bool lineHasContent=false;
+            auto measure=[&](const std::string& text) {
+                return font?font->measure(text.c_str(),1.0f).x:(float)text.size()*8.0f;
+            };
+            auto breakLine=[&]() {
+                lineTop+=lineHeight;
+                lineHeight=baseFont?(float)baseFont->charHeight:12.0f;
+                pen=leftMargin;
+                lineHasContent=false;
+            };
+            auto parseMargin=[&](const std::string& value,bool percent) {
+                const float parsed=std::strtof(value.c_str(),nullptr);
+                return percent?width*parsed/100.0f:parsed;
+            };
+            auto placeText=[&](const std::string& run) {
+                size_t cursor=0;
+                while (cursor<run.size()) {
+                    while (cursor<run.size()&&run[cursor]==' ') {
+                        const float space=measure(" ");
+                        if (pen>leftMargin&&pen+space>rightMargin) breakLine();
+                        else pen+=space;
+                        ++cursor;
+                    }
+                    if (cursor>=run.size()) break;
+                    size_t end=run.find(' ',cursor);
+                    if (end==std::string::npos) end=run.size();
+                    const std::string word=run.substr(cursor,end-cursor);
+                    const float wordWidth=measure(word);
+                    if (clipRight>=0.0f) {
+                        const float available=std::max(0.0f,std::min(rightMargin,clipRight)-pen);
+                        float visibleWidth=0.0f;
+                        size_t visibleChars=0;
+                        while (visibleChars<word.size()) {
+                            const float nextWidth=measure(word.substr(0,visibleChars+1));
+                            if (nextWidth>available) break;
+                            visibleWidth=nextWidth;
+                            ++visibleChars;
+                        }
+                        pen+=visibleWidth;
+                        lineHasContent|=visibleChars>0;
+                        cursor=end;
+                        continue;
+                    }
+                    if (pen+wordWidth>rightMargin) {
+                        if (lineHasContent) { breakLine(); continue; }
+                        size_t split=cursor;
+                        float used=0.0f;
+                        while (split<end) {
+                            const float charWidth=measure(run.substr(split,1));
+                            if (split>cursor&&pen+used+charWidth>rightMargin) break;
+                            used+=charWidth;
+                            ++split;
+                            if (pen+used>rightMargin) break;
+                        }
+                        if (split==cursor) ++split;
+                        pen+=used;
+                        lineHasContent=true;
+                        cursor=split;
+                        if (cursor<end) breakLine();
+                    } else {
+                        pen+=wordWidth;
+                        lineHasContent=true;
+                        cursor=end;
+                    }
+                }
+            };
+            for (size_t i=0;i<markerAt;) {
+                if (ctl->text[i]=='<') {
+                    const size_t close=ctl->text.find('>',i+1);
+                    if (close!=std::string::npos&&close<markerAt) {
+                        const std::string rawTag=ctl->text.substr(i+1,close-i-1);
+                        const std::string tag=lowerName(rawTag);
+                        if (tag=="br"||tag=="br/"||tag=="br /") breakLine();
+                        else if (tag.rfind("font:",0)==0) {
+                            const std::string descriptor=rawTag.substr(5);
+                            const size_t colon=descriptor.rfind(':');
+                            if (colon!=std::string::npos) {
+                                fontName=descriptor.substr(0,colon);
+                                fontSize=std::max(1,std::atoi(descriptor.c_str()+colon+1));
+                                font=renderer?renderer->getFont(fontName.c_str(),fontSize):baseFont;
+                                if (!font) font=baseFont;
+                                if (font) lineHeight=std::max(lineHeight,(float)font->charHeight);
+                            }
+                        } else if (tag=="spush") fontStack.emplace_back(fontName,fontSize);
+                        else if (tag=="spop"&&!fontStack.empty()) {
+                            fontName=fontStack.back().first; fontSize=fontStack.back().second; fontStack.pop_back();
+                            font=renderer?renderer->getFont(fontName.c_str(),fontSize):baseFont;
+                            if (!font) font=baseFont;
+                            if (font) lineHeight=std::max(lineHeight,(float)font->charHeight);
+                        } else if (tag.rfind("lmargin%:",0)==0) {
+                            leftMargin=parseMargin(rawTag.substr(9),true);
+                            if (!lineHasContent||pen<leftMargin) pen=leftMargin;
+                        } else if (tag.rfind("lmargin:",0)==0) {
+                            leftMargin=parseMargin(rawTag.substr(8),false);
+                            if (!lineHasContent||pen<leftMargin) pen=leftMargin;
+                        } else if (tag.rfind("rmargin%:",0)==0)
+                            rightMargin=std::min(width,parseMargin(rawTag.substr(9),true));
+                        else if (tag.rfind("rmargin:",0)==0)
+                            rightMargin=std::min(width,parseMargin(rawTag.substr(8),false));
+                        else if (tag.rfind("tab:",0)==0) {
+                            tabStops.clear();
+                            std::string values=rawTag.substr(4),value;
+                            for (char c:values) {
+                                if (c==',') { if (!value.empty()) tabStops.push_back(std::strtof(value.c_str(),nullptr)); value.clear(); }
+                                else value+=c;
+                            }
+                            if (!value.empty()) tabStops.push_back(std::strtof(value.c_str(),nullptr));
+                        } else if (tag.rfind("clip%:",0)==0) {
+                            clipRight=pen+width*std::strtof(rawTag.substr(6).c_str(),nullptr)/100.0f;
+                        } else if (tag.rfind("clip:",0)==0) {
+                            clipRight=pen+std::strtof(rawTag.substr(5).c_str(),nullptr);
+                        } else if (tag=="/clip") {
+                            clipRight=-1.0f;
+                        } else if (tag=="sbreak") {
+                            breakLine();
+                        } else if (tag.rfind("bitmap:",0)==0) {
+                            Texture* bitmap=renderer?renderer->loadTexture(rawTag.substr(7).c_str()):nullptr;
+                            const float bitmapWidth=bitmap?(float)bitmap->width:0.0f;
+                            if (bitmap) lineHeight=std::max(lineHeight,(float)bitmap->height);
+                            if (pen+bitmapWidth>rightMargin&&lineHasContent) breakLine();
+                            pen+=bitmapWidth; lineHasContent=true;
+                        }
+                        i=close+1;
+                        continue;
+                    }
+                }
+                if (ctl->text[i]=='\n') { breakLine(); ++i; continue; }
+                if (ctl->text[i]=='\t') {
+                    const auto next=std::find_if(tabStops.begin(),tabStops.end(),[&](float stop) { return stop>pen; });
+                    pen=next!=tabStops.end()?*next:pen+measure(" ");
+                    ++i; continue;
+                }
+                size_t end=i;
+                while (end<markerAt&&ctl->text[end]!='<'&&ctl->text[end]!='\n'&&ctl->text[end]!='\t') ++end;
+                placeText(ctl->text.substr(i,end-i));
+                i=end;
+            }
+            tagY=lineTop;
+        }
+        GuiControl* content=ctl;
+        GuiControl* scroll=ctl->parent;
+        if (scroll&&scroll->className=="GuiScrollContentCtrl") {
+            content=scroll;
+            scroll=content->parent;
+        }
+        if (!scroll || scroll->className != "GuiScrollCtrl") return VMValue("");
+        const float top = content->posY + tagY;
+        if (top < scroll->scrollY) scroll->scrollY = top;
+        else if (top + 1 > scroll->scrollY + scroll->extentY)
+            scroll->scrollY = top + 1 - scroll->extentY;
+        const float maxScroll = std::max(0.0f, scroll->contentH - scroll->extentY);
+        scroll->scrollY = std::clamp(scroll->scrollY, 0.0f, maxScroll);
+        return VMValue("");
     });
     tsInstance->registerNative("setVisible", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
@@ -5647,15 +9345,22 @@ bool ScriptEngine::init() {
                      state.velocity.y, state.velocity.z);
             return VMValue(value);
         }
+        if (ShapeBase* shape=EngineObjects::get<ShapeBase>(objectName)) {
+            Point3F velocity=shape->velocity;
+            if (auto* player=dynamic_cast<PlayerObject*>(shape)) velocity=player->state.velocity;
+            char value[96];
+            std::snprintf(value,sizeof(value),"%g %g %g",velocity.x,velocity.y,velocity.z);
+            return VMValue(value);
+        }
         if (auto* object = ScriptEngine::instance().findObject(args[0].toString().c_str()))
             return object->fields["velocity"];
         return VMValue("");
     });
     auto setVelocity = [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
+        const std::string handle=args[0].toString();
         char* end = nullptr;
-        const long id = std::strtol(args[0].toString().c_str(), &end, 10);
-        if (!end || *end != '\0' || id <= 0) return VMValue(0);
+        const long id = std::strtol(handle.c_str(), &end, 10);
         Point3F velocity;
         if (args.size() == 2 ? !parseVector(args[1], velocity) : args.size() == 4) {
             if (args.size() == 4) velocity = {args[1].toFloat(), args[2].toFloat(), args[3].toFloat()};
@@ -5663,7 +9368,22 @@ bool ScriptEngine::init() {
         } else if (args.size() != 2) return VMValue(0);
         if (!std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.z))
             return VMValue(0);
-        return VMValue(ScriptEngine::instance().mutateVelocity((int)id, velocity) ? 1 : 0);
+        if (end&&*end=='\0'&&id>0&&ScriptEngine::instance().mutateVelocity((int)id,velocity))
+            return VMValue(1);
+        if (ShapeBase* shape=EngineObjects::get<ShapeBase>(handle)) {
+            if (auto* player=dynamic_cast<PlayerObject*>(shape)) player->setVelocity(velocity);
+            else shape->velocity=velocity;
+            if (shape->script)
+                shape->script->fields["velocity"]=VMValue(std::to_string(velocity.x)+" "+
+                    std::to_string(velocity.y)+" "+std::to_string(velocity.z));
+            return VMValue(1);
+        }
+        if (auto* object=ScriptEngine::instance().findObject(handle.c_str())) {
+            object->fields["velocity"]=VMValue(std::to_string(velocity.x)+" "+
+                std::to_string(velocity.y)+" "+std::to_string(velocity.z));
+            return VMValue(1);
+        }
+        return VMValue(0);
     };
     tsInstance->registerNative("setVelocity", setVelocity);
     auto threadMutation = [](const auto& args, int operation) -> VMValue {
@@ -5882,6 +9602,9 @@ bool ScriptEngine::init() {
         if (args.size() >= 2) {
             auto* ctl = getListCtrl(args[0].toString());
             if (ctl) {
+                // GuiControl's retail setScriptValue is a no-op; only its
+                // concrete control subclasses define value semantics.
+                if (ctl->className == "GuiControl") return VMValue(1);
                 if (ctl->className == "GuiRadioCtrl" || ctl->className == "ShellRadioButton" || ctl->className == "GuiCheckBoxCtrl")
                     ctl->checked = args[1].toBool();
                 else if (ctl->className == "ShellTabButton" || ctl->className == "GuiTabButton")
@@ -5902,6 +9625,26 @@ bool ScriptEngine::init() {
                     ctl->hudValue = (float)args[1].toDouble();
                     ctl->hudValueSet = true;
                     ctl->fields["value"] = args[1].toString();
+                }
+                else if (ctl->className == "GuiBitmapCtrl" && args.size() >= 3) {
+                    int x=args[1].toInt(),y=args[2].toInt();
+                    if (Engine::instance().hasRenderer()&&!ctl->bitmap.empty()) {
+                        const std::string path=ctl->bitmap.rfind("textures/",0)==0
+                            ?ctl->bitmap:"textures/"+ctl->bitmap;
+                        if (Texture* bitmap=Engine::instance().renderer().loadTexture(path.c_str());
+                            bitmap&&bitmap->loaded) {
+                            x=guiBitmapStartOffset(x,bitmap->width);
+                            y=guiBitmapStartOffset(y,bitmap->height);
+                        } else {
+                            x=guiBitmapStartOffset(x,0);
+                            y=guiBitmapStartOffset(y,0);
+                        }
+                    } else {
+                        x=guiBitmapStartOffset(x,0);
+                        y=guiBitmapStartOffset(y,0);
+                    }
+                    ctl->fields["bitmapStartPoint"] = std::to_string(x) + " " + std::to_string(y);
+                    return VMValue(1);
                 }
                 else if (ctl->className.find("Window") != std::string::npos && args.size() >= 4) {
                     ctl->posX = (float)args[1].toInt();
@@ -5930,12 +9673,16 @@ bool ScriptEngine::init() {
         if (args.empty()) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl) return VMValue(0);
+        // GuiControl's default getScriptValue returns NULL in retail.
+        if (ctl->className == "GuiControl") return VMValue("");
         if (ctl->className.find("Slider") != std::string::npos)
             return VMValue(ctl->sliderValue);  // GuiSliderCtrl::getValue: the value in its range
         if (ctl->className == "GuiProgressCtrl" || ctl->className.find("Hud") == 0)
             return VMValue(ctl->hudValueSet ? ctl->hudValue : 0.0f);
         if (ctl->className.find("CheckBox") != std::string::npos || ctl->className.find("Radio") != std::string::npos || ctl->className.find("Toggle") != std::string::npos)
             return VMValue(ctl->checked ? 1 : 0);
+        if (ctl->selectedRow >= 0 && ctl->selectedRow < (int)ctl->listRows.size())
+            return VMValue(ctl->listRows[ctl->selectedRow]);
         return VMValue(ctl->text);
     });
     tsInstance->registerNative("getExtent", [getListCtrl](const auto& args) -> VMValue {
@@ -5944,7 +9691,103 @@ bool ScriptEngine::init() {
         if (!ctl) return VMValue("0 0");
         return VMValue(std::to_string((int)ctl->extentX) + " " + std::to_string((int)ctl->extentY));
     });
-    tsInstance->registerNative("getPosition", [getListCtrl](const auto& args) -> VMValue {
+    tsInstance->registerNative("GuiControl::getMinExtent", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("0 0");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("0 0");
+        return VMValue(std::to_string((int)ctl->minExtentX) + " " + std::to_string((int)ctl->minExtentY));
+    });
+    auto terrainPreviewPoint = [getListCtrl](const auto& args, const char* key) {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        float x = 0.0f, y = 0.0f;
+        if (ctl) {
+            x = (float)std::atof(ctl->fields[(std::string(key) + "X").c_str()].c_str());
+            y = (float)std::atof(ctl->fields[(std::string(key) + "Y").c_str()].c_str());
+        }
+        return std::pair<GuiControl*, std::pair<float, float>>(ctl, {x, y});
+    };
+    tsInstance->registerNative("GuiTerrPreviewCtrl::getOrigin", [terrainPreviewPoint](const auto& args) -> VMValue {
+        auto [ctl, point] = terrainPreviewPoint(args, "terrainPreviewOrigin");
+        char value[64];
+        std::snprintf(value, sizeof(value), "%f %f", (double)point.first, (double)-point.second);
+        return VMValue(ctl ? value : "0.000000 0.000000");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::getRoot", [terrainPreviewPoint](const auto& args) -> VMValue {
+        auto [ctl, point] = terrainPreviewPoint(args, "terrainPreviewRoot");
+        char value[64];
+        std::snprintf(value, sizeof(value), "%f %f", (double)point.first, (double)-point.second);
+        return VMValue(ctl ? value : "0.000000 0.000000");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::setOrigin", [getListCtrl, updateTerrainPreview](const auto& args) -> VMValue {
+        if (args.size() >= 3) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                const float x = args[1].toFloat(), y = args[2].toFloat();
+                if (!std::isfinite(x) || !std::isfinite(y)) return VMValue("");
+                ctl->fields["terrainPreviewOriginX"] = std::to_string(x);
+                ctl->fields["terrainPreviewOriginY"] = std::to_string(-y);
+                updateTerrainPreview(ctl);
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::setRoot", [getListCtrl, updateTerrainPreview](const auto& args) -> VMValue {
+        if (!args.empty()) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                const double x = std::atof(ctl->fields["terrainPreviewRootX"].c_str()) +
+                                 std::atof(ctl->fields["terrainPreviewOriginX"].c_str());
+                const double y = std::atof(ctl->fields["terrainPreviewRootY"].c_str()) +
+                                 std::atof(ctl->fields["terrainPreviewOriginY"].c_str());
+                ctl->fields["terrainPreviewRootX"] = std::to_string(x);
+                ctl->fields["terrainPreviewRootY"] = std::to_string(y);
+                ctl->fields["terrainPreviewOriginX"] = "0";
+                ctl->fields["terrainPreviewOriginY"] = "0";
+                updateTerrainPreview(ctl);
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTerrPreviewCtrl::reset", [getListCtrl, updateTerrainPreview](const auto& args) -> VMValue {
+        if (!args.empty()) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                ctl->fields["terrainPreviewRootX"] = "0";
+                ctl->fields["terrainPreviewRootY"] = "0";
+                ctl->fields["terrainPreviewOriginX"] = "0";
+                ctl->fields["terrainPreviewOriginY"] = "0";
+                updateTerrainPreview(ctl);
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiMLTextCtrl::addText", [getListCtrl,scrollToControlTop](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        if (auto* ctl = getListCtrl(args[0].toString())) {
+            ctl->text += args[1].toString();
+            ctl->mlTagPositions.clear();
+            if (args.size() > 2 && args[2].toBool()) {
+                ctl->cursorPos = 0;
+                scrollToControlTop(ctl);
+            }
+        }
+        return VMValue(1);
+    });
+    tsInstance->registerNative("GuiMLTextCtrl::setCursorPosition", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue(0);
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue(0);
+        const int position = args.size() > 1 ? args[1].toInt() : 0;
+        const int length=(int)ctl->text.size();
+        if (position < 0) {
+            ctl->cursorPos = 0;
+            return VMValue(1);
+        }
+        if (length>0&&position>=length-1) {
+            ctl->cursorPos = length;
+            return VMValue(1);
+        }
+        ctl->cursorPos = std::min(position,length);
+        return VMValue(0);
+    });
+    tsInstance->registerNative("getPosition", [getListCtrl, getPosition](const auto& args) -> VMValue {
         if (args.empty()) return VMValue("0 0");
         char* end = nullptr;
         const std::string value = args[0].toString();
@@ -5960,7 +9803,7 @@ bool ScriptEngine::init() {
             return VMValue("0 0 0");
         }
         auto* ctl = getListCtrl(args[0].toString());
-        if (!ctl) return VMValue("0 0");
+        if (!ctl) return getPosition(args);
         return VMValue(std::to_string((int)ctl->posX) + " " + std::to_string((int)ctl->posY));
     });
     tsInstance->registerNative("getGroup", [getListCtrl](const auto& args) -> VMValue {
@@ -5971,6 +9814,15 @@ bool ScriptEngine::init() {
             return object->internals["__parent"];
         return VMValue("");
     });
+    auto allocateTreeItemId=[](GuiControl* tree) {
+        if (!tree) return 0;
+        if (!tree->freeTreeItemIds.empty()) {
+            const int id=tree->freeTreeItemIds.back();
+            tree->freeTreeItemIds.pop_back();
+            return id;
+        }
+        return tree->nextTreeItemId++;
+    };
     tsInstance->registerNative("getChild", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue("");
         auto* ctl = getListCtrl(args[0].toString());
@@ -6013,6 +9865,49 @@ bool ScriptEngine::init() {
         if (!ctl->menuItems.empty()) return VMValue((int32_t)ctl->menuItems.size());
         return VMValue((int32_t)ctl->listRows.size());
     });
+    tsInstance->registerNative("GuiTreeViewCtrl::getItemCount", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue(ctl ? (int)ctl->treeItems.size() : 0);
+    });
+    tsInstance->registerNative("GuiTreeViewCtrl::getParent", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue(0);
+        const int id = args[1].toInt();
+        for (const auto& item : ctl->treeItems)
+            if (item.id == id) return VMValue(item.parent);
+        return VMValue(0);
+    });
+    tsInstance->registerNative("GuiTreeView::open", [getListCtrl,allocateTreeItemId](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        auto* tree = getListCtrl(args[0].toString());
+        if (!tree) return VMValue("");
+        ScriptObject* root = args.size() > 1
+            ? ScriptEngine::instance().findObject(args[1].toString().c_str()) : nullptr;
+        if (!root || !ScriptEngine::instance().isSimSet(root)) return VMValue("");
+        tree->treeItems.clear();
+        tree->freeTreeItemIds.clear();
+        tree->selectedTreeItem = 0;
+        tree->nextTreeItemId = 1;
+        tree->fields["treeRoot"] = root->name;
+        std::function<void(ScriptObject*, int, int)> appendChildren =
+            [&](ScriptObject* group, int parentId, int depth) {
+                if (!group || depth >= 64) return;
+                const int count = std::clamp(group->internals["__childCount"].toInt(), 0, 65536);
+                for (int i = 0; i < count; ++i) {
+                    const std::string name = group->internals["__child" + std::to_string(i)].toString();
+                    ScriptObject* child = ScriptEngine::instance().findObject(name.c_str());
+                    if (!child) continue;
+                    const int id = allocateTreeItemId(tree);
+                    const bool group=ScriptEngine::instance().isSimSet(child);
+                    tree->treeItems.push_back({id, parentId, child->name,
+                                               std::to_string(ScriptEngine::instance().objectId(child)), group, group});
+                    if (group) appendChildren(child, id, depth + 1);
+                }
+            };
+        appendChildren(root, 0, 0);
+        return VMValue("");
+    });
     tsInstance->registerNative("getFirstRootItem", [getListCtrl](const auto& args) -> VMValue {
         if (args.empty()) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
@@ -6021,12 +9916,21 @@ bool ScriptEngine::init() {
             if (item.parent == 0) return VMValue(item.id);
         return VMValue(0);
     });
-    tsInstance->registerNative("insertItem", [getListCtrl](const auto& args) -> VMValue {
-        if (args.size() < 4) return VMValue(0);
+    tsInstance->registerNative("insertItem", [getListCtrl,allocateTreeItemId](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl || ctl->className != "GuiTreeView") return VMValue(0);
-        const int id = ctl->nextTreeItemId++;
-        ctl->treeItems.push_back({id, args[1].toInt(), args[2].toString(), args[3].toString(), false});
+        const int parent = args[1].toInt();
+        if (parent < 0 || (parent != 0 && std::none_of(ctl->treeItems.begin(), ctl->treeItems.end(),
+                [parent](const GuiControl::TreeItem& item) { return item.id == parent; })))
+            return VMValue(0);
+        const int id = allocateTreeItemId(ctl);
+        GuiControl::TreeItem item{id,parent,args[2].toString(),
+                                  args.size()>3?args[3].toString():std::string(),false};
+        if (args.size()>4) item.icon=args[4].toString();
+        if (args.size()>5) item.normalImage=args[5].toInt();
+        if (args.size()>6) item.expandedImage=args[6].toInt();
+        ctl->treeItems.push_back(std::move(item));
         return VMValue(id);
     });
     tsInstance->registerNative("getNextSibling", [getListCtrl](const auto& args) -> VMValue {
@@ -6077,14 +9981,87 @@ bool ScriptEngine::init() {
             if (item.id == args[1].toInt()) return VMValue(item.data);
         return VMValue("");
     });
+    tsInstance->registerNative("CreatorTree::addGroup", [getListCtrl,allocateTreeItemId](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue(-1);
+        auto* tree=getListCtrl(args[0].toString());
+        if (!tree||tree->className!="GuiTreeView") return VMValue(-1);
+        const int parent=args[1].toInt();
+        if (parent!=0&&std::none_of(tree->treeItems.begin(),tree->treeItems.end(),
+            [parent](const GuiControl::TreeItem& item) { return item.id==parent&&item.isGroup; })) return VMValue(-1);
+        for (const auto& item:tree->treeItems)
+            if (item.parent==parent&&item.isGroup&&strcasecmp(item.text.c_str(),args[2].toString().c_str())==0)
+                return VMValue(item.id);
+        const int id=allocateTreeItemId(tree);
+        tree->treeItems.push_back({id,parent,args[2].toString(),"",true,true});
+        return VMValue(id);
+    });
+    tsInstance->registerNative("CreatorTree::addItem", [getListCtrl,allocateTreeItemId](const auto& args) -> VMValue {
+        if (args.size()<4) return VMValue(-1);
+        auto* tree=getListCtrl(args[0].toString());
+        if (!tree||tree->className!="GuiTreeView") return VMValue(-1);
+        const int parent=args[1].toInt();
+        if (std::none_of(tree->treeItems.begin(),tree->treeItems.end(),
+            [parent](const GuiControl::TreeItem& item) { return item.id==parent&&item.isGroup; })) return VMValue(-1);
+        const int id=allocateTreeItemId(tree);
+        tree->treeItems.push_back({id,parent,args[2].toString(),args[3].toString(),false,false});
+        return VMValue(id);
+    });
+    tsInstance->registerNative("CreatorTree::getName", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* tree=getListCtrl(args[0].toString());
+        if (!tree) return VMValue("");
+        for (const auto& item:tree->treeItems) if (item.id==args[1].toInt()) return VMValue(item.text);
+        return VMValue("");
+    });
+    tsInstance->registerNative("CreatorTree::getParent", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(-1);
+        auto* tree=getListCtrl(args[0].toString());
+        if (!tree) return VMValue(-1);
+        for (const auto& item:tree->treeItems) if (item.id==args[1].toInt()) return VMValue(item.parent);
+        return VMValue(-1);
+    });
+    tsInstance->registerNative("CreatorTree::getSelected", [getListCtrl](const auto& args) -> VMValue {
+        auto* tree=getListCtrl(args.empty()?"":args[0].toString());
+        return VMValue(tree&&tree->selectedTreeItem!=0?tree->selectedTreeItem:-1);
+    });
+    tsInstance->registerNative("CreatorTree::getValue", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue("");
+        auto* tree=getListCtrl(args[0].toString());
+        if (!tree) return VMValue("");
+        for (const auto& item:tree->treeItems) if (item.id==args[1].toInt()) return VMValue(item.data);
+        return VMValue("");
+    });
+    tsInstance->registerNative("CreatorTree::isGroup", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<2) return VMValue(0);
+        auto* tree=getListCtrl(args[0].toString());
+        if (!tree) return VMValue(0);
+        for (const auto& item:tree->treeItems) if (item.id==args[1].toInt()) return VMValue(item.isGroup?1:0);
+        return VMValue(0);
+    });
+    tsInstance->registerNative("CreatorTree::fileNameMatch", [](const auto& args) -> VMValue {
+        if (args.size()<4) return VMValue(0);
+        std::string world=args[1].toString(),type=args[2].toString(),filename=args[3].toString();
+        if (world.empty()||filename.size()<type.size()+1) return VMValue(0);
+        auto fold=[](char c) { return (char)std::tolower((unsigned char)c); };
+        if (fold(filename[0])!=fold(world[0])) return VMValue(0);
+        for (size_t i=0;i<type.size();++i) if (fold(filename[i+1])!=fold(type[i])) return VMValue(0);
+        return VMValue(1);
+    });
+    tsInstance->registerNative("CreatorTree::clear", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* tree=getListCtrl(args.empty()?"":args[0].toString())) {
+            tree->treeItems.clear(); tree->freeTreeItemIds.clear();
+            tree->selectedTreeItem=0; tree->nextTreeItemId=1;
+        }
+        return VMValue("");
+    });
     tsInstance->registerNative("editItem", [getListCtrl](const auto& args) -> VMValue {
-        if (args.size() < 3) return VMValue(0);
+        if (args.size() < 4) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl || ctl->className != "GuiTreeView") return VMValue(0);
         for (auto& item : ctl->treeItems) {
             if (item.id == args[1].toInt()) {
                 item.text = args[2].toString();
-                if (args.size() > 3) item.data = args[3].toString();
+                item.data = args[3].toString();
                 return VMValue(1);
             }
         }
@@ -6094,7 +10071,13 @@ bool ScriptEngine::init() {
         if (args.size() < 2) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl || ctl->className != "GuiTreeView") return VMValue(0);
-        ctl->selectedTreeItem = args[1].toInt();
+        const int id = args[1].toInt();
+        if (std::none_of(ctl->treeItems.begin(), ctl->treeItems.end(),
+                         [id](const GuiControl::TreeItem& item) { return item.id == id; }))
+            return VMValue(0);
+        const bool select = args.size() < 3 || args[2].toBool();
+        if (select) ctl->selectedTreeItem = id;
+        else if (ctl->selectedTreeItem == id) ctl->selectedTreeItem = 0;
         return VMValue(1);
     });
     tsInstance->registerNative("getSelectedItem", [getListCtrl](const auto& args) -> VMValue {
@@ -6107,7 +10090,10 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl || ctl->className != "GuiTreeView") return VMValue(0);
         for (auto& item : ctl->treeItems)
-            if (item.id == args[1].toInt()) { item.expanded = true; return VMValue(1); }
+            if (item.id == args[1].toInt()) {
+                item.expanded = args.size() < 3 || args[2].toBool();
+                return VMValue(1);
+            }
         return VMValue(0);
     });
     tsInstance->registerNative("collapseItem", [getListCtrl](const auto& args) -> VMValue {
@@ -6123,6 +10109,16 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl || ctl->className != "GuiTreeView") return VMValue(0);
         const int id = args[1].toInt();
+        if (id == 0) {
+            ctl->treeItems.clear();
+            ctl->freeTreeItemIds.clear();
+            ctl->selectedTreeItem = 0;
+            ctl->nextTreeItemId = 1;
+            return VMValue(1);
+        }
+        if (std::none_of(ctl->treeItems.begin(), ctl->treeItems.end(),
+                         [id](const GuiControl::TreeItem& item) { return item.id == id; }))
+            return VMValue(0);
         std::set<int> doomed{id};
         bool changed = true;
         while (changed) {
@@ -6130,6 +10126,8 @@ bool ScriptEngine::init() {
             for (const auto& item : ctl->treeItems)
                 if (doomed.count(item.parent) && doomed.insert(item.id).second) changed = true;
         }
+        for (auto item=doomed.rbegin();item!=doomed.rend();++item)
+            ctl->freeTreeItemIds.push_back(*item);
         ctl->treeItems.erase(std::remove_if(ctl->treeItems.begin(), ctl->treeItems.end(),
             [&](const GuiControl::TreeItem& item) { return doomed.count(item.id) != 0; }),
             ctl->treeItems.end());
@@ -6229,7 +10227,18 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("scrollToTop", [getListCtrl](const auto& args) -> VMValue {
         if (!args.empty()) {
             auto* ctl = getListCtrl(args[0].toString());
-            if (ctl) ctl->scrollY = 0;
+            if (ctl) {
+                GuiControl* scroll=ctl;
+                while (scroll&&scroll->className!="GuiScrollCtrl") scroll=scroll->parent;
+                if (scroll) {
+                    const float contentHeight=std::max(scroll->contentH,ctl->contentH);
+                    scroll->scrollY=std::max(0.0f,contentHeight-scroll->extentY);
+                } else if (ctl->className=="GuiScrollCtrl") {
+                    ctl->scrollY=std::max(0.0f,ctl->contentH-ctl->extentY);
+                } else {
+                    ctl->scrollY = 0;
+                }
+            }
         }
         return VMValue(1);
     });
@@ -6237,6 +10246,10 @@ bool ScriptEngine::init() {
         if (!args.empty()) {
             auto* ctl = getListCtrl(args[0].toString());
             if (ctl) {
+                if (ctl->className == "GuiScrollCtrl") {
+                    ctl->scrollY = 0;
+                    return VMValue(1);
+                }
                 float contentHeight = ctl->contentH;
                 std::function<void(GuiControl*)> measure = [&](GuiControl* child) {
                     if (!child) return;
@@ -6254,6 +10267,16 @@ bool ScriptEngine::init() {
             }
         }
         return VMValue(1);
+    });
+    tsInstance->registerNative("GuiChunkedBitmapCtrl::setBitmap", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()>=2) {
+            auto* ctl=getListCtrl(args[0].toString());
+            if (ctl&&strcasecmp(ctl->className.c_str(),"GuiChunkedBitmapCtrl")==0) {
+                ctl->bitmap=args[1].toString();
+                if (auto* object=ctl->scriptObject()) object->fields["bitmap"]=VMValue(ctl->bitmap);
+            }
+        }
+        return VMValue("");
     });
     tsInstance->registerNative("setBitmap", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
@@ -6356,7 +10379,10 @@ bool ScriptEngine::init() {
         return VMValue(1);
     });
     tsInstance->registerNative("setInfiniteAmountBitmap", [getListCtrl](const auto& args) -> VMValue {
-        if (args.size() >= 2) if (auto* ctl = getListCtrl(args[0].toString())) ctl->fields["infiniteAmountBitmap"] = args[1].toString();
+        if (args.size() >= 2) if (auto* ctl = getListCtrl(args[0].toString())) {
+            ctl->fields["infiniteAmountBitmap"] = args[1].toString();
+            ctl->fields["infiniteAmmoBitmap"] = args[1].toString();
+        }
         return VMValue(1);
     });
     tsInstance->registerNative("setActiveInventory", [getListCtrl](const auto& args) -> VMValue {
@@ -6388,9 +10414,11 @@ bool ScriptEngine::init() {
     });
     tsInstance->registerNative("setProfile", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
+            ScriptObject* profile = ScriptEngine::instance().findObject(args[1].toString().c_str());
+            if (!profile || !EngineClasses::isA(profile->className, "GuiControlProfile")) return VMValue(1);
             auto* ctl = getListCtrl(args[0].toString());
             if (ctl) {
-                ctl->profileName = args[1].toString();
+                ctl->profileName = profile->name;
                 if (auto* obj = ctl->scriptObject())
                     obj->fields["profile"] = VMValue(ctl->profileName);
             }
@@ -6442,6 +10470,24 @@ bool ScriptEngine::init() {
     auto messageVectorCount = [](ScriptObject* vector) {
         return vector ? vector->internals["__lineCount"].toInt() : 0;
     };
+    auto refreshMessageVector = [](ScriptObject* vector) {
+        if (!vector || !Engine::instance().hasGuiRenderer()) return;
+        const int count=std::max(0,vector->internals["__lineCount"].toInt());
+        std::string text;
+        for (int i=0;i<count;++i) {
+            if (i) text.push_back('\n');
+            text+=vector->internals["__line"+std::to_string(i)].toString();
+        }
+        auto& gui=Engine::instance().guiRenderer();
+        for (const auto& [id,object]:ScriptEngine::instance().objects) {
+            if (!object || !EngineClasses::isA(object->className,"GuiMessageVectorCtrl")) continue;
+            GuiControl* control=gui.findControl(object->name);
+            if (!control) continue;
+            auto attached=control->fields.find("messageVector");
+            if (attached!=control->fields.end() && attached->second==vector->name)
+                control->text=text;
+        }
+    };
     tsInstance->registerNative("MessageVector::getNumLines",
         [messageVectorCount](const auto& args) -> VMValue {
             if (args.empty()) return VMValue(0);
@@ -6453,8 +10499,12 @@ bool ScriptEngine::init() {
             if (args.size() < 2) return VMValue("");
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             const int index = args[1].toInt();
-            if (!vector || index < 0 || index >= vector->internals["__lineCount"].toInt())
+            if (!vector) return VMValue("");
+            if (index < 0 || index >= vector->internals["__lineCount"].toInt()) {
+                Console::instance().printf(LogLevel::Error,
+                    "MessageVector::getLineText: line index out of range [%d]", index);
                 return VMValue("");
+            }
             return vector->internals["__line" + std::to_string(index)];
         });
     tsInstance->registerNative("MessageVector::getLineTag",
@@ -6462,29 +10512,194 @@ bool ScriptEngine::init() {
             if (args.size() < 2) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             const int index = args[1].toInt();
-            if (!vector || index < 0 || index >= vector->internals["__lineCount"].toInt())
+            if (!vector) return VMValue(0);
+            if (index < 0 || index >= vector->internals["__lineCount"].toInt()) {
+                Console::instance().printf(LogLevel::Error,
+                    "MessageVector::getLineTag: line index out of range [%d]", index);
                 return VMValue(0);
+            }
             return vector->internals["__lineTag" + std::to_string(index)];
         });
-    tsInstance->registerNative("MessageVector::pushBackLine",
+    tsInstance->registerNative("MessageVector::getLineIndexByTag",
         [](const auto& args) -> VMValue {
+            if (args.size() < 2) return VMValue(-1);
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue(-1);
+            const int count = vector->internals["__lineCount"].toInt();
+            const int tag = args[1].toInt();
+            for (int i = 0; i < count; ++i)
+                if (vector->internals["__lineTag" + std::to_string(i)].toInt() == tag)
+                    return VMValue(i);
+            return VMValue(-1);
+        });
+    tsInstance->registerNative("MessageVector::getLineTextByTag",
+        [](const auto& args) -> VMValue {
+            if (args.size() < 2) return VMValue("");
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue("");
+            const int count = vector->internals["__lineCount"].toInt();
+            const int tag = args[1].toInt();
+            for (int i = 0; i < count; ++i)
+                if (vector->internals["__lineTag" + std::to_string(i)].toInt() == tag)
+                    return vector->internals["__line" + std::to_string(i)];
+            return VMValue("");
+        });
+    tsInstance->registerNative("MessageVector::insertLine",
+        [refreshMessageVector](const auto& args) -> VMValue {
+            if (args.size() < 3) return VMValue(0);
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue(0);
+            const int count = vector->internals["__lineCount"].toInt();
+            const int position = args[1].toInt();
+            if (position < 0 || position > count) {
+                Console::instance().printf(LogLevel::Error,"MessageVector::insertLine: invalid line index [%d]",position);
+                return VMValue(0);
+            }
+            for (int i = count; i > position; --i) {
+                vector->internals["__line" + std::to_string(i)] =
+                    vector->internals["__line" + std::to_string(i - 1)];
+                vector->internals["__lineTag" + std::to_string(i)] =
+                    vector->internals["__lineTag" + std::to_string(i - 1)];
+            }
+            vector->internals["__line" + std::to_string(position)] = args[2];
+            vector->internals["__lineTag" + std::to_string(position)] =
+                args.size() > 3 ? args[3] : VMValue(0);
+            vector->internals["__lineCount"] = VMValue(count + 1);
+            refreshMessageVector(vector);
+            return VMValue(1);
+        });
+    tsInstance->registerNative("MessageVector::deleteLine",
+        [refreshMessageVector](const auto& args) -> VMValue {
             if (args.size() < 2) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(0);
+            const int count = vector->internals["__lineCount"].toInt();
+            const int position = args[1].toInt();
+            if (position < 0 || position >= count) {
+                Console::instance().printf(LogLevel::Error,"MessageVector::deleteLine: invalid line index [%d]",position);
+                return VMValue(0);
+            }
+            for (int i = position + 1; i < count; ++i) {
+                vector->internals["__line" + std::to_string(i - 1)] =
+                    vector->internals["__line" + std::to_string(i)];
+                vector->internals["__lineTag" + std::to_string(i - 1)] =
+                    vector->internals["__lineTag" + std::to_string(i)];
+            }
+            vector->internals.erase("__line" + std::to_string(count - 1));
+            vector->internals.erase("__lineTag" + std::to_string(count - 1));
+            vector->internals["__lineCount"] = VMValue(count - 1);
+            refreshMessageVector(vector);
+            return VMValue(1);
+        });
+    tsInstance->registerNative("MessageVector::pushFrontLine",
+        [refreshMessageVector](const auto& args) -> VMValue {
+            if (args.size() < 2) return VMValue("");
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue("");
+            const int count = vector->internals["__lineCount"].toInt();
+            for (int i = count; i > 0; --i) {
+                vector->internals["__line" + std::to_string(i)] =
+                    vector->internals["__line" + std::to_string(i - 1)];
+                vector->internals["__lineTag" + std::to_string(i)] =
+                    vector->internals["__lineTag" + std::to_string(i - 1)];
+            }
+            vector->internals["__line0"] = args[1];
+            vector->internals["__lineTag0"] = args.size() > 2 ? args[2] : VMValue(0);
+            vector->internals["__lineCount"] = VMValue(count + 1);
+            refreshMessageVector(vector);
+            return VMValue("");
+        });
+    tsInstance->registerNative("MessageVector::popBackLine",
+        [refreshMessageVector](const auto& args) -> VMValue {
+            if (args.empty()) return VMValue(0);
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue(0);
+            const int count = vector->internals["__lineCount"].toInt();
+            if (count <= 0) {
+                Console::instance().printf(LogLevel::Error,"MessageVector::popBackLine: vector is empty");
+                return VMValue(0);
+            }
+            vector->internals.erase("__line" + std::to_string(count - 1));
+            vector->internals.erase("__lineTag" + std::to_string(count - 1));
+            vector->internals["__lineCount"] = VMValue(count - 1);
+            refreshMessageVector(vector);
+            return VMValue(1);
+        });
+    tsInstance->registerNative("MessageVector::dump",
+        [](const auto& args) -> VMValue {
+            if (args.size() < 2) return VMValue("");
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue("");
+            std::string path;
+            if (!TorchPath::safeOutputPath(".",args[1].toString().c_str(),path)) {
+                Console::instance().printf(LogLevel::Error,"MessageVector::dump: invalid output path");
+                return VMValue("");
+            }
+            Console::instance().printf(LogLevel::Info,"Dumping message vector %s to %s...",
+                                       vector->name.c_str(),path.c_str());
+            std::ofstream file(path,std::ios::binary|std::ios::trunc);
+            if (!file) {
+                Console::instance().printf(LogLevel::Error,"MessageVector::dump: could not open '%s'",path.c_str());
+                return VMValue("");
+            }
+            if (args.size() > 2) file << args[2].toString() << '\n';
+            const int count = vector->internals["__lineCount"].toInt();
+            file << count << '\n';
+            for (int i = 0; i < count; ++i) {
+                const std::string message = vector->internals["__line" + std::to_string(i)].toString();
+                std::string escaped;
+                escaped.reserve(message.size()*2);
+                for (unsigned char c : message) {
+                    switch (c) {
+                        case '"': escaped += "\\\""; break;
+                        case '\\': escaped += "\\\\"; break;
+                        case '\r': escaped += "\\r"; break;
+                        case '\n': escaped += "\\n"; break;
+                        case '\t': escaped += "\\t"; break;
+                        case '\'': escaped += "\\'"; break;
+                        default:
+                            if ((c>=2&&c<=8)||(c>=11&&c<=12)||(c>=14&&c<=15)) {
+                                static constexpr char remap[15]={0,0,0,'1','2','3','4','5','6',0,0,'7','8',0,'9'};
+                                escaped += "\\c";
+                                if (c==15) escaped += 'r';
+                                else escaped += remap[c];
+                            } else if (c<32) {
+                                static constexpr char hex[]="0123456789ABCDEF";
+                                escaped += "\\x";
+                                escaped += hex[c>>4];
+                                escaped += hex[c&0xf];
+                            } else escaped += (char)c;
+                            break;
+                    }
+                }
+                file << vector->internals["__lineTag" + std::to_string(i)].toInt()
+                     << ' ' << escaped << '\n';
+            }
+            return VMValue("");
+        });
+    tsInstance->registerNative("MessageVector::pushBackLine",
+        [refreshMessageVector](const auto& args) -> VMValue {
+            if (args.size() < 2) return VMValue("");
+            auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
+            if (!vector) return VMValue("");
             const int count = vector->internals["__lineCount"].toInt();
             vector->internals["__line" + std::to_string(count)] = args[1];
             vector->internals["__lineTag" + std::to_string(count)] =
                 args.size() > 2 ? args[2] : VMValue(0);
             vector->internals["__lineCount"] = VMValue(count + 1);
-            return VMValue(1);
+            refreshMessageVector(vector);
+            return VMValue("");
         });
     tsInstance->registerNative("MessageVector::popFrontLine",
-        [](const auto& args) -> VMValue {
+        [refreshMessageVector](const auto& args) -> VMValue {
             if (args.empty()) return VMValue(0);
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
             if (!vector) return VMValue(0);
             const int count = vector->internals["__lineCount"].toInt();
-            if (count <= 0) return VMValue(1);
+            if (count <= 0) {
+                Console::instance().printf(LogLevel::Error,"MessageVector::popFrontLine: vector is empty");
+                return VMValue(0);
+            }
             for (int i = 1; i < count; ++i) {
                 vector->internals["__line" + std::to_string(i - 1)] =
                     vector->internals["__line" + std::to_string(i)];
@@ -6494,22 +10709,40 @@ bool ScriptEngine::init() {
             vector->internals.erase("__line" + std::to_string(count - 1));
             vector->internals.erase("__lineTag" + std::to_string(count - 1));
             vector->internals["__lineCount"] = VMValue(count - 1);
+            refreshMessageVector(vector);
             return VMValue(1);
         });
     tsInstance->registerNative("MessageVector::clear",
-        [](const auto& args) -> VMValue {
-            if (args.empty()) return VMValue(0);
+        [refreshMessageVector](const auto& args) -> VMValue {
+            if (args.empty()) return VMValue("");
             auto* vector = ScriptEngine::instance().findObject(args[0].toString().c_str());
-            if (!vector) return VMValue(0);
+            if (!vector) return VMValue("");
             vector->internals.clear();
             vector->internals["__lineCount"] = VMValue(0);
-            return VMValue(1);
+            refreshMessageVector(vector);
+            return VMValue("");
         });
     tsInstance->registerNative("attach", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
-        if (auto* ctl = getListCtrl(args[0].toString()))
+        auto* vector = ScriptEngine::instance().findObject(args[1].toString().c_str());
+        if (!vector || !EngineClasses::isA(vector->className, "MessageVector")) return VMValue(0);
+        if (auto* ctl = getListCtrl(args[0].toString())) {
             ctl->fields["messageVector"] = args[1].toString();
-        return VMValue(1);
+            const int count=std::max(0,vector->internals["__lineCount"].toInt());
+            ctl->text.clear();
+            for (int i=0;i<count;++i) {
+                if (i) ctl->text.push_back('\n');
+                ctl->text+=vector->internals["__line"+std::to_string(i)].toString();
+            }
+            return VMValue(1);
+        }
+        return VMValue(0);
+    });
+    tsInstance->registerNative("GuiMessageVectorCtrl::detach", [getListCtrl](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString()))
+            ctl->fields.erase("messageVector");
+        return VMValue("");
     });
     // SDL's normal frame loop redraws continuously. Rebuilding the entire GUI
     // tree here made stock per-object loading callbacks do an O(controls)
@@ -6541,8 +10774,13 @@ bool ScriptEngine::init() {
             auto* ctl = getListCtrl(args[0].toString());
             if (ctl) {
                 int row = args[1].toInt();
-                std::string style = args[2].toString();
-                ctl->fields["rowStyle" + std::to_string(row)] = style;
+                if (row >= 0 && row < (int)ctl->listRows.size()) {
+                    const std::string key = "rowStyle" + std::to_string(row);
+                    const std::string style = args[2].toString();
+                    auto existing = ctl->fields.find(key);
+                    if (existing == ctl->fields.end() || existing->second != style)
+                        ctl->fields[key] = style;
+                }
             }
         }
         return VMValue(1);
@@ -6562,9 +10800,18 @@ bool ScriptEngine::init() {
     // ShellFancyArray::addStyle(id, font, size, color, colorHL, colorSEL):
     // the same style record a row selects with setRowStyle.
     tsInstance->registerNative("addStyle", [getListCtrl](const auto& args) -> VMValue {
-        if (args.size() < 4) return VMValue(0);
+        if (args.empty()) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl) return VMValue(0);
+        const auto* scriptObject = ctl->scriptObject();
+        const std::string className = scriptObject ? scriptObject->className : ctl->className;
+        if (EngineClasses::isA(className, "ShellFancyTextList")) {
+            if (args.size() != 7) return VMValue(0);
+            const int id = args[1].toInt();
+            if (id == 0) return VMValue(0);
+            const std::string stylePrefix = "styleSet" + std::to_string(id);
+            if (ctl->fields.count(stylePrefix + ".fontType")) return VMValue(0);
+        } else if (args.size() < 4) return VMValue(0);
         const std::string prefix = "styleSet" + std::to_string(args[1].toInt());
         ctl->fields[prefix + ".fontType"] = args[2].toString();
         ctl->fields[prefix + ".fontSize"] = args[3].toString();
@@ -6599,7 +10846,7 @@ bool ScriptEngine::init() {
         }
         return VMValue(0);
     });
-    tsInstance->registerNative("removeRow", [getListCtrl](const auto& args) -> VMValue {
+    tsInstance->registerNative("removeRow", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl) return VMValue(0);
@@ -6609,7 +10856,7 @@ bool ScriptEngine::init() {
         ctl->listRows.erase(ctl->listRows.begin() + row);
         if (row < (int)ctl->listRowIds.size()) ctl->listRowIds.erase(ctl->listRowIds.begin() + row);
         for (int i = row; i < oldCount - 1; ++i) {
-            for (const char* prefix : {"rowColor", "rowStyle"}) {
+            for (const char* prefix : {"rowColor", "rowStyle", "rowActive"}) {
                 const std::string from = std::string(prefix) + std::to_string(i + 1);
                 const std::string to = std::string(prefix) + std::to_string(i);
                 auto value = ctl->fields.find(from);
@@ -6619,15 +10866,27 @@ bool ScriptEngine::init() {
         }
         ctl->fields.erase("rowColor" + std::to_string(oldCount - 1));
         ctl->fields.erase("rowStyle" + std::to_string(oldCount - 1));
-        if (ctl->selectedRow == row) ctl->selectedRow = -1;
+        ctl->fields.erase("rowActive"+std::to_string(oldCount-1));
+        const auto* scriptObject = ctl->scriptObject();
+        const std::string className = scriptObject ? scriptObject->className : ctl->className;
+        if (EngineClasses::isA(className, "GuiTextListCtrl") ||
+            EngineClasses::isA(className, "ShellFancyTextList"))
+            ctl->selectedRow = -1;
+        else if (ctl->selectedRow == row) ctl->selectedRow = -1;
         else if (ctl->selectedRow > row) --ctl->selectedRow;
+        updateListContentHeight(ctl);
         return VMValue(1);
     });
-    tsInstance->registerNative("setText", [getListCtrl](const auto& args) -> VMValue {
+    tsInstance->registerNative("setText", [getListCtrl,scrollToControlTop](const auto& args) -> VMValue {
         if (args.size() >= 2) {
             auto* ctl = getListCtrl(args[0].toString());
             if (ctl) {
                 ctl->text = args[1].toString();
+                if (ctl->className == "GuiMLTextCtrl") {
+                    ctl->mlTagPositions.clear();
+                    ctl->cursorPos = 0;
+                    scrollToControlTop(ctl);
+                }
                 if (auto* obj = ctl->scriptObject())
                     obj->fields["text"] = VMValue(ctl->text);
             }
@@ -6640,12 +10899,20 @@ bool ScriptEngine::init() {
     });
     tsInstance->registerNative("addColumn", [getListCtrl](const auto& args) -> VMValue {
         auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        const bool fancyArray=ctl&&EngineClasses::isA(ctl->className,"ShellFancyArray");
+        if (fancyArray&&(args.size()<6||args.size()>7)) return VMValue("");
         if (ctl && args.size() >= 3) {
             const int id = args[1].toInt();
             const std::string colName = args[2].toString();
-            const float colWidth = args.size() > 3 ? (float)args[3].toDouble() : 0.0f;
-            const float minWidth = args.size() > 4 ? (float)args[4].toDouble() : colWidth;
-            const float maxWidth = args.size() > 5 ? (float)args[5].toDouble() : colWidth;
+            float colWidth = args.size() > 3 ? (float)args[3].toDouble() : 0.0f;
+            float minWidth = args.size() > 4 ? (float)args[4].toDouble() : colWidth;
+            float maxWidth = args.size() > 5 ? (float)args[5].toDouble() : colWidth;
+            if (fancyArray) {
+                minWidth = (float)std::max(2, args[4].toInt());
+                maxWidth = (float)args[5].toInt();
+                colWidth = (float)std::min((int)maxWidth,
+                                           std::max((int)minWidth, args[3].toInt()));
+            }
             const std::string format = args.size() > 6 ? args[6].toString() : "";
             ctl->listColumns.push_back({id, colName, colWidth, minWidth, maxWidth, format});
             ctl->sbColumns.push_back({colName, colWidth, true});
@@ -6676,6 +10943,118 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
         if (ctl && args.size() >= 2) ctl->sbSortInc = args[1].toBool();
         return VMValue(1);
+    });
+    tsInstance->registerNative("ShellFancyArray::setSortColumn", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        const int key = args[1].toInt();
+        const int current = ctl->fields.count("sortColumnKey")
+            ? std::atoi(ctl->fields["sortColumnKey"].c_str()) : -1;
+        bool increasing = !ctl->fields.count("sortIncreasing") || ctl->fields["sortIncreasing"] == "1";
+        if (current == key) increasing = !increasing;
+        ctl->fields["sortColumnKey"] = std::to_string(key);
+        ctl->fields["sortIncreasing"] = increasing ? "1" : "0";
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellFancyArray::setSortIncreasing", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() >= 2) {
+            if (auto* ctl = getListCtrl(args[0].toString()))
+                ctl->fields["sortIncreasing"] = args[1].toBool() ? "1" : "0";
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellFancyArray::getSortColumnKey", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue(ctl ? (ctl->fields.count("sortColumnKey")
+            ? std::atoi(ctl->fields["sortColumnKey"].c_str()) : -1) : -1);
+    });
+    tsInstance->registerNative("ShellFancyArray::getSortIncreasing", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue(!ctl || !ctl->fields.count("sortIncreasing") || ctl->fields["sortIncreasing"] == "1");
+    });
+    tsInstance->registerNative("ShellFancyArray::setSecondarySortColumn", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() >= 2) {
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                const int key = args[1].toInt();
+                const int primary = ctl->fields.count("sortColumnKey")
+                    ? std::atoi(ctl->fields["sortColumnKey"].c_str()) : -1;
+                const int secondary = ctl->fields.count("secondarySortColumnKey")
+                    ? std::atoi(ctl->fields["secondarySortColumnKey"].c_str()) : -1;
+                bool increasing = !ctl->fields.count("secondarySortIncreasing") ||
+                    ctl->fields["secondarySortIncreasing"] == "1";
+                if (secondary == key) increasing = !increasing;
+                else ctl->fields["secondarySortColumnKey"] = std::to_string(key == primary ? -1 : key);
+                ctl->fields["secondarySortIncreasing"] = increasing ? "1" : "0";
+            }
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellFancyArray::setSecondarySortIncreasing", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() >= 2) {
+            if (auto* ctl = getListCtrl(args[0].toString()))
+                ctl->fields["secondarySortIncreasing"] = args[1].toBool() ? "1" : "0";
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellFancyArray::getSecondarySortColumnKey", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue(ctl && ctl->fields.count("secondarySortColumnKey")
+            ? std::atoi(ctl->fields["secondarySortColumnKey"].c_str()) : -1);
+    });
+    tsInstance->registerNative("ShellFancyArray::getSecondarySortIncreasing", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue(!ctl || !ctl->fields.count("secondarySortIncreasing") ||
+                       ctl->fields["secondarySortIncreasing"] == "1");
+    });
+    tsInstance->registerNative("ShellFancyArray::getColumnWidth", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        auto* ctl = getListCtrl(args[0].toString());
+        const int index = args[1].toInt();
+        return VMValue(ctl && index >= 0 && index < (int)ctl->listColumns.size()
+            ? (int)ctl->listColumns[index].width : 0);
+    });
+    tsInstance->registerNative("ShellFancyArray::getSelectedRow", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
+        return VMValue(ctl ? ctl->selectedRow : -1);
+    });
+    tsInstance->registerNative("ShellFancyArray::setNumRows", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        if (auto* ctl = getListCtrl(args[0].toString())) {
+            const int count = std::max(0, args[1].toInt());
+            ctl->listRows.resize((size_t)count);
+            ctl->listRowIds.resize((size_t)count, 0);
+            if (ctl->selectedRow >= count) ctl->selectedRow = -1;
+            const float configuredHeight=(float)std::atof(GuiShared::field(*ctl,"rowHeight","14").c_str());
+            const float rowHeight=configuredHeight>0.0f?configuredHeight:14.0f;
+            ctl->contentH=(float)count*rowHeight;
+            updateListContentHeight(ctl);
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellFancyArray::forceUpdate", [getListCtrl](const auto& args) -> VMValue {
+        if (!args.empty()) getListCtrl(args[0].toString());
+        return VMValue("");
+    });
+    tsInstance->registerNative("ShellFancyArray::scrollVisible", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* ctl = getListCtrl(args[0].toString());
+        const int row = args[1].toInt();
+        if (!ctl || row < 0 || row >= (int)ctl->listRows.size()) return VMValue("");
+        const std::string rowHeightText = GuiShared::field(*ctl, "rowHeight");
+        const float rowHeight = !rowHeightText.empty() && std::atof(rowHeightText.c_str()) > 0.0
+            ? (float)std::atof(rowHeightText.c_str()) : 14.0f;
+        GuiControl* scroll = ctl->parent;
+        while (scroll && scroll->className != "GuiScrollCtrl") scroll = scroll->parent;
+        if (scroll) {
+            const float top = row * rowHeight;
+            if (top < scroll->scrollY) scroll->scrollY = top;
+            else if (top + rowHeight > scroll->scrollY + scroll->extentY)
+                scroll->scrollY = top + rowHeight - scroll->extentY;
+            const float maxScroll = std::max(0.0f, (float)ctl->listRows.size() * rowHeight - scroll->extentY);
+            scroll->scrollY = std::clamp(scroll->scrollY, 0.0f, maxScroll);
+        }
+        return VMValue("");
     });
 
     tsInstance->registerNative("createFlagTossGauge", [](const auto& args) -> VMValue {
@@ -7344,12 +11723,25 @@ bool ScriptEngine::init() {
         }
         return VMValue(1);
     });
-    tsInstance->registerNative("addRow", [getListCtrl](const auto& args) -> VMValue {
+    tsInstance->registerNative("addRow", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
         std::string cname = args.empty() ? "" : args[0].toString();
         auto* ctl = getListCtrl(cname);
+        ScriptObject* object = args.empty() ? nullptr : ScriptEngine::instance().findObject(cname.c_str());
+        if (ctl && args.size() == 1 && object &&
+            EngineClasses::isA(object->className, "ShellFancyArray") &&
+            !EngineClasses::isA(object->className, "ShellFancyTextList")) {
+            const int row = (int)ctl->listRows.size();
+            ctl->listRows.emplace_back();
+            ctl->listRowIds.push_back(row);
+            const float rowHeight = std::max(1.0f, (float)std::atof(
+                GuiShared::field(*ctl, "rowHeight", "14").c_str()));
+            ctl->extentY = std::max(ctl->extentY, (float)ctl->listRows.size() * rowHeight);
+            updateListContentHeight(ctl);
+            return VMValue("");
+        }
         if (ctl && args.size() >= 3) {
+            const int oldCount = (int)ctl->listRows.size();
             int id = args[1].toInt();
-            if (id < 0 || id > 65535) return VMValue(1); // reject absurd indices (alloc/overflow guard)
             std::string txt = args[2].toString();
             size_t insertAt = ctl->listRows.size();
             if (args.size() >= 4)
@@ -7365,13 +11757,16 @@ bool ScriptEngine::init() {
             }
             for (const char* prefix : {"rowColor", "rowStyle", "rowActive"})
                 ctl->fields.erase(std::string(prefix) + std::to_string(insertAt));
+            if (ctl->selectedRow >= (int)insertAt) ++ctl->selectedRow;
             ctl->listRows.insert(ctl->listRows.begin() + insertAt, txt);
             ctl->listRowIds.insert(ctl->listRowIds.begin() +
                                    std::min(insertAt, ctl->listRowIds.size()), id);
-            auto* font = Engine::instance().renderer().getFont();
+            auto* font = Engine::instance().hasRenderer()?Engine::instance().renderer().getFont():nullptr;
             float lineH = font ? font->charHeight + 2 : 14;
             ctl->extentY = std::max(ctl->extentY, (float)ctl->listRows.size() * lineH);
+            updateListContentHeight(ctl);
             Console::instance().printf(LogLevel::Debug, "addRow2: ctl='%s' id=%d txt='%s' rows=%zu", cname.c_str(), id, txt.c_str(), ctl->listRows.size());
+            return VMValue(oldCount);
         } else {
             Console::instance().printf(LogLevel::Debug, "addRow2: FAIL ctl=%p cname='%s' args=%zu", (void*)ctl, cname.c_str(), args.size());
         }
@@ -7384,12 +11779,20 @@ bool ScriptEngine::init() {
             ctl->listRows.clear();
             ctl->listRowIds.clear();
             ctl->selectedRow = -1;
+            ctl->contentH = 0.0f;
+            ctl->contentW = 0.0f;
+            for (auto it = ctl->fields.begin(); it != ctl->fields.end();) {
+                if (it->first.rfind("rowColor",0)==0 || it->first.rfind("rowStyle",0)==0 ||
+                    it->first.rfind("rowActive",0)==0 || it->first.rfind("emailFlags",0)==0)
+                    it = ctl->fields.erase(it);
+                else ++it;
+            }
             Console::instance().printf(LogLevel::Debug, "clearList: ctl='%s' ok", cname.c_str());
         }
         else Console::instance().printf(LogLevel::Debug, "clearList: FAIL ctl=NULL cname='%s'", cname.c_str());
         return VMValue(1);
     });
-    tsInstance->registerNative("setRowById", [getListCtrl](const auto& args) -> VMValue {
+    tsInstance->registerNative("setRowById", [getListCtrl,updateListContentHeight](const auto& args) -> VMValue {
         if (args.size() < 3) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl) return VMValue(0);
@@ -7398,22 +11801,64 @@ bool ScriptEngine::init() {
         for (size_t i = 0; i < ctl->listRowIds.size(); ++i) {
             if (ctl->listRowIds[i] == id && i < ctl->listRows.size()) {
                 ctl->listRows[i] = text;
+                updateListContentHeight(ctl);
                 return VMValue(1);
             }
         }
-        return VMValue(0);
+        ctl->listRowIds.push_back(id);
+        ctl->listRows.push_back(text);
+        updateListContentHeight(ctl);
+        return VMValue(1);
     });
     tsInstance->registerNative("sort", [getListCtrl](const auto& args) -> VMValue {
         auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
         if (!ctl) return VMValue(1);
         // Sort menuItems (popup menus) if present, otherwise listRows
         if (!ctl->menuItems.empty()) {
-            std::sort(ctl->menuItems.begin(), ctl->menuItems.end(),
-                [](const GuiControl::MenuItem& a, const GuiControl::MenuItem& b) {
-                    return strcasecmp(a.text.c_str(), b.text.c_str()) < 0;
+            const int selectedId=ctl->selectedRow>=0&&ctl->selectedRow<(int)ctl->menuItems.size()
+                ?ctl->menuItems[(size_t)ctl->selectedRow].id:-1;
+            const bool increasing=args.size()<2
+                ? ctl->className!="GuiPopUpMenuCtrl" : args[1].toBool();
+            const size_t offset=(size_t)std::clamp(args.size()>2?args[2].toInt():0,0,(int)ctl->menuItems.size());
+            std::stable_sort(ctl->menuItems.begin()+(std::ptrdiff_t)offset,ctl->menuItems.end(),
+                [increasing](const GuiControl::MenuItem& a, const GuiControl::MenuItem& b) {
+                    const int order=strcasecmp(a.text.c_str(),b.text.c_str());
+                    return increasing?order<0:order>0;
                 });
+            ctl->selectedRow=-1;
+            for (size_t i=0;i<ctl->menuItems.size();++i)
+                if (ctl->menuItems[i].id==selectedId) { ctl->selectedRow=(int)i; break; }
         } else if (!ctl->listRows.empty()) {
             int col = args.size() > 1 ? args[1].toInt() : 0;
+            const bool increasing=args.size()<3||args[2].toBool();
+            bool sortIncreasing = increasing;
+            const ScriptObject* scriptObject=ctl->scriptObject();
+            const std::string listClass=scriptObject?scriptObject->className:ctl->className;
+            const bool fancyTextList=EngineClasses::isA(listClass,"ShellFancyTextList");
+            int secondaryColumn=-1;
+            bool secondaryIncreasing=true;
+            auto columnForKey=[&](int key) {
+                for (size_t i=0;i<ctl->listColumns.size();++i)
+                    if (ctl->listColumns[i].id==key) return (int)i;
+                return -1;
+            };
+            if (ctl->className == "GuiEmailBrowser"||fancyTextList) {
+                const int sortKey = ctl->fields.count("sortColumnKey")
+                    ? std::atoi(ctl->fields["sortColumnKey"].c_str()) : -1;
+                col = columnForKey(sortKey);
+                sortIncreasing = !ctl->fields.count("sortIncreasing") ||
+                    ctl->fields["sortIncreasing"] == "1";
+                if (fancyTextList) {
+                    const int secondaryKey=ctl->fields.count("secondarySortColumnKey")
+                        ?std::atoi(ctl->fields["secondarySortColumnKey"].c_str()):-1;
+                    secondaryColumn=columnForKey(secondaryKey);
+                    secondaryIncreasing=!ctl->fields.count("secondarySortIncreasing")||
+                        ctl->fields["secondarySortIncreasing"]=="1";
+                }
+            }
+            const int selectedRow=ctl->selectedRow;
+            const int selectedId=selectedRow>=0&&selectedRow<(int)ctl->listRowIds.size()
+                ?ctl->listRowIds[(size_t)selectedRow]:-1;
             auto getField = [](const std::string& s, int f) -> std::string {
                 size_t start = 0;
                 for (int i = 0; i < f; i++) {
@@ -7427,10 +11872,24 @@ bool ScriptEngine::init() {
             // Sort indices so listRowIds travel with listRows for text lists.
             std::vector<size_t> idx(ctl->listRows.size());
             for (size_t i = 0; i < idx.size(); i++) idx[i] = i;
+            auto compareColumn=[&](const std::string& left,const std::string& right,int column,bool ascending) {
+                if (column<0) return 0;
+                const std::string a=getField(left,column),b=getField(right,column);
+                const std::string format=column<(int)ctl->listColumns.size()
+                    ?lowerName(ctl->listColumns[(size_t)column].format):std::string();
+                int order=0;
+                if (format.find("numeric")!=std::string::npos||format.find("number")!=std::string::npos) {
+                    const double x=std::strtod(a.c_str(),nullptr),y=std::strtod(b.c_str(),nullptr);
+                    order=x<y?-1:x>y?1:0;
+                } else order=strcasecmp(a.c_str(),b.c_str());
+                return ascending?order:-order;
+            };
             std::stable_sort(idx.begin(), idx.end(),
                 [&](size_t a, size_t b) {
-                    return strcasecmp(getField(ctl->listRows[a], col).c_str(),
-                                      getField(ctl->listRows[b], col).c_str()) < 0;
+                    const int primary=compareColumn(ctl->listRows[a],ctl->listRows[b],col,sortIncreasing);
+                    if (primary!=0) return primary<0;
+                    return compareColumn(ctl->listRows[a],ctl->listRows[b],secondaryColumn,
+                                         secondaryIncreasing)<0;
                 });
             std::vector<std::string> sortedRows(ctl->listRows.size());
             std::vector<int> sortedIds(ctl->listRowIds.size());
@@ -7438,7 +11897,7 @@ bool ScriptEngine::init() {
             for (size_t i = 0; i < idx.size(); i++) {
                 sortedRows[i] = ctl->listRows[idx[i]];
                 if (i < sortedIds.size()) sortedIds[i] = ctl->listRowIds[idx[i]];
-                for (const char* prefix : {"rowColor", "rowStyle"}) {
+                for (const char* prefix : {"rowColor", "rowStyle", "rowActive", "emailFlags"}) {
                     const auto oldField = ctl->fields.find(
                         std::string(prefix) + std::to_string(idx[i]));
                     if (oldField != ctl->fields.end())
@@ -7448,12 +11907,29 @@ bool ScriptEngine::init() {
             ctl->listRows.swap(sortedRows);
             ctl->listRowIds.swap(sortedIds);
             for (auto it = ctl->fields.begin(); it != ctl->fields.end();) {
-                if (it->first.rfind("rowColor", 0) == 0 || it->first.rfind("rowStyle", 0) == 0)
+                if (it->first.rfind("rowColor", 0) == 0 || it->first.rfind("rowStyle", 0) == 0 ||
+                    it->first.rfind("rowActive",0)==0 || it->first.rfind("emailFlags",0)==0)
                     it = ctl->fields.erase(it);
                 else
                     ++it;
             }
             ctl->fields.insert(sortedStyles.begin(), sortedStyles.end());
+            if (EngineClasses::isA(ctl->className,"GuiTextListCtrl")) {
+                ctl->selectedRow=selectedRow>=0&&selectedRow<(int)ctl->listRows.size()?selectedRow:-1;
+            } else {
+                ctl->selectedRow=-1;
+                for (size_t i=0;i<ctl->listRowIds.size();++i)
+                    if (ctl->listRowIds[i]==selectedId) { ctl->selectedRow=(int)i; break; }
+            }
+        } else if ((ctl->className == "ShellTabGroupCtrl" || ctl->className == "GuiTabBookCtrl") &&
+                   !ctl->tabs.empty()) {
+            const int selectedId = ctl->selectedTab >= 0 && ctl->selectedTab < (int)ctl->tabs.size()
+                ? ctl->tabs[(size_t)ctl->selectedTab].id : -1;
+            std::stable_sort(ctl->tabs.begin(), ctl->tabs.end(),
+                [](const GuiControl::Tab& a, const GuiControl::Tab& b) { return a.id < b.id; });
+            ctl->selectedTab = -1;
+            for (size_t i = 0; i < ctl->tabs.size(); ++i)
+                if (ctl->tabs[i].id == selectedId) { ctl->selectedTab = (int)i; break; }
         }
         return VMValue(1);
     });
@@ -8175,12 +12651,13 @@ bool ScriptEngine::init() {
         return VMValue(1);
     });
 
-    // Canvas.getContent() — return name of the base content panel
+    // Canvas.getContent(): SimObject::getId of the base content panel.
     tsInstance->registerNative("getContent", [](const auto&) -> VMValue {
         auto& gui = Engine::instance().guiRenderer();
-        if (auto* c = gui.getDialog(0))
-            return VMValue(c->name);
-        return VMValue("");
+        if (auto* control = gui.getDialog(0))
+            if (ScriptObject* object = ScriptEngine::instance().findObject(control->name.c_str()))
+                return VMValue(ScriptEngine::instance().objectId(object));
+        return VMValue(-1);
     });
 
     // Canvas.repaint() — no-op (continuous rendering)
@@ -8188,18 +12665,58 @@ bool ScriptEngine::init() {
 
     // addScheme(id, r, g, b) — store a color scheme on a popup menu control
     // Called as %this.addScheme(idx, r, g, b) — args[0] is objName
-    tsInstance->registerNative("addScheme", [](const auto& args) -> VMValue {
+    tsInstance->registerNative("addScheme", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() < 5) return VMValue(0);
         std::string objName = args[0].toString();
         int idx = args[1].toInt();
-        int r = args[2].toInt(), g = args[3].toInt(), b = args[4].toInt();
+        const std::string normal=args[2].toString(),highlight=args[3].toString(),selected=args[4].toString();
         auto* obj = ScriptEngine::instance().findObject(objName.c_str());
         if (obj) {
-            char buf[64];
-            snprintf(buf, sizeof(buf), "%d %d %d", r, g, b);
-            obj->fields["schemeColor" + std::to_string(idx)] = VMValue(std::string(buf));
+            obj->fields["schemeColor"+std::to_string(idx)]=VMValue(normal);
+            obj->fields["schemeColorHL"+std::to_string(idx)]=VMValue(highlight);
+            obj->fields["schemeColorSEL"+std::to_string(idx)]=VMValue(selected);
+        }
+        if (auto* ctl=getListCtrl(objName)) {
+            const std::string suffix=std::to_string(idx);
+            ctl->fields["schemeColor"+suffix]=normal;
+            ctl->fields["schemeColorHL"+suffix]=highlight;
+            ctl->fields["schemeColorSEL"+suffix]=selected;
         }
         return VMValue(1);
+    });
+    tsInstance->registerNative("setEnumContent", [getListCtrl](const auto& args) -> VMValue {
+        if (args.size()<3) return VMValue("");
+        auto* menu=getListCtrl(args[0].toString());
+        if (!menu) return VMValue("");
+        ScriptObject* enumObject=ScriptEngine::instance().findObject(args[1].toString().c_str());
+        if (!enumObject) {
+            for (const auto& [key,candidate]:ScriptEngine::instance().objects)
+                if (candidate&&lowerName(candidate->className)==lowerName(args[1].toString())) {
+                    enumObject=candidate; break;
+                }
+        }
+        if (!enumObject) return VMValue("");
+        std::string names;
+        for (const auto& [field,value]:enumObject->fields)
+            if (lowerName(field)==lowerName(args[2].toString())) { names=value.toString(); break; }
+        for (char& c:names) if (c==','||c=='\t'||c=='\r'||c=='\n'||c=='['||c==']') c=' ';
+        std::istringstream stream(names);
+        int nextId=0;
+        for (std::string entry;stream>>entry;) {
+            int id=nextId;
+            std::string text=entry;
+            const size_t equal=entry.find('=');
+            if (equal!=std::string::npos) {
+                char* end=nullptr;
+                const long parsed=std::strtol(entry.c_str()+equal+1,&end,10);
+                if (end&&*end=='\0'&&parsed>=std::numeric_limits<int>::min()&&parsed<=std::numeric_limits<int>::max())
+                    id=(int)parsed;
+                text=entry.substr(0,equal);
+            }
+            menu->menuItems.push_back({id,std::move(text),false,0});
+            nextId++;
+        }
+        return VMValue("");
     });
 
 
@@ -8382,13 +12899,13 @@ bool ScriptEngine::init() {
         return VMValue(ctl->sbColumns[index].name);
     });
 
-    // getColumnKey(objName, colIdx) — return the live column key
+    // getColumnKey(objName, colIdx) — return the numeric key, not its header.
     tsInstance->registerNative("getColumnKey", [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue("");
         auto* ctl = Engine::instance().guiRenderer().findControl(args[0].toString());
         const int index = args[1].toInt();
-        if (!ctl || index < 0 || index >= (int)ctl->sbColumns.size()) return VMValue("");
-        return VMValue(ctl->sbColumns[index].name);
+        if (!ctl || index < 0 || index >= (int)ctl->listColumns.size()) return VMValue(-1);
+        return VMValue(ctl->listColumns[index].id);
     });
 
     // getNumColumns(objName) — return the live column count
@@ -8406,11 +12923,11 @@ bool ScriptEngine::init() {
         auto* ctl = g.findControl(name);
         if (!ctl && ScriptEngine::instance().findObject(name.c_str()))
             ctl = g.soToGui(name, nullptr);
-        if (!ctl || args.size() < 2) return VMValue(0);
+        if (!ctl || args.size() < 2) return VMValue(-1);
         int row = args[1].toInt();
         if (row >= 0 && row < (int)ctl->listRowIds.size())
             return VMValue(ctl->listRowIds[row]);
-        return VMValue(row);
+        return VMValue(-1);
     });
 
     tsInstance->registerNative("getRowStyle", [](const auto& args) -> VMValue {
@@ -8429,7 +12946,7 @@ bool ScriptEngine::init() {
                 return VMValue(atoi(ctl->fields["rowStyle" + std::to_string(i)].c_str()));
         return VMValue(0);
     });
-    tsInstance->registerNative("removeRowById", [](const auto& args) -> VMValue {
+    tsInstance->registerNative("removeRowById", [updateListContentHeight](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
         auto* ctl = Engine::instance().guiRenderer().findControl(args[0].toString());
         if (!ctl) return VMValue(0);
@@ -8440,7 +12957,7 @@ bool ScriptEngine::init() {
             ctl->listRows.erase(ctl->listRows.begin() + i);
             ctl->listRowIds.erase(ctl->listRowIds.begin() + i);
             for (int row = (int)i; row < oldCount - 1; ++row) {
-                for (const char* prefix : {"rowColor", "rowStyle"}) {
+                for (const char* prefix : {"rowColor", "rowStyle", "rowActive"}) {
                     const std::string from = std::string(prefix) + std::to_string(row + 1);
                     const std::string to = std::string(prefix) + std::to_string(row);
                     auto value = ctl->fields.find(from);
@@ -8450,7 +12967,12 @@ bool ScriptEngine::init() {
             }
             ctl->fields.erase("rowColor" + std::to_string(oldCount - 1));
             ctl->fields.erase("rowStyle" + std::to_string(oldCount - 1));
-            ctl->selectedRow = -1;
+            ctl->fields.erase("rowActive"+std::to_string(oldCount-1));
+            if (EngineClasses::isA(ctl->className, "GuiTextListCtrl") ||
+                EngineClasses::isA(ctl->className, "ShellFancyTextList")) ctl->selectedRow=-1;
+            else if (ctl->selectedRow==(int)i) ctl->selectedRow=-1;
+            else if (ctl->selectedRow>(int)i) --ctl->selectedRow;
+            updateListContentHeight(ctl);
             return VMValue(1);
         }
         return VMValue(0);
@@ -8466,15 +12988,28 @@ bool ScriptEngine::init() {
         if (args.size() < 2) return VMValue(0);
         auto* ctl = Engine::instance().guiRenderer().findControl(args[0].toString());
         if (!ctl) return VMValue(0);
-        auto it = ctl->fields.find("rowActive" + std::to_string(args[1].toInt()));
+        const int id=args[1].toInt();
+        int row=-1;
+        for (size_t i=0;i<ctl->listRowIds.size();++i) if (ctl->listRowIds[i]==id) { row=(int)i; break; }
+        if (row<0&&ctl->listRowIds.empty()) row=id;
+        if (row<0) return VMValue(0);
+        auto it = ctl->fields.find("rowActive" + std::to_string(row));
         return VMValue(it == ctl->fields.end() || it->second == "1" || it->second == "true");
     });
 
     tsInstance->registerNative("setRowActive", [](const auto& args) -> VMValue {
         if (args.size() >= 3) {
-            if (auto* ctl = Engine::instance().guiRenderer().findControl(args[0].toString()))
-                ctl->fields["rowActive" + std::to_string(args[1].toInt())] =
-                    args[2].toBool() ? "1" : "0";
+            if (auto* ctl = Engine::instance().guiRenderer().findControl(args[0].toString())) {
+                const int id=args[1].toInt();
+                int row=-1;
+                for (size_t i=0;i<ctl->listRowIds.size();++i) if (ctl->listRowIds[i]==id) { row=(int)i; break; }
+                if (row<0&&ctl->listRowIds.empty()) row=id;
+                if (row>=0) {
+                    const bool active=args[2].toBool();
+                    ctl->fields["rowActive" + std::to_string(row)]=active?"1":"0";
+                    if (!active && ctl->selectedRow==row) ctl->selectedRow=-1;
+                }
+            }
         }
         return VMValue(1);
     });
@@ -8560,7 +13095,7 @@ bool ScriptEngine::init() {
         float x = 0, y = 0;
         if (args.size() >= 3) { x = args[1].toFloat(); y = args[2].toFloat(); }
         else sscanf(value.c_str(), "%f %f", &x, &y);
-        if (ctl) { ctl->posX = x; ctl->posY = y; }
+        if (ctl) GuiRenderer::resizeControl(ctl,(int)x,(int)y,(int)ctl->extentX,(int)ctl->extentY);
         if (ctl) {
             if (auto* ts = Engine::instance().script().ts()) {
                 const std::string callback = ctl->name + "::onResize";
@@ -8583,8 +13118,18 @@ bool ScriptEngine::init() {
     });
     tsInstance->registerNative("setScale", [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
-        Point3F scale;
-        if (!parseVector(args[1], scale)) return VMValue(0);
+        Point3F scale{0,0,0};
+        const std::string scaleText=args[1].toString();
+        std::sscanf(scaleText.c_str(),"%f %f %f",&scale.x,&scale.y,&scale.z);
+        if (SceneObject* object=EngineObjects::get<SceneObject>(args[0].toString())) {
+            object->scale[0]=scale.x; object->scale[1]=scale.y; object->scale[2]=scale.z;
+            if (object->script)
+                object->script->fields["scale"]=VMValue(std::to_string(scale.x)+" "+
+                    std::to_string(scale.y)+" "+std::to_string(scale.z));
+            if (object->script&&Engine::instance().hasGame())
+                Engine::instance().game().world().setSceneObjectScale(object->script->name,scale);
+            return VMValue(1);
+        }
         return VMValue(Engine::instance().game().world().setMissionObjectScale(
             args[0].toString(), scale) ? 1 : 0);
     });
@@ -8597,7 +13142,7 @@ bool ScriptEngine::init() {
         float w = 0, h = 0;
         if (args.size() >= 3) { w = args[1].toFloat(); h = args[2].toFloat(); }
         else sscanf(value.c_str(), "%f %f", &w, &h);
-        if (ctl) { ctl->extentX = w; ctl->extentY = h; }
+        if (ctl) GuiRenderer::resizeControl(ctl,(int)ctl->posX,(int)ctl->posY,(int)w,(int)h);
         if (ctl) {
             if (auto* ts = Engine::instance().script().ts()) {
                 const std::string callback = ctl->name + "::onResize";
@@ -8605,8 +13150,10 @@ bool ScriptEngine::init() {
                     ts->callFunction(callback, {VMValue(ctl->name), VMValue(ctl->extentX), VMValue(ctl->extentY)});
             }
         }
-        if (auto* obj = ScriptEngine::instance().findObject(name.c_str()))
-            obj->fields["extent"] = VMValue(value);
+        if (auto* obj = ScriptEngine::instance().findObject(name.c_str())) {
+            if (ctl) obj->fields["extent"] = VMValue(std::to_string((int)ctl->extentX)+" "+std::to_string((int)ctl->extentY));
+            else obj->fields["extent"] = VMValue(value);
+        }
         return VMValue(1);
     });
 
@@ -8775,10 +13322,21 @@ bool ScriptEngine::init() {
         if (!missionObject(args[0].toString())) return getGroupCount(args);
         return VMValue((int32_t)missionChildren(args[0].toString()).size());
     });
-    auto getMissionChild = [missionObject, missionChildren](const auto& args) -> VMValue {
+    auto getMissionChild = [missionObject, missionChildren, getListCtrl](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
         if (!missionObject(args[0].toString())) {
             auto& engine = ScriptEngine::instance();
+            if (GuiControl* ctl = getListCtrl(args[0].toString())) {
+                const int index = args[1].toInt();
+                if (ctl->className == "GuiTreeView") {
+                    for (const auto& item : ctl->treeItems)
+                        if (item.parent == index) return VMValue(item.id);
+                    return VMValue(0);
+                }
+                if (index >= 0 && index < (int)ctl->children.size())
+                    return VMValue(ctl->children[index]->name);
+                return VMValue("");
+            }
             auto* group = engine.findObject(args[0].toString().c_str());
             if (!group) return VMValue(0);
             const std::string key = group->internals["__child" + std::to_string(args[1].toInt())].toString();
@@ -8845,6 +13403,15 @@ void ScriptEngine::shutdown() {
     if (tsInstance) tsInstance->clearScheduledEvents();
     missionObjects_.clear();
     missionObjectsWorldBacked_ = false;
+    s_terraformerStates.clear();
+    s_terrainEditorHistory.clear();
+    s_fileObjectStates.clear();
+    for (auto& [key,state]:s_tcpObjectStates) {
+        (void)key;
+        if (state.socket>=0) ::close(state.socket);
+        if (state.listener>=0) ::close(state.listener);
+    }
+    s_tcpObjectStates.clear();
     delete tsInstance;
     tsInstance = nullptr;
     delete vmInstance;
@@ -8859,6 +13426,26 @@ void ScriptEngine::setMissionObjects(std::vector<ScriptMissionObject> objects, b
         object.id = allocateObjectId(false);
 }
 
+int ScriptEngine::addMissionObjectRecord(ScriptMissionObject object) {
+    if (!missionObjectsWorldBacked_ || object.name.empty() || findObject(object.name.c_str())) return 0;
+    const std::string wanted=lowerName(object.name);
+    for (const auto& existing:missionObjects_)
+        if (lowerName(existing.name)==wanted) return 0;
+    object.id=allocateObjectId(false);
+    const int id=object.id;
+    missionObjects_.push_back(std::move(object));
+    return id;
+}
+
+bool ScriptEngine::removeMissionObjectRecord(const std::string& name) {
+    const std::string wanted=lowerName(name);
+    const auto it=std::find_if(missionObjects_.begin(),missionObjects_.end(),
+        [&](const ScriptMissionObject& object) { return lowerName(object.name)==wanted; });
+    if (it==missionObjects_.end()) return false;
+    missionObjects_.erase(it);
+    return true;
+}
+
 void ScriptEngine::clearMissionObjects() {
     missionObjects_.clear();
     missionObjectsWorldBacked_ = false;
@@ -8868,6 +13455,163 @@ void ScriptEngine::cancelMissionEvents() {
     if (!tsInstance) return;
     for (const auto& object : missionObjects_)
         tsInstance->cancelEventsForObject(object.name);
+}
+
+void ScriptEngine::processNetworkObjects() {
+    if (!tsInstance||(s_tcpObjectStates.empty()&&s_httpObjectRequests.empty())) return;
+    auto call=[this](const std::string& object,const std::string& method,const std::vector<VMValue>& args={}) {
+        tsInstance->callObjectMethod(object,method,args);
+    };
+    std::vector<std::string> httpKeys;
+    httpKeys.reserve(s_httpObjectRequests.size());
+    for (const auto& [key,state]:s_httpObjectRequests) { (void)state; httpKeys.push_back(key); }
+    for (const auto& key:httpKeys) {
+        auto it=s_httpObjectRequests.find(key);
+        if (it==s_httpObjectRequests.end()||
+            it->second.response.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) continue;
+        const std::string object=it->second.object;
+        HttpRequestResult response=it->second.response.get();
+        s_httpObjectRequests.erase(it);
+        if (!findObject(object.c_str())) continue;
+        if (response.result!=CURLE_OK) {
+            call(object,"onConnectFailed");
+            continue;
+        }
+        call(object,"onConnected");
+        for (const auto& line:response.lines) {
+            if (!findObject(object.c_str())) break;
+            call(object,"onLine",{VMValue(line)});
+        }
+        if (findObject(object.c_str())) call(object,"onDisconnect");
+    }
+    std::vector<std::string> keys;
+    keys.reserve(s_tcpObjectStates.size());
+    for (const auto& [key,state]:s_tcpObjectStates) { (void)state; keys.push_back(key); }
+    for (const auto& key:keys) {
+        auto it=s_tcpObjectStates.find(key);
+        if (it==s_tcpObjectStates.end()) continue;
+        if (it->second.resolver.valid()) {
+            if (it->second.resolver.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready) continue;
+            TcpResolveResult resolved=it->second.resolver.get();
+            if (resolved.error!=0||resolved.addresses.empty()) {
+                s_tcpObjectStates.erase(it);
+                if (ScriptObject* object=findObject(key.c_str())) {
+                    call(object->name,"onDNSFailed");
+                    call(object->name,"onConnectFailed");
+                }
+                continue;
+            }
+            it->second.resolvedAddresses=std::move(resolved.addresses);
+            const TcpConnectAttempt attempt=beginNextTcpConnection(it->second);
+            if (attempt==TcpConnectAttempt::Failed) {
+                s_tcpObjectStates.erase(it);
+                if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
+                continue;
+            }
+            if (attempt==TcpConnectAttempt::Connected) {
+                if (!flushNativeTcp(it->second)) {
+                    ::close(it->second.socket);
+                    s_tcpObjectStates.erase(it);
+                    if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
+                    continue;
+                }
+                if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnected");
+            }
+        }
+        it=s_tcpObjectStates.find(key);
+        if (it==s_tcpObjectStates.end()) continue;
+        if (it->second.connecting&&it->second.socket>=0) {
+            pollfd connecting{it->second.socket,(short)(POLLOUT|POLLERR|POLLHUP),0};
+            if (::poll(&connecting,1,0)<=0) continue;
+            int socketError=0; socklen_t errorSize=sizeof(socketError);
+            if (getsockopt(it->second.socket,SOL_SOCKET,SO_ERROR,&socketError,&errorSize)<0||socketError!=0) {
+                ::close(it->second.socket);
+                it->second.socket=-1;
+                it->second.connecting=false;
+                const TcpConnectAttempt retry=beginNextTcpConnection(it->second);
+                if (retry==TcpConnectAttempt::Failed) {
+                    s_tcpObjectStates.erase(it);
+                    if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
+                    continue;
+                }
+                if (retry==TcpConnectAttempt::Connecting) continue;
+                if (!flushNativeTcp(it->second)) {
+                    ::close(it->second.socket);
+                    s_tcpObjectStates.erase(it);
+                    if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
+                    continue;
+                }
+                if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnected");
+            } else {
+                it->second.connecting=false;
+                it->second.connected=true;
+                if (!flushNativeTcp(it->second)) {
+                    ::close(it->second.socket);
+                    s_tcpObjectStates.erase(it);
+                    if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
+                    continue;
+                }
+                if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnected");
+            }
+        }
+        it=s_tcpObjectStates.find(key);
+        if (it==s_tcpObjectStates.end()) continue;
+        if (it->second.listener>=0&&it->second.socket<0) {
+            pollfd listener{it->second.listener,POLLIN,0};
+            if (::poll(&listener,1,0)>0&&(listener.revents&POLLIN)) {
+                sockaddr_storage address{}; socklen_t length=sizeof(address);
+                const int accepted=::accept(it->second.listener,(sockaddr*)&address,&length);
+                if (accepted>=0) {
+                    const int flags=fcntl(accepted,F_GETFL,0); fcntl(accepted,F_SETFL,flags|O_NONBLOCK);
+                    it->second.socket=accepted; it->second.connected=true; it->second.pending.clear();
+                    if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnect");
+                }
+            }
+        }
+        it=s_tcpObjectStates.find(key);
+        if (it==s_tcpObjectStates.end()||it->second.socket<0) continue;
+        short events=(short)(POLLIN|POLLHUP|POLLERR);
+        if (!it->second.outgoing.empty()) events|=POLLOUT;
+        pollfd socket{it->second.socket,events,0};
+        if (::poll(&socket,1,0)<=0) continue;
+        bool disconnected=false;
+        if ((socket.revents&POLLOUT)&&!flushNativeTcp(it->second)) disconnected=true;
+        if (disconnected) {
+            // Let the common teardown below close the socket and dispatch onDisconnect.
+        } else
+        while (true) {
+            char buffer[4096];
+            const ssize_t amount=::recv(it->second.socket,buffer,sizeof(buffer),0);
+            if (amount>0) {
+                it->second.pending.append(buffer,(size_t)amount);
+                if (it->second.pending.size()>1024u*1024u) { disconnected=true; break; }
+                size_t newline=0;
+                while ((newline=it->second.pending.find('\n'))!=std::string::npos) {
+                    std::string line=it->second.pending.substr(0,newline);
+                    it->second.pending.erase(0,newline+1);
+                    if (!line.empty()&&line.back()=='\r') line.pop_back();
+                    ScriptObject* object=findObject(key.c_str());
+                    if (object) call(object->name,"onLine",{VMValue(line)});
+                    it=s_tcpObjectStates.find(key);
+                    if (it==s_tcpObjectStates.end()||it->second.socket<0) break;
+                }
+                it=s_tcpObjectStates.find(key);
+                if (it==s_tcpObjectStates.end()||it->second.socket<0) break;
+                continue;
+            }
+            if (amount==0) disconnected=true;
+            else if (errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR) disconnected=true;
+            break;
+        }
+        if (it==s_tcpObjectStates.end()) continue;
+        if (disconnected||(socket.revents&(POLLHUP|POLLERR|POLLNVAL))) {
+            const std::string objectName=findObject(key.c_str())?findObject(key.c_str())->name:key;
+            if (it->second.socket>=0) ::close(it->second.socket);
+            it->second.socket=-1; it->second.connected=false; it->second.pending.clear(); it->second.outgoing.clear();
+            if (it->second.listener<0) s_tcpObjectStates.erase(it);
+            call(objectName,"onDisconnect");
+        }
+    }
 }
 
 void ScriptEngine::dispatchMissionObjectRemovalCallbacks() {

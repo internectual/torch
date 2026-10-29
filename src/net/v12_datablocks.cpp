@@ -24,6 +24,23 @@ uint32_t rangedValue(Stream& s, uint32_t max) { return s.readRange(0, max); }
 void rangedS32(Stream& s, int min, int max) { s.readRange(0, (uint32_t)(max - min)); }
 void rangedF32(Stream& s, float min, float max, int bits) { s.readFloat(bits); }
 uint32_t optionalRef(Stream& s) { return s.readFlag() ? s.readUnsigned(11) : 0; }
+std::vector<uint32_t> readRefs(Stream& s, int n) {
+    std::vector<uint32_t> values;
+    values.reserve((size_t)n);
+    while (n--) values.push_back(optionalRef(s));
+    return values;
+}
+V12AffineTransform readDataBlockAffineTransform(Stream& s) {
+    V12AffineTransform result;
+    result.position = s.readPoint3F();
+    result.x = s.readF32();
+    result.y = s.readF32();
+    result.z = s.readF32();
+    result.w = std::sqrt(std::max(0.0f, 1.0f -
+        (result.x * result.x + result.y * result.y + result.z * result.z)));
+    if (s.readFlag()) result.w = -result.w;
+    return result;
+}
 void audioDescription(Stream& s) {
     const float volume = s.readFloat(6);
     const bool looping = s.readFlag();
@@ -570,11 +587,11 @@ void shapeImage(Stream& s) {
         activeDecoded->hasMountPoint = true;
     }
     if (!s.readFlag()) {
-        s.readPoint3F();
-        s.readF32();
-        s.readF32();
-        s.readF32();
-        s.readFlag();
+        const V12AffineTransform offset=readDataBlockAffineTransform(s);
+        if (activeDecoded) {
+            activeDecoded->imageOffsetTransform=offset;
+            activeDecoded->hasImageOffsetTransform=true;
+        }
     }
     s.readFlag(); // firstPerson
     const float imageMass = s.readF32();
@@ -722,7 +739,67 @@ void player(Stream& s) {
     }
 }
 
-void vehicle(Stream& s) { shapeBase(s); f32s(s,2); refs(s,2); f32s(s,19); refs(s,5); refs(s,1); refs(s,3); refs(s,2); f32s(s,12); }
+void vehicle(Stream& s) {
+    shapeBase(s);
+    const float bodyRestitution=s.readF32(), bodyFriction=s.readF32();
+    const auto bodySounds=readRefs(s,2);
+    const float minImpactSpeed=s.readF32(), softImpactSpeed=s.readF32();
+    const float hardImpactSpeed=s.readF32(), minRollSpeed=s.readF32();
+    const float maxSteeringAngle=s.readF32(), maxDrag=s.readF32(), minDrag=s.readF32();
+    const float jetForce=s.readF32(), jetEnergyDrain=s.readF32(), minJetEnergy=s.readF32();
+    const float cameraOffset=s.readF32(), cameraLag=s.readF32();
+    const float triggerDustHeight=s.readF32(), dustHeight=s.readF32();
+    const int32_t damageEmitterAreas=s.readSigned(32);
+    const float exitSplashSpeed=s.readF32(), softSplashSpeed=s.readF32();
+    const float mediumSplashSpeed=s.readF32(), hardSplashSpeed=s.readF32();
+    const auto waterSounds=readRefs(s,5);
+    const uint32_t dustEmitter=optionalRef(s);
+    const auto damageEmitters=readRefs(s,3), splashEmitters=readRefs(s,2);
+    std::array<V12Vec3,2> damageOffsets{};
+    for (auto& offset:damageOffsets) {
+        offset.x=s.readF32(); offset.y=s.readF32(); offset.z=s.readF32();
+    }
+    std::array<float,2> damageTolerances{};
+    for (float& tolerance:damageTolerances) tolerance=s.readF32();
+    const float splashFreqMod=s.readF32(), splashVelEpsilon=s.readF32();
+    const float collisionDamageThresholdVel=s.readF32(), collisionDamageMultiplier=s.readF32();
+    if (activeDecoded) {
+        activeDecoded->isVehicleData=true;
+        activeDecoded->vehicleBodyRestitution=bodyRestitution;
+        activeDecoded->vehicleBodyFriction=bodyFriction;
+        activeDecoded->vehicleBodySounds=bodySounds;
+        activeDecoded->vehicleMinImpactSpeed=minImpactSpeed;
+        activeDecoded->vehicleSoftImpactSpeed=softImpactSpeed;
+        activeDecoded->vehicleHardImpactSpeed=hardImpactSpeed;
+        activeDecoded->vehicleMinRollSpeed=minRollSpeed;
+        activeDecoded->vehicleMaxSteeringAngle=maxSteeringAngle;
+        activeDecoded->hasVehicleMaxSteeringAngle=true;
+        activeDecoded->vehicleMaxDrag=maxDrag;
+        activeDecoded->vehicleMinDrag=minDrag;
+        activeDecoded->vehicleJetForce=jetForce;
+        activeDecoded->vehicleJetEnergyDrain=jetEnergyDrain;
+        activeDecoded->vehicleMinJetEnergy=minJetEnergy;
+        activeDecoded->vehicleCameraOffset=cameraOffset;
+        activeDecoded->vehicleCameraLag=cameraLag;
+        activeDecoded->vehicleTriggerDustHeight=triggerDustHeight;
+        activeDecoded->vehicleDustHeight=dustHeight;
+        activeDecoded->vehicleDamageEmitterAreas=damageEmitterAreas;
+        activeDecoded->vehicleExitSplashSpeed=exitSplashSpeed;
+        activeDecoded->vehicleSoftSplashSpeed=softSplashSpeed;
+        activeDecoded->vehicleMediumSplashSpeed=mediumSplashSpeed;
+        activeDecoded->vehicleHardSplashSpeed=hardSplashSpeed;
+        activeDecoded->vehicleWaterSounds=waterSounds;
+        activeDecoded->vehicleDustEmitter=dustEmitter;
+        activeDecoded->vehicleDamageEmitters=damageEmitters;
+        activeDecoded->vehicleSplashEmitters=splashEmitters;
+        activeDecoded->vehicleDamageEmitterOffsets=damageOffsets;
+        activeDecoded->vehicleDamageLevelTolerance=damageTolerances;
+        activeDecoded->vehicleSplashFreqMod=splashFreqMod;
+        activeDecoded->vehicleSplashVelEpsilon=splashVelEpsilon;
+        activeDecoded->vehicleCollisionDamageThresholdVel=collisionDamageThresholdVel;
+        activeDecoded->vehicleCollisionDamageMultiplier=collisionDamageMultiplier;
+    }
+}
 
 void effect(Stream& s, int index) {
     switch (index) {
@@ -814,13 +891,16 @@ bool readDataBlockPayload(V12BitStream& s, size_t classId,
         const float maneuveringForce = s.readF32();
         f32s(s, 12);
         const float minTrailSpeed = s.readF32();
-        f32s(s, 2);
+        const float vertThrustMultiple = s.readF32();
+        const float maxForwardSpeed = s.readF32();
         if (activeDecoded) {
             activeDecoded->isFlyingVehicleData = true;
             activeDecoded->vehicleJetSound = jetSound;
             activeDecoded->vehicleJetEmitters = std::move(jetEmitters);
             activeDecoded->vehicleManeuveringForce = maneuveringForce;
             activeDecoded->vehicleMinTrailSpeed = minTrailSpeed;
+            activeDecoded->vehicleVertThrustMultiple = vertThrustMultiple;
+            activeDecoded->vehicleMaxForwardSpeed = maxForwardSpeed;
         }
         break;
     } case 17: { // ForceFieldBareData::packData
@@ -1073,7 +1153,45 @@ bool readDataBlockPayload(V12BitStream& s, size_t classId,
            }
            break;
        }
-      case 52:shapeImage(s);s.readUnsigned(8);s.readUnsigned(8);ranged(s,1080,2);s.readFlag();s.readF32();s.readFlag();break; case 53:vehicle(s);f32s(s,9);refs(s,5);f32s(s,11);break;
+         case 52:shapeImage(s);s.readUnsigned(8);s.readUnsigned(8);ranged(s,1080,2);s.readFlag();s.readF32();s.readFlag();break; case 53: {
+             vehicle(s);
+             const float tireFriction=s.readF32(), tireRestitution=s.readF32();
+             const float tireRadius=s.readF32();
+             const float tireLateralForce=s.readF32(), tireLateralDamping=s.readF32();
+             const float tireLateralRelaxation=s.readF32();
+             const float tireLongitudinalForce=s.readF32(), tireLongitudinalDamping=s.readF32();
+             const float tireLongitudinalRelaxation=s.readF32();
+             refs(s,5); // tire emitter and sounds
+             const float springForce=s.readF32(), springDamping=s.readF32();
+             const float antiSwayForce=s.readF32(), antiRockForce=s.readF32();
+             const float maxWheelSpeed=s.readF32(), engineTorque=s.readF32();
+             const float brakeTorque=s.readF32(), staticLoadScale=s.readF32();
+             const float stabilizerForce=s.readF32(), gyroForce=s.readF32(), gyroDamping=s.readF32();
+             if (activeDecoded) {
+                 activeDecoded->isWheeledVehicleData=true;
+                 activeDecoded->wheeledTireRadius=tireRadius;
+                 activeDecoded->wheeledTireFriction=tireFriction;
+                 activeDecoded->wheeledTireRestitution=tireRestitution;
+                 activeDecoded->wheeledTireLateralForce=tireLateralForce;
+                 activeDecoded->wheeledTireLateralDamping=tireLateralDamping;
+                 activeDecoded->wheeledTireLateralRelaxation=tireLateralRelaxation;
+                 activeDecoded->wheeledTireLongitudinalForce=tireLongitudinalForce;
+                 activeDecoded->wheeledTireLongitudinalDamping=tireLongitudinalDamping;
+                 activeDecoded->wheeledTireLongitudinalRelaxation=tireLongitudinalRelaxation;
+                 activeDecoded->wheeledSpringForce=springForce;
+                 activeDecoded->wheeledSpringDamping=springDamping;
+                 activeDecoded->wheeledAntiSwayForce=antiSwayForce;
+                 activeDecoded->wheeledAntiRockForce=antiRockForce;
+                 activeDecoded->wheeledMaxWheelSpeed=maxWheelSpeed;
+                 activeDecoded->wheeledEngineTorque=engineTorque;
+                 activeDecoded->wheeledBrakeTorque=brakeTorque;
+                 activeDecoded->wheeledStaticLoadScale=staticLoadScale;
+                 activeDecoded->wheeledStabilizerForce=stabilizerForce;
+                 activeDecoded->wheeledGyroForce=gyroForce;
+                 activeDecoded->wheeledGyroDamping=gyroDamping;
+             }
+            break;
+        }
     }
     const bool ok = !s.failed();
     activeDecoded = nullptr;

@@ -89,7 +89,13 @@ static void testInvalidAnimationClock() {
     assert(animationSampleTime(3.0f, -1.0f) == 0.0f);
     assert(animationSampleTime(std::numeric_limits<float>::quiet_NaN(), 1.0f) == 0.0f);
     assert(animationSampleTime(1.0f, std::numeric_limits<float>::infinity()) == 0.0f);
+    assert(dtsPoseDuration(0.0f,true)==1.0f);
+    assert(dtsPoseDuration(0.0f,false)==0.0f);
+    assert(dtsKeyframeTime(1,2,0.0f)==1.0f);
+    assert(std::fabs(dtsKeyframeTime(1,3,0.1f)-0.05f)<0.0001f);
+    assert(dtsPositionTime(0.75f,0.0f,true)==0.75f);
 }
+
 
 int main() {
     testThreadTiming();

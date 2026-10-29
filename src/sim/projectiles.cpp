@@ -4,7 +4,9 @@
 #include "sim/static_shapes.h"
 #include "sim/game_connection.h"
 #include "sim/sim_state.h"
+#include "sim/trigger.h"
 #include "sim/engine_classes.h"
+#include "sim/trigger.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/console.h"
@@ -435,7 +437,15 @@ void GrenadeProjectileObject::onAddServer() {
 }
 
 void GrenadeProjectileObject::computeNewState(Point3F& newPosition) {
-    Point3F accel{0, 0, SimState::server().gravity * gravityMod * 0.4905f};
+    const Point3F position = getPosition();
+    Point3F lo = position, hi = position;
+    if (script) SimContainer::worldBox(script, lo, hi);
+    const float loArray[3] = {lo.x,lo.y,lo.z}, hiArray[3] = {hi.x,hi.y,hi.z};
+    const auto zone = PhysicalZones::effects(loArray, hiArray);
+    const float mass = std::max(data("mass", 1.0f), 0.001f);
+    Point3F accel{zone.appliedForce.x / mass, zone.appliedForce.y / mass,
+                  SimState::server().gravity * gravityMod * zone.gravityMod * 0.4905f +
+                      zone.appliedForce.z / mass};
     if ((drag != 0.0f || density != 1.0f) && pointInWater(getPosition()) && drag > 0.0f)
         accel = sub(accel, mul(velocity, drag * 15.0f));
     velocity = add(velocity, mul(accel, TickSec));
@@ -1226,7 +1236,12 @@ bool GrenadeProjectileObject::calculateImpact(float simTime, Point3F& pointOfImp
     const float timeSlice = 0.25f;
     Point3F currPos = getPosition(), currVel = velocity;
     for (float currT = 0.0f; currT <= simTime; currT += timeSlice) {
-        const Point3F newVel = add(currVel, mul(Point3F{0, 0, -9.81f * gravityMod}, timeSlice));
+        const float point[3] = {currPos.x,currPos.y,currPos.z};
+        const auto zone = PhysicalZones::effects(point,point);
+        const float mass = std::max(data("mass", 1.0f), 0.001f);
+        const Point3F acceleration{zone.appliedForce.x / mass, zone.appliedForce.y / mass,
+            -9.81f * gravityMod * zone.gravityMod + zone.appliedForce.z / mass};
+        const Point3F newVel = add(currVel, mul(acceleration,timeSlice));
         const Point3F newPos = add(currPos, mul(newVel, timeSlice));
         RayInfo rayInfo;
         if (castRay(currPos, newPos,

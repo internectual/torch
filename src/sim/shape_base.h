@@ -17,13 +17,13 @@ class Context;
 // ShapeBaseImageData::offsetTransform from the "offset" and "rotation"
 // persist fields (row-major, translation in column 3).
 std::array<float, 16> imageOffsetTransform(const Context& c);
+std::array<float, 16> imageEyeOffsetTransform(const Context& c);
 } // namespace DataBlockPack
 
 // ShapeBaseImageData (game/shapeBase.h) as ShapeBaseImageData::onAdd builds
-// its state[] array from the datablock's persist fields. Only what the
-// server's state machine and transforms read; the shape-derived values
-// (sequences, nodes, mountTransform's shape part) are not available on the
-// server without the DTS.
+// its state[] array from persist fields. Bind-pose node transforms are read
+// from the DTS when needed; sequence indices and animated ShapeInstance state
+// remain client-side.
 struct ShapeBaseImageData {
     enum Constants { MaxStates = 31 };
     struct StateData {
@@ -58,6 +58,9 @@ struct ShapeBaseImageData {
     std::string className;
     int mountPoint = 0;
     std::array<float, 16> offsetTransform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::array<float, 16> eyeOffsetTransform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    bool useEyeOffset = false;
+    bool correctMuzzleVector = true;
     std::string shapeFile; // the image shape, for its mountPoint/muzzlePoint nodes
     float mass = 0.0f;
     bool usesEnergy = false;
@@ -82,7 +85,7 @@ struct ShapeBaseImageData {
 class ShapeBase : public GameBase {
 public:
     enum DamageState { Enabled, Disabled, Destroyed };
-    enum Constants { MaxMountedImages = 8, MaxTriggerKeys = 6 };
+    enum Constants { MaxMountedImages = 8, MaxSoundThreads = 4, MaxTriggerKeys = 6 };
     enum ShapeBaseMasks : uint32_t {
         DamageMask = GameBase::NextFreeMask,
         NoWarpMask = GameBase::NextFreeMask << 1,
@@ -122,6 +125,11 @@ public:
         const ShapeBaseImageData::StateData& stateData() const { return dataBlock->state[state]; }
     };
     MountedImage images[MaxMountedImages];
+    struct SoundThread {
+        uint32_t profileId = 0; // AudioProfile datablock index relative to ObjectIdFirst
+        bool playing = false;
+    };
+    SoundThread soundThreads[MaxSoundThreads];
 
     float damage = 0.0f;
     float repairRate = 0.0f;
@@ -133,6 +141,7 @@ public:
     Point3F shieldNormal{0, 0, 1}; // mShieldNormal: where the shield was struck
     bool blowApart = false;          // blowup(): the destruction scatters it
     Point3F damageDir{0, 0, 1};      // setMomentumVector: the damage direction
+    Point3F velocity{};              // ShapeBase::getVelocity/setVelocity script state
     float whiteOut = 0.0f;
     float invincibleTime = 0.0f, invincibleSpeed = 0.0f;
     bool cloaked = false;
@@ -147,11 +156,13 @@ public:
     void setCameraFov(float fov);
     bool trigger[MaxTriggerKeys]{}; // mTrigger: the last move's trigger states
     float waterCoverage = 0.0f;     // mWaterCoverage (0..1 of the object's box)
-    // ShapeBase::updateContainer: water drag and buoyancy over the world
-    // box (PhysicalZones are not ported: no gravity mod or applied force).
+    // ShapeBase::updateContainer: water drag/buoyancy plus PhysicalZone
+    // gravity and applied force over the world box.
     void updateContainer();
     float drag = 0, buoyancy = 0, gravityMod = 1;
     Point3F appliedForce{0, 0, 0};
+    float effectiveMass = 1.0f;
+    virtual void updateMass();
     int liquidType = 0; // mLiquidType
     // ShapeBaseData's drag and density defaults (the class's constructor).
     virtual float defaultDrag() const { return 0.0f; }
@@ -164,9 +175,14 @@ public:
     float getEnergyLevel() const { return energy; }
     float getEnergyValue() const;
     void setEnergyLevel(float level);
+    void setControlDirty();
+    // Empty in retail ShapeBase; Player and Item override it.
+    virtual void setVelocity(const Point3F& velocity) { (void)velocity; }
     void setDamageLevel(float level);
     // Server: the damage level's effect on the damage state (Player).
     virtual void updateDamageLevel() {}
+    bool playAudio(uint32_t slot, uint32_t profileId);
+    bool stopAudio(uint32_t slot);
 
     // Seeker locks (ShapeBase::thinkAboutLocking): the shape or beacon point
     // image 0's seeker is locked on, and whether it is still tracking one.
@@ -196,12 +212,13 @@ public:
     // The world box of the shape's collision mesh (what rays and vehicles
     // strike); false when the shape has no collision detail.
     bool collisionBox(float lo[3], float hi[3]) const;
-    // queueCollision / notifyCollision: %data.onCollision(%obj, %col) on both
-    // sides, at most once per CollisionTimeoutValue (250 ms) per pair.
+    // queueCollision / notifyCollision: %data.onCollision(%obj, %col) on
+    // both sides, at most once per timeout per pair.
     void queueCollision(const std::string& other);
     void notifyCollision();
     std::map<std::string, uint64_t> collisionTimeouts;
-    std::vector<std::string> collisionsQueued;
+    struct CollisionEvent { std::string object; };
+    std::vector<CollisionEvent> collisionsQueued;
     // mMount: what this object is mounted on (handle), its node, and the
     // objects mounted on this one (mMount.list order: newest first).
     std::string mount;
@@ -303,7 +320,21 @@ void registerShapeBaseNatives(class TorqueScript& ts);
 // The datablock's shapeFile, and a shape's TSShape::bounds (shape space).
 std::string shapeFileOf(const ShapeBase& shape);
 bool shapeFileBounds(const std::string& shapeFile, float lo[3], float hi[3]);
-// The shape's first collision detail's vertices in object space, null when
+// One DTS collision detail. `vertices` are bind-pose points in Torch's shape
+// frame; rawVertices preserve source points for node-pose animation.
+struct ShapeCollisionHull {
+    std::vector<Point3F> vertices;
+    std::vector<Point3F> rawVertices;
+    std::vector<std::pair<uint32_t, uint32_t>> edges;
+    std::vector<std::array<uint32_t, 3>> faces;
+    int32_t nodeIndex = -1;
+};
+struct ShapeCollisionHullData : ShapeCollisionHull {
+    std::vector<ShapeCollisionHull> additional;
+};
+const ShapeCollisionHullData* shapeCollisionData(const std::string& shapeFile);
+bool shapeCollisionNodePose(const ShapeBase& shape, int32_t nodeIndex, MatrixF& pose);
+// The shape's first collision detail's bind-pose vertices, null when
 // it has none (a shape without collision).
 const std::vector<Point3F>* shapeCollisionHull(const std::string& shapeFile);
 // The shape has Collision-N or LOS-N details (ShapeBase::castRay's meshes).

@@ -115,6 +115,9 @@ public:
     void setTypeVisible(uint32_t typeTag, bool vis);
     bool isTypeVisible(uint32_t typeTag) const;
     void setCameraMove(uint32_t bit, bool on);
+    uint32_t cameraMoveBits() const { return moveBits_; }
+    int followTargetId() const { return followId_; }
+    Point3F cameraPosition() const { return {camPos_[0],camPos_[1],camPos_[2]}; }
     void setMouseMode(int mode);
     int mouseMode() const { return mouseMode_; }
     GuiControl* control() const { return ctl_; }

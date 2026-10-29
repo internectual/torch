@@ -1176,7 +1176,8 @@ void registerGameConnectionNatives(TorqueScript& ts) {
     });
     ts.registerNative("GameConnection::setMissionCRC", [](const Args& args) -> VMValue {
         if (auto* connection = args.empty() ? nullptr : EngineObjects::get<GameConnection>(args[0].toString()))
-            if (args.size() > 1) connection->setMissionCRC((uint32_t)args[1].toDouble());
+            if (args.size() > 1 && !connection->isServer)
+                connection->setMissionCRC((uint32_t)args[1].toDouble());
         return VMValue("");
     });
     ts.registerNative("GameConnection::transmitDataBlocks", [](const Args& args) -> VMValue {
@@ -1224,14 +1225,15 @@ void registerGameConnectionNatives(TorqueScript& ts) {
     ts.registerNative("GameConnection::play2D", [](const Args& args) -> VMValue {
         auto* c = args.empty() ? nullptr : EngineObjects::get<GameConnection>(args[0].toString());
         ScriptObject* profile = args.size() > 1 ? ScriptEngine::instance().findObject(args[1].toString().c_str()) : nullptr;
-        if (!c || !profile) return VMValue(0);
+        if (!c || !profile || !EngineClasses::isA(profile->className, "AudioProfile")) return VMValue(0);
         c->play2D(ScriptEngine::instance().objectId(profile));
         return VMValue(1);
     });
     ts.registerNative("GameConnection::play3D", [](const Args& args) -> VMValue {
         auto* c = args.empty() ? nullptr : EngineObjects::get<GameConnection>(args[0].toString());
         ScriptObject* profile = args.size() > 1 ? ScriptEngine::instance().findObject(args[1].toString().c_str()) : nullptr;
-        if (!c || !profile || args.size() < 3) return VMValue(0);
+        if (!c || !profile || !EngineClasses::isA(profile->className, "AudioProfile") || args.size() < 3)
+            return VMValue(0);
         float pos[3] = {0, 0, 0};
         TorqueMath::AngAxis aa{0, 0, 1, 0};
         std::sscanf(args[2].toString().c_str(), "%f %f %f %f %f %f %f", &pos[0], &pos[1], &pos[2], &aa.x, &aa.y,
@@ -1281,7 +1283,7 @@ void registerGameConnectionNatives(TorqueScript& ts) {
     // GameConnection::sendTargetToServer(id, pos): id in -1..MaxTargets-1.
     ts.registerNative("GameConnection::sendTargetToServer", [conn](const Args& args) -> VMValue {
         auto* c = conn(args, 0);
-        if (!c || args.size() < 3) return VMValue("");
+        if (!c || c->isServer || args.size() < 3) return VMValue("");
         const int targetId = std::atoi(args[1].toString().c_str());
         if (targetId < -1 || targetId >= ServerTargets::MaxTargets) {
             Console::instance().printf(LogLevel::Error, "GameConnection::sendTargetToServer: invalid target id [%s]",
@@ -1331,7 +1333,10 @@ void registerGameConnectionNatives(TorqueScript& ts) {
     ts.registerNative("GameConnection::getListenState", [conn](const Args& args) -> VMValue {
         auto* me = conn(args, 0);
         auto* him = conn(args, 1);
-        return VMValue(me && him && me->wouldListenTo[him->voiceId] ? 1 : 0);
+        if (!me || !him || him->voiceId <= 0 || him->voiceId > GameConnection::MaxClients ||
+            gVoiceConnections[him->voiceId] != him)
+            return VMValue(0);
+        return VMValue(me->wouldListenTo[him->voiceId] ? 1 : 0);
     });
     ts.registerNative("GameConnection::canListenTo", [conn](const Args& args) -> VMValue {
         auto* me = conn(args, 0);
@@ -1341,7 +1346,9 @@ void registerGameConnectionNatives(TorqueScript& ts) {
     ts.registerNative("GameConnection::listenTo", [conn](const Args& args) -> VMValue {
         auto* me = conn(args, 0);
         auto* him = conn(args, 1);
-        if (me && him) me->listenTo(him->voiceId, args.size() > 2 && args[2].toBool());
+        if (me && him && him->voiceId > 0 && him->voiceId <= GameConnection::MaxClients &&
+            gVoiceConnections[him->voiceId] == him)
+            me->listenTo(him->voiceId, args.size() > 2 && args[2].toBool());
         return VMValue("");
     });
     ts.registerNative("GameConnection::listenToAll", [conn](const Args& args) -> VMValue {
@@ -1450,6 +1457,9 @@ void GameConnection::releaseVoiceId() {
 bool GameConnection::canListen(const GameConnection& other) const {
     // never allow a connection to listen to self
     if (&other == this) return false;
+    // A connection without a registered voice id is not a live voice source.
+    if (other.voiceId <= 0 || other.voiceId > MaxClients || gVoiceConnections[other.voiceId] != &other)
+        return false;
     // Can't listen if no channels are available:
     if (maxVoiceChannels == 0) return false;
     // make sure encoder/decoder's match

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/math.h"
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -90,9 +91,11 @@ struct Texture {
     bool hasAlpha = false;
     float alphaZeroRatio = 0.0f;      // fraction of pixels with alpha == 0
     float nearZeroAlphaRatio = 0.0f;  // fraction of pixels with 0 < alpha <= 10
+    bool clampToEdge = false;
     void load(const uint8_t* data, size_t size);
     bool loadBM8(const uint8_t* data, size_t size);
     void loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t channels);
+    void setClampToEdge(bool clamp);
     void bind(int32_t unit = 0);
     void destroy();
 
@@ -288,10 +291,18 @@ struct DTSShape {
         uint16_t zoneFront = 0, zoneBack = 0;
         std::vector<Point3F> vertices;
     };
+    struct InteriorSurface {
+        uint16_t planeIndex = 0, textureIndex = 0;
+        uint8_t flags = 0;
+        std::vector<uint16_t> zones;
+        std::vector<Point3F> vertices;
+        bool collisionOnly = false;
+    };
     std::vector<InteriorPlane> interiorPlanes;
     std::vector<InteriorBSPNode> interiorBSP;
     std::vector<std::vector<uint16_t>> interiorZoneNeighbors;
     std::vector<InteriorPortal> interiorPortals;
+    std::vector<InteriorSurface> interiorSurfaces;
     std::vector<bool> activeInteriorZones;
     bool isInterior = false;
     bool nativeDTS = false;
@@ -379,6 +390,7 @@ struct ShadowCaptureDraw {
 struct TerrainBlock {
     // load() reads only the heightfield (the server's collision copy).
     bool collisionOnly = false;
+    uint8_t fileVersion = 0;
     int32_t size{256};
     float heightScale{1.0f};
     float squareSize{8.0f};
@@ -386,6 +398,11 @@ struct TerrainBlock {
     std::vector<float> heights;
     // Per-square terrain holes decoded from TerrainBlock.emptySquares.
     std::vector<uint8_t> emptySquares;
+    // TerrainEditor Material::Modified and material group values, kept per square.
+    std::vector<uint8_t> modifiedSquares, materialGroups;
+    // Raw per-square flags from the .ter file. They include terrain attributes
+    // beyond the mission's emptySquares override and must survive save/load.
+    std::vector<uint8_t> terrainAttributes;
     std::vector<MeshData> meshes;
     std::vector<Texture> detailTextures;
     // TerrainBlock.detailTexture: one texture drawn over the terrain near the
@@ -396,6 +413,8 @@ struct TerrainBlock {
     float detailTilings[6] = {0, 0, 0, 0, 0, 0}; // 0 = use default
     Texture splatMap;   // RGBA: layers 0-3 alpha weights
     Texture splatMap2;  // RGBA: layers 4-5 alpha weights (R,G used)
+    std::vector<uint8_t> splatPixels0;
+    std::vector<uint8_t> splatPixels1;
     Texture gameGrid;   // MissionArea boundary overlay texture
     Texture lightmap;   // baked self-shadowing NdotL lightmap (computed from heightfield)
     std::vector<uint8_t> lightmapNdotL; // CPU copy of the lightmap, lightmapSize^2
@@ -424,10 +443,13 @@ struct TerrainBlock {
     void appendTrianglesInRect(float minX, float minZ, float maxX, float maxZ,
                                std::vector<Point3F>& out) const;
     void setEmptySquareRuns(const std::vector<uint32_t>& runs);
+    void loadMaterialTextures();
+    bool buildMaterialMap();
     bool isEmptySquare(float wx, float wz) const;
     // bakeLightmapNow false: the mission bakes once its sun and interiors
     // are known (World::load).
     bool load(const uint8_t* data, size_t size, bool bakeLightmapNow = true);
+    bool saveToFile(const std::string& filename) const;
     void reset();
     void generateMesh();
     // `occludedByInterior(world point)`: true when a building stands between
@@ -470,6 +492,53 @@ struct Sky {
     std::vector<CloudLayer> cloudLayers;
     // Sky::windVelocity (Torque x, y): the cloud scroll direction.
     float windX = 0.0f, windY = 0.0f;
+    bool cloudLayersVisible = true, fogVolumesVisible = true;
+    bool stormFogOn = false, stormFogTransition = false;
+    float cloudFadeStart = 1.0f, cloudFadeTarget = 1.0f;
+    double cloudFadeStartTime = 0.0, cloudFadeDuration = 0.0;
+    float stormFogStart = 1.0f, stormFogTarget = 1.0f;
+    double stormFogStartTime = 0.0, stormFogDuration = 0.0;
+    bool haveRemoteCloudStorm=false, haveRemoteFogStorm=false;
+    int remoteCloudState=-1;
+    float remoteCloudDuration=-1.0f, remoteFogTarget=-1.0f, remoteFogDuration=-1.0f;
+
+    float cloudOpacity(double now) const {
+        if (cloudFadeDuration<=0.0) return cloudFadeTarget;
+        const float t=(float)std::clamp((now-cloudFadeStartTime)/cloudFadeDuration,0.0,1.0);
+        return cloudFadeStart+(cloudFadeTarget-cloudFadeStart)*t;
+    }
+    float stormFogOpacity(double now) const {
+        if (stormFogDuration<=0.0) return stormFogTarget;
+        const float t=(float)std::clamp((now-stormFogStartTime)/stormFogDuration,0.0,1.0);
+        return stormFogStart+(stormFogTarget-stormFogStart)*t;
+    }
+    void setCloudStorm(bool visible,float duration,double now) {
+        cloudFadeStart=cloudOpacity(now);
+        cloudFadeTarget=visible?1.0f:0.0f;
+        cloudFadeStartTime=now;
+        cloudFadeDuration=std::max(0.0f,duration);
+        if (cloudFadeDuration==0.0) cloudFadeStart=cloudFadeTarget;
+    }
+    void setStormFog(float opacity,float duration,double now) {
+        stormFogStart=stormFogOpacity(now);
+        stormFogTarget=std::clamp(opacity,0.0f,1.0f);
+        stormFogStartTime=now;
+        stormFogDuration=std::max(0.0f,duration);
+        stormFogOn=true;
+        stormFogTransition=stormFogDuration>0.0;
+        if (stormFogDuration==0.0) stormFogStart=stormFogTarget;
+    }
+    void stormFogShow(bool show) {
+        stormFogOn=show;
+        stormFogTransition=false;
+        fogVolumesVisible=show;
+    }
+    struct RealFogVolumeState { float lastPercentage=0.0f,endPercentage=0.0f,speed=0.0f; };
+    int32_t realFogEnabled=0;
+    float realFogMax=0.0f,realFogMin=0.0f,realFogSpeed=0.0f;
+    std::vector<RealFogVolumeState> realFogState;
+    void setRealFog(int32_t value,float max,float min,float speed);
+    void updateRealFog();
 };
 
 class Renderer {
@@ -537,7 +606,7 @@ public:
     void drawTexturedRectUV(const Point3F& a, const Point3F& b, uint32_t texture, float u0, float v0, float u1, float v1, const ColorF* tint = nullptr);
     void flushSpriteBatch();
 
-    Texture* loadTexture(const char* path);
+    Texture* loadTexture(const char* path, bool clampToEdge = false);
     void clearMissingTextureCache();
     // Resolve a direct texture or an existing IFL into renderable frames.
     // Durations are in seconds and are empty when the asset has no timing.
@@ -557,6 +626,7 @@ public:
 
     TerrainBlock* getTerrain() { return terrain; }
     Sky* getSky() { return sky; }
+    bool isInitialized() const { return initialized; }
 
     RenderConfig& config() { return cfg; }
     void onResize(int32_t w, int32_t h);

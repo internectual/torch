@@ -1,4 +1,5 @@
 #include "sim/shape_base.h"
+#include "sim/shape_collision_math.h"
 #include "sim/server_container.h"
 #include "sim/vehicle.h"
 #include "sim/static_shapes.h"
@@ -15,6 +16,7 @@
 #include "sim/player.h"
 #include "sim/projectiles.h"
 #include "sim/force_field.h"
+#include "sim/shape_node_transform.h"
 #include "sim/target_manager.h"
 #include "sim/containers.h"
 #include "sim/torque_math.h"
@@ -39,9 +41,46 @@ void ShapeBase::setEnergyLevel(float level) {
     if (damageState == Enabled) energy = std::clamp(level, 0.0f, std::max(0.0f, maxEnergy()));
 }
 
+void ShapeBase::setControlDirty() {
+    if (controllingClient.empty()) return;
+    if (auto* connection = EngineObjects::get<GameConnection>(controllingClient))
+        connection->setControlObjectDirty();
+}
+
 void ShapeBase::readFields() {
     SceneObject::readFields();
     heat = std::clamp(dataFloat("heat", 1.0f), 0.0f, 1.0f);
+    updateMass();
+}
+
+bool ShapeBase::playAudio(uint32_t slot, uint32_t profileId) {
+    if (slot >= MaxSoundThreads || profileId < DataBlockPack::ObjectIdFirst ||
+        profileId > DataBlockPack::ObjectIdLast)
+        return false;
+    auto& sound = soundThreads[slot];
+    const uint32_t profileIndex = profileId - DataBlockPack::ObjectIdFirst;
+    if (!sound.playing || sound.profileId != profileIndex) {
+        sound.playing = true;
+        sound.profileId = profileIndex;
+        setMaskBits(SoundMaskN << slot);
+    }
+    return true;
+}
+
+bool ShapeBase::stopAudio(uint32_t slot) {
+    if (slot >= MaxSoundThreads) return false;
+    auto& sound = soundThreads[slot];
+    if (sound.playing) {
+        sound.playing = false;
+        setMaskBits(SoundMaskN << slot);
+    }
+    return true;
+}
+
+void ShapeBase::updateMass() {
+    effectiveMass = dataFloat("mass", 1.0f);
+    for (const MountedImage& image : images)
+        if (image.dataBlock) effectiveMass += image.dataBlock->mass;
 }
 
 void ShapeBase::onRemove() {
@@ -62,6 +101,7 @@ bool ShapeBase::onNewDataBlock() {
     repairReserve = 0;
     updateDamageLevel();
     cameraFov = dataFloat("cameraDefaultFov", 90.0f);
+    updateMass();
     return true;
 }
 
@@ -156,12 +196,8 @@ Matrix rotZ(float z) {
     return {c, s, 0, 0, -s, c, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 }
 
-// APPROXIMATION (no DTS on the server): the height of a Player's "eye" node
-// above its origin. The engine reads it from the animated shape
-// (mShapeInstance->mNodeTransforms[eyeNode]); Torch uses 90% of the
-// PlayerData boxSize height (light armor 2.3 -> 2.07, close to the retail
-// armors' eye nodes). Other ShapeBase classes: 0 (the engine's fallback to
-// the object transform when the shape has no such node).
+// Player fallback when a shape has no "eye" node; otherwise the named node
+// transform is read from its current DTS thread pose.
 float boxHeight(const ShapeBase& shape) {
     ScriptObject* data = ScriptEngine::instance().findObject(shape.dataBlock().c_str());
     return Fields::point(data, "boxSize", {1, 1, 2})[2]; // PlayerData's default
@@ -170,26 +206,23 @@ float eyeHeight(const ShapeBase& shape) {
     return dynamic_cast<const PlayerObject*>(&shape) ? boxHeight(shape) * 0.9f : 0.0f;
 }
 
-// A shape's named node positions at the bind pose (shape space), from the
-// DTS the datablock names. The engine reads the animated node transforms;
-// the server has no animation, so the root pose stands in.
-const std::unordered_map<std::string, std::array<float, 3>>* shapeNodes(const std::string& shapeFile) {
-    static std::unordered_map<std::string, std::unordered_map<std::string, std::array<float, 3>>> cache;
+// Bind-pose node transforms for image shapes, whose instances are not
+// controlled by the owning ShapeBase script threads.
+const std::unordered_map<std::string, TorqueMath::Matrix>* shapeNodes(const std::string& shapeFile) {
+    static std::unordered_map<std::string, std::unordered_map<std::string, TorqueMath::Matrix>> cache;
     if (shapeFile.empty() || !Engine::instance().filesys) return nullptr;
     std::string key = shapeFile;
     for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
     auto it = cache.find(key);
     if (it == cache.end()) {
-        std::unordered_map<std::string, std::array<float, 3>> nodes;
+        std::unordered_map<std::string, TorqueMath::Matrix> nodes;
         const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
         if (!bytes.empty()) {
             const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
             for (size_t n = 0; n < shape.nodes.size() && n < shape.defaultTransforms.size(); ++n) {
-                const Point3F p = shape.defaultTransforms[n].transform({0, 0, 0});
                 std::string name = shape.nodes[n].name;
                 for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
-                // The loader's frame has height in y and forward in z.
-                nodes[name] = {p.x, p.z, p.y};
+                nodes[name] = ShapeNodeTransform::toTorque(shape.defaultTransforms[n]);
             }
         }
         it = cache.emplace(key, std::move(nodes)).first;
@@ -222,12 +255,12 @@ bool shapeBounds(const std::string& shapeFile, float lo[3], float hi[3]) {
     return true;
 }
 
-bool shapeNode(const std::string& shapeFile, const char* node, float out[3]) {
+bool shapeNodeTransform(const std::string& shapeFile, const char* node, TorqueMath::Matrix& out) {
     const auto* nodes = shapeNodes(shapeFile);
     if (!nodes) return false;
-    auto it = nodes->find(node);
-    if (it == nodes->end()) return false;
-    out[0] = it->second[0]; out[1] = it->second[1]; out[2] = it->second[2];
+    const auto found = nodes->find(node);
+    if (found == nodes->end()) return false;
+    out = found->second;
     return true;
 }
 
@@ -247,6 +280,61 @@ std::string shapeFileOf(const ShapeBase& shape) { return objectShapeFile(shape);
 namespace {
 // TSShape::sequences as the shape stores them: name, duration, cyclic.
 struct SequenceInfo { std::string name; float duration; bool cyclic; };
+const DTSLoadResult* shapeData(const std::string& shapeFile) {
+    static std::unordered_map<std::string, DTSLoadResult> cache;
+    if (shapeFile.empty() || !Engine::instance().filesys) return nullptr;
+    std::string key = shapeFile;
+    for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        DTSLoadResult shape;
+        const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
+        if (!bytes.empty()) {
+            shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+            // Pose evaluation needs only the hierarchy, bind transforms, and
+            // sequence keys. Do not retain mesh/texture buffers per object
+            // shape just because a script queried an eye or mount node.
+            shape.meshes.clear();
+            shape.skins.clear();
+            shape.textures.clear();
+            shape.materialFlags.clear();
+            shape.iflMaterials.clear();
+            shape.objectDefaults.clear();
+            shape.objectStartMesh.clear();
+            shape.objectNumMeshes.clear();
+            shape.meshTVerts.clear();
+            for (auto& animation : shape.animations) {
+                animation.objectKeyframes.clear();
+                animation.iflMatters.clear();
+            }
+        }
+        it = cache.emplace(key, std::move(shape)).first;
+    }
+    return it->second.nodes.empty() ? nullptr : &it->second;
+}
+
+bool animatedShapeNodeTransform(const ShapeBase& object, const char* nodeName, Matrix& out) {
+    const DTSLoadResult* shape = shapeData(objectShapeFile(object));
+    if (!shape) return false;
+    int nodeIndex = -1;
+    for (size_t i = 0; i < shape->nodes.size(); ++i) {
+        if (strcasecmp(shape->nodes[i].name.c_str(), nodeName) == 0) {
+            nodeIndex = (int)i;
+            break;
+        }
+    }
+    if (nodeIndex < 0 || nodeIndex >= (int)shape->defaultTransforms.size()) return false;
+    std::vector<std::pair<int, float>> activeThreads;
+    for (const auto& thread : object.threads)
+        if (thread.state != ShapeBase::ScriptThread::Stop && thread.sequence >= 0 &&
+            thread.sequence < (int)shape->animations.size())
+            activeThreads.emplace_back(thread.sequence, thread.pos);
+    const std::vector<MatrixF> pose = dtsThreadsPose(*shape, activeThreads);
+    if (nodeIndex >= (int)pose.size()) return false;
+    out = ShapeNodeTransform::toTorque(pose[nodeIndex]);
+    return true;
+}
+
 const std::vector<SequenceInfo>& shapeSequences(const std::string& shapeFile) {
     static std::unordered_map<std::string, std::vector<SequenceInfo>> cache;
     static const std::vector<SequenceInfo> none;
@@ -269,49 +357,147 @@ const std::vector<SequenceInfo>& shapeSequences(const std::string& shapeFile) {
 
 // The shape's first collision detail (collisionDetails[0], "Collision-1"),
 // its vertices in object space.
-const std::vector<Point3F>* shapeCollisionHull(const std::string& shapeFile) {
-    static std::unordered_map<std::string, std::vector<Point3F>> cache;
+const ShapeCollisionHullData* shapeCollisionData(const std::string& shapeFile) {
+    static std::unordered_map<std::string, ShapeCollisionHullData> cache;
     if (shapeFile.empty() || !Engine::instance().filesys) return nullptr;
     std::string key = shapeFile;
     for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
     auto it = cache.find(key);
     if (it == cache.end()) {
-        std::vector<Point3F> points;
+        ShapeCollisionHullData hull;
         const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
         if (!bytes.empty()) {
             const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
-            const DTSLoadResult::UtilityDetail* detail = nullptr;
-            for (const auto& d : shape.utilityDetails)
-                if (strncasecmp(d.name.c_str(), "Collision-", 10) == 0 &&
-                    (!detail || std::atoi(d.name.c_str() + 10) < std::atoi(detail->name.c_str() + 10)))
-                    detail = &d;
-            if (detail)
-                for (int32_t mi : detail->meshIndices) {
+            bool firstCollisionDetail=true;
+            for (const auto& d : shape.collisionDetails) {
+                ShapeCollisionHull detailHull;
+                const MatrixF* detailTransform=nullptr;
+                detailHull.nodeIndex=-1;
+                for (int32_t mi:d.meshIndices) {
+                    if (mi<0||mi>=(int)shape.meshes.size()) continue;
+                    const int32_t nodeIndex=shape.meshes[mi].nodeIndex;
+                    detailHull.nodeIndex=nodeIndex;
+                    if (nodeIndex>=0&&nodeIndex<(int)shape.defaultTransforms.size())
+                        detailTransform=&shape.defaultTransforms[nodeIndex];
+                    break;
+                }
+                for (int32_t mi : d.meshIndices) {
                     if (mi < 0 || mi >= (int)shape.meshes.size()) continue;
                     const MeshData& mesh = shape.meshes[mi];
-                    const bool node = mesh.nodeIndex >= 0 && mesh.nodeIndex < (int)shape.defaultTransforms.size();
+                    const uint32_t base = (uint32_t)detailHull.vertices.size();
                     for (const auto& v : mesh.vertices) {
-                        const Point3F p = node ? shape.defaultTransforms[mesh.nodeIndex].transform(v.pos) : v.pos;
+                        // ShapeBaseConvex applies the first mesh's node
+                        // transform to the complete collision detail.
+                        const Point3F p = detailTransform ? detailTransform->transform(v.pos) : v.pos;
                         // The loader's frame has height in y and forward in z.
-                        points.push_back({p.x, p.z, p.y});
+                        detailHull.vertices.push_back({p.x, p.z, p.y});
+                        detailHull.rawVertices.push_back({v.pos.x,v.pos.z,v.pos.y});
+                    }
+                    for (size_t triangle = 0; triangle + 2 < mesh.indices.size(); triangle += 3) {
+                        std::array<uint32_t,3> face{};
+                        bool valid = true;
+                        for (size_t corner = 0; corner < 3; ++corner) {
+                            const uint32_t index = mesh.indices[triangle + corner];
+                            if (index >= mesh.vertices.size()) { valid = false; break; }
+                            face[corner] = base + index;
+                        }
+                        if (!valid) continue;
+                        detailHull.faces.push_back(face);
                     }
                 }
+                ShapeCollisionMath::compactVertices(detailHull.vertices,&detailHull.rawVertices,detailHull.faces);
+                detailHull.edges=ShapeCollisionMath::featureEdges(detailHull.vertices,detailHull.faces);
+                if (firstCollisionDetail) {
+                    hull.vertices=std::move(detailHull.vertices);
+                    hull.edges=std::move(detailHull.edges);
+                    hull.faces=std::move(detailHull.faces);
+                    firstCollisionDetail=false;
+                } else {
+                    hull.additional.push_back(std::move(detailHull));
+                }
+            }
         }
-        it = cache.emplace(key, std::move(points)).first;
+        it = cache.emplace(key, std::move(hull)).first;
     }
-    return it->second.empty() ? nullptr : &it->second;
+    const auto& hull=it->second;
+    const bool hasAdditional=std::any_of(hull.additional.begin(),hull.additional.end(),
+        [](const ShapeCollisionHull& detail) { return !detail.vertices.empty(); });
+    return !hull.vertices.empty()||hasAdditional ? &hull : nullptr;
+}
+
+bool shapeCollisionNodePose(const ShapeBase& shape, int32_t nodeIndex, MatrixF& pose) {
+    if (nodeIndex<0||!Engine::instance().filesys) return false;
+    struct CachedPose {
+        std::string shapeFile;
+        std::array<int,ShapeBase::MaxScriptThreads> sequences{};
+        std::array<float,ShapeBase::MaxScriptThreads> positions{};
+        std::vector<MatrixF> nodes;
+        bool valid=false;
+    };
+    static std::unordered_map<const ShapeBase*,CachedPose> poseCache;
+    static std::unordered_map<std::string,DTSShape> cache;
+    const std::string shapeFile=objectShapeFile(shape);
+    if (shapeFile.empty()) return false;
+    std::string key=shapeFile;
+    for (char& ch:key) ch=(char)std::tolower((unsigned char)ch);
+    auto found=cache.find(key);
+    if (found==cache.end()) {
+        DTSShape animation;
+        const auto bytes=Engine::instance().fs().read(("shapes/"+shapeFile).c_str());
+        if (bytes.empty()) return false;
+        const DTSLoadResult loaded=loadDTS(bytes.data(),bytes.size(),shapeFile.c_str());
+        animation.nodes=loaded.nodes;
+        animation.defaultLocalTransforms=loaded.defaultLocalTransforms;
+        animation.animations=loaded.animations;
+        found=cache.emplace(key,std::move(animation)).first;
+    }
+    if (found->second.defaultLocalTransforms.size()<found->second.nodes.size()) return false;
+    CachedPose& cached=poseCache[&shape];
+    std::array<int,ShapeBase::MaxScriptThreads> sequences{};
+    std::array<float,ShapeBase::MaxScriptThreads> positions{};
+    std::vector<std::pair<int,float>> threads;
+    for (size_t i=0;i<ShapeBase::MaxScriptThreads;++i) {
+        const auto& thread=shape.threads[i];
+        sequences[i]=thread.sequence;
+        positions[i]=thread.pos;
+        if (thread.sequence>=0) threads.emplace_back(thread.sequence,thread.pos);
+    }
+    if (!cached.valid||cached.shapeFile!=key||cached.sequences!=sequences||cached.positions!=positions) {
+        cached.shapeFile=key;
+        cached.sequences=sequences;
+        cached.positions=positions;
+        cached.nodes=dtsThreadsPose(found->second,threads);
+        cached.valid=true;
+    }
+    if (nodeIndex>=(int32_t)cached.nodes.size()) return false;
+    pose=cached.nodes[nodeIndex];
+    if (poseCache.size()>256) {
+        auto discard=poseCache.begin();
+        if (discard->first==&shape&&++discard==poseCache.end()) discard=poseCache.begin();
+        if (discard->first!=&shape) poseCache.erase(discard);
+    }
+    return true;
+}
+
+const std::vector<Point3F>* shapeCollisionHull(const std::string& shapeFile) {
+    const ShapeCollisionHullData* hull = shapeCollisionData(shapeFile);
+    return hull ? &hull->vertices : nullptr;
 }
 
 bool ShapeBase::collisionBox(float lo[3], float hi[3]) const {
-    const auto* points = shapeCollisionHull(objectShapeFile(*this));
-    if (!points) return false;
+    const auto* hull=shapeCollisionData(objectShapeFile(*this));
+    if (!hull) return false;
     for (int i = 0; i < 3; ++i) { lo[i] = 1e30f; hi[i] = -1e30f; }
-    for (const auto& p : *points) {
-        const float o[3] = {p.x * scale[0], p.y * scale[1], p.z * scale[2]};
-        float w[3];
-        TorqueMath::mulP(transform, o, w);
-        for (int i = 0; i < 3; ++i) { lo[i] = std::min(lo[i], w[i]); hi[i] = std::max(hi[i], w[i]); }
-    }
+    auto include=[&](const ShapeCollisionHull& detail) {
+        for (const auto& p:detail.vertices) {
+            const float o[3]={p.x*scale[0],p.y*scale[1],p.z*scale[2]};
+            float w[3];
+            TorqueMath::mulP(transform,o,w);
+            for (int i=0;i<3;++i) { lo[i]=std::min(lo[i],w[i]);hi[i]=std::max(hi[i],w[i]); }
+        }
+    };
+    include(*hull);
+    for (const auto& detail:hull->additional) include(detail);
     return true;
 }
 
@@ -326,8 +512,9 @@ bool shapeHasCollision(const std::string& shapeFile) {
         const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
         if (!bytes.empty()) {
             const DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+            any=!shape.collisionDetails.empty();
             for (const auto& d : shape.utilityDetails)
-                if (strncasecmp(d.name.c_str(), "Collision-", 10) == 0 || strncasecmp(d.name.c_str(), "LOS-", 4) == 0)
+                if (strncasecmp(d.name.c_str(), "LOS-", 4) == 0)
                     any = true;
         }
         it = cache.emplace(key, any).first;
@@ -365,7 +552,9 @@ static void updateThread(ShapeBase::ScriptThread& st) {
 bool ShapeBase::setThreadSequence(uint32_t slot, int sequence, bool reset) {
     ScriptThread& st = threads[slot];
     if (st.sequence == sequence && st.state == ScriptThread::Play) return true;
-    if (sequence < 0 || sequence >= 32) return false; // MaxSequenceIndex (ThreadSequenceBits 5)
+    // Retail's playThread callback rejects sequence indices above 30 before
+    // installing the script thread (even though the packed field is 5 bits).
+    if (sequence < 0 || sequence > 30) return false;
     setMaskBits(ThreadMaskN << slot);
     st.sequence = sequence;
     if (reset) {
@@ -460,6 +649,9 @@ std::shared_ptr<const ShapeBaseImageData> ShapeBaseImageData::find(const std::st
     const DataBlockPack::Context c(object, unused, nullptr);
     data->mountPoint = c.s32("mountPoint", 0);
     data->offsetTransform = DataBlockPack::imageOffsetTransform(c);
+    data->eyeOffsetTransform = DataBlockPack::imageEyeOffsetTransform(c);
+    data->useEyeOffset = data->eyeOffsetTransform != kIdentity;
+    data->correctMuzzleVector = c.boolean("correctMuzzleVector", true);
     data->shapeFile = c.str("shapeFile");
     data->mass = c.f32("mass", 0.0f);
     data->usesEnergy = c.boolean("usesEnergy", false);
@@ -681,8 +873,7 @@ void ShapeBase::setImage(uint32_t slot, std::shared_ptr<const ShapeBaseImageData
     image.triggerDown = triggerDown;
     image.target = target;
     setImageState(slot, 0, true);
-    // updateMass: not ported (Torch's player physics takes its mass from
-    // the PlayerData alone).
+    updateMass();
 
     // Notify script mount
     scriptCallback(slot, "onMount");
@@ -702,6 +893,7 @@ void ShapeBase::resetImageSlot(uint32_t slot) {
     image.ammo = false;
     image.triggerDown = false;
     image.loaded = false;
+    updateMass();
 }
 
 bool ShapeBase::getImageTriggerState(uint32_t slot) const {
@@ -817,32 +1009,27 @@ void ShapeBase::updateImageState(uint32_t slot, float dt) {
 }
 
 // ---------------------------------------------------------------------------
-// Image transforms. The engine composes DTS node transforms the server does
-// not have (Torch loads no shapes on the server):
+// Image transforms. The server has DTS bind-pose node transforms but no
+// animated ShapeInstance node transforms:
 //   mount:  mObjToWorld * mShapeInstance->mNodeTransforms[mountPointNode[n]]
 //   image:  mount * (offsetTransform * inverse(image shape "mountPoint" node))
 //   muzzle: image * image shapeInstance->mNodeTransforms[muzzleNode]
 //   eye:    mObjToWorld * mNodeTransforms[eyeNode]
-// Each APPROXIMATION below says what stands in for the missing node.
 
-// APPROXIMATION: the mount node is taken at the object's origin, raised to
-// eyeHeight() for a Player (so weapon muzzles sit near the eye, not the
-// feet); the engine's fallback when the shape has no mount node is the
-// object transform itself.
 // ShapeBase::getAIRepairPoint: the shape's AIRepairNode, (0,0,0) without one.
 Point3F ShapeBase::getAIRepairPoint() const {
-    float node[3];
-    if (!shapeNode(objectShapeFile(*this), "airepairnode", node)) return {0, 0, 0};
-    float w[3];
-    TorqueMath::mulP(transform, node, w);
-    return {w[0], w[1], w[2]};
+    Matrix node;
+    if (!animatedShapeNodeTransform(*this, "AIRepairNode", node)) return {0, 0, 0};
+    const Matrix world = TorqueMath::mul(transform, node);
+    return {world[3], world[7], world[11]};
 }
 
 std::array<float, 16> ShapeBase::getMountTransform(uint32_t mountPoint) const {
-    // The shape's "mount<n>" node (bind pose) when the shape has one.
-    float node[3];
+    // The mount-point virtual returns the animated node transform in world
+    // space; the object transform is the fallback for an absent node.
+    Matrix node;
     const std::string name = "mount" + std::to_string(mountPoint);
-    if (shapeNode(objectShapeFile(*this), name.c_str(), node)) return TorqueMath::mul(transform, translation(node));
+    if (animatedShapeNodeTransform(*this, name.c_str(), node)) return TorqueMath::mul(transform, node);
     Matrix m = transform;
     const float h = eyeHeight(*this);
     m[3] += m[2] * h;
@@ -851,67 +1038,79 @@ std::array<float, 16> ShapeBase::getMountTransform(uint32_t mountPoint) const {
     return m;
 }
 
-// APPROXIMATION: the image's mountTransform is its offsetTransform (from the
-// "offset"/"rotation" fields, exact) without the inverse of the image
-// shape's "mountPoint" node.
 std::array<float, 16> ShapeBase::getImageTransform(uint32_t slot) const {
     const MountedImage& image = images[slot];
     if (!image.dataBlock) return transform;
+    if (image.dataBlock->useEyeOffset)
+        return TorqueMath::mul(getEyeTransform(), image.dataBlock->eyeOffsetTransform);
     Matrix mount = TorqueMath::mul(getMountTransform((uint32_t)image.dataBlock->mountPoint), image.dataBlock->offsetTransform);
     // mountTransform = offsetTransform * inverse(image "mountPoint" node).
-    float node[3];
-    if (shapeNode(image.dataBlock->shapeFile, "mountpoint", node)) {
-        const float back[3] = {-node[0], -node[1], -node[2]};
-        mount = TorqueMath::mul(mount, translation(back));
+    Matrix node;
+    if (shapeNodeTransform(image.dataBlock->shapeFile, "mountpoint", node)) {
+        mount = TorqueMath::mul(mount, ShapeNodeTransform::inverseRigid(node));
     }
     return mount;
 }
 
-// ShapeBase::getMuzzleTransform, with Player::getMuzzleTransform's
-// orientation for players.
-// APPROXIMATION: the image's "muzzlePoint" node is taken at the image's
-// origin (the engine's own result when the image shape has no muzzle node).
-// Player: the engine first pulls the muzzle back to where a ray from the
-// image origin to the "retractionPoint" node hits a wall; with neither node
-// known both points coincide, so that step is skipped. The orientation is
-// exact: the player's transform pitched by its head pitch (Player's
-// standard-animation branch; Torch's server player is always in one).
+// ShapeBase::getMuzzleTransform, including Player's image-origin to
+// retractionPoint collision pullback and head-pitch orientation.
 std::array<float, 16> ShapeBase::getMuzzleTransform(uint32_t slot) const {
-    Matrix nmat = getImageTransform(slot);
     if (!images[slot].dataBlock) return transform;
-    float node[3];
-    if (shapeNode(images[slot].dataBlock->shapeFile, "muzzlepoint", node)) nmat = TorqueMath::mul(nmat, translation(node));
+    const auto& image = images[slot];
+    const Matrix imageMat = getImageTransform(slot);
+    Matrix muzzleMat = imageMat;
+    Matrix muzzleNode;
+    if (shapeNodeTransform(image.dataBlock->shapeFile, "muzzlepoint", muzzleNode))
+        muzzleMat = TorqueMath::mul(imageMat, muzzleNode);
     if (auto* player = dynamic_cast<const PlayerObject*>(this)) {
+        if (damageState == Enabled) {
+            Matrix retractMat = imageMat, retractNode;
+            if (shapeNodeTransform(image.dataBlock->shapeFile, "retractionpoint", retractNode))
+                retractMat = TorqueMath::mul(imageMat, retractNode);
+            else
+                retractMat = muzzleMat;
+            const Point3F start{imageMat[3], imageMat[7], imageMat[11]};
+            const Point3F end{retractMat[3], retractMat[7], retractMat[11]};
+            SimContainer::RayInfo hit;
+            if (SimContainer::castRay(start, end, 0xFFFFFFFFu, hit, {script})) {
+                retractMat[3] = hit.point.x;
+                retractMat[7] = hit.point.y;
+                retractMat[11] = hit.point.z;
+                muzzleMat = retractMat;
+            }
+        }
         Matrix mat = TorqueMath::mul(transform, rotX(player->state.headPitch));
-        mat[3] = nmat[3];
-        mat[7] = nmat[7];
-        mat[11] = nmat[11];
+        mat[3] = muzzleMat[3];
+        mat[7] = muzzleMat[7];
+        mat[11] = muzzleMat[11];
         return mat;
     }
-    return nmat;
+    return muzzleMat;
 }
 
-// ShapeBase::getEyeTransform / Player::getEyeTransform.
-// APPROXIMATION: the eye node's position is (0, 0, eyeHeight()); a Player's
-// rotation is exact (head yaw, then head pitch). Other classes: the object
-// transform (the engine's result when the shape has no "eye" node).
+// ShapeBase::getEyeTransform / Player::getEyeTransform: bind-pose eye node,
+// with a Player's head yaw then pitch; eyeHeight is the missing-node fallback.
 std::array<float, 16> ShapeBase::getEyeTransform() const {
+    Matrix eyeNode;
+    const bool haveEyeNode = animatedShapeNodeTransform(*this, "eye", eyeNode);
     if (auto* player = dynamic_cast<const PlayerObject*>(this)) {
-        Matrix pmat = TorqueMath::mul(rotZ(player->state.headYaw), rotX(player->state.headPitch));
-        float eye[3] = {0, 0, eyeHeight(*this)};
-        shapeNode(objectShapeFile(*this), "eye", eye);
-        pmat[3] = eye[0];
-        pmat[7] = eye[1];
-        pmat[11] = eye[2];
+        const Matrix head = TorqueMath::mul(rotZ(player->state.headYaw), rotX(player->state.headPitch));
+        Matrix pmat;
+        if (haveEyeNode) {
+            pmat = TorqueMath::mul(head, eyeNode);
+        } else {
+            const float eye[3] = {0, 0, eyeHeight(*this)};
+            // The fallback eye point is an offset from the body's origin;
+            // head pitch/yaw rotate the view, not the height of that point.
+            pmat = TorqueMath::mul(translation(eye), head);
+        }
         return TorqueMath::mul(transform, pmat);
     }
-    return transform;
+    return haveEyeNode ? TorqueMath::mul(transform, eyeNode) : transform;
 }
 
 // ShapeBase::getCorrectedAim: aim the muzzle at what is 500 m straight ahead
-// of the eye. APPROXIMATION: the ray is cast against the server's world
-// geometry (terrain, interiors) only; objects are not in Torch's server
-// container yet.
+// of the eye, stopping at the first server-container object or world hit.
 bool ShapeBase::getCorrectedAim(const std::array<float, 16>& muzzleMat, float result[3]) const {
     const float pullInD = 6.0f, maxAdjD = 500.0f;
     const Matrix eyeMat = getEyeTransform();
@@ -922,8 +1121,10 @@ bool ShapeBase::getCorrectedAim(const std::array<float, 16>& muzzleMat, float re
     const float aheadPoint[3] = {eyePos[0] + aheadVec[0], eyePos[1] + aheadVec[1], eyePos[2] + aheadVec[2]};
     const float muzzlePos[3] = {muzzleMat[3], muzzleMat[7], muzzleMat[11]};
     float collidePoint[3] = {aheadPoint[0], aheadPoint[1], aheadPoint[2]};
-    Nav::RayHit hit;
-    if (Nav::castRay({eyePos[0], eyePos[1], eyePos[2]}, {aheadPoint[0], aheadPoint[1], aheadPoint[2]}, 0xFFFFFFFFu, hit)) {
+    SimContainer::RayInfo hit;
+    if (SimContainer::castRay({eyePos[0], eyePos[1], eyePos[2]},
+                              {aheadPoint[0], aheadPoint[1], aheadPoint[2]},
+                              0xFFFFFFFFu, hit, {script})) {
         collidePoint[0] = hit.point.x;
         collidePoint[1] = hit.point.y;
         collidePoint[2] = hit.point.z;
@@ -955,7 +1156,7 @@ bool ShapeBase::getCorrectedAim(const std::array<float, 16>& muzzleMat, float re
 void ShapeBase::getMuzzleVector(uint32_t slot, float vec[3]) const {
     const Matrix mat = getMuzzleTransform(slot);
     // A first-person human client aims at what its eye sees.
-    if (!controllingClient.empty())
+    if (images[slot].dataBlock && images[slot].dataBlock->correctMuzzleVector && !controllingClient.empty())
         if (auto* connection = EngineObjects::get<GameConnection>(controllingClient))
             if (!(connection->script && EngineClasses::isA(connection->script->className, "AIConnection")) &&
                 connection->firstPerson && getCorrectedAim(mat, vec))
@@ -1028,19 +1229,20 @@ void ShapeBase::queueCollision(const std::string& other) {
     auto it = collisionTimeouts.find(other);
     if (it != collisionTimeouts.end() && it->second >= now) return;
     collisionTimeouts[other] = now + 250;
-    collisionsQueued.push_back(other);
+    collisionsQueued.push_back({other});
 }
 
 void ShapeBase::notifyCollision() {
-    std::vector<std::string> queued;
+    std::vector<CollisionEvent> queued;
     queued.swap(collisionsQueued);
     const std::string self = handle();
-    for (const auto& other : queued) {
-        auto* shape = EngineObjects::get<ShapeBase>(other);
+    for (const auto& event : queued) {
+        auto* shape = EngineObjects::get<ShapeBase>(event.object);
         if (!shape) continue;
-        callDataBlock("onCollision", {other});
+        callDataBlock("onCollision",{shape->handle()});
         if (!EngineObjects::get<ShapeBase>(self)) return; // deleted by the callback
-        if (auto* still = EngineObjects::get<ShapeBase>(other)) still->callDataBlock("onCollision", {self});
+        if (auto* still = EngineObjects::get<ShapeBase>(event.object))
+            still->callDataBlock("onCollision",{self});
         if (!EngineObjects::get<ShapeBase>(self)) return;
     }
 }
@@ -1112,8 +1314,9 @@ void PlayerContacts::queue(PlayerObject& player) {
         if (item && item->collisionObject == self) continue;
         float lo[3], hi[3];
         shape->worldBox(lo, hi);
-        if (lo[0] <= phi[0] && hi[0] >= plo[0] && lo[1] <= phi[1] && hi[1] >= plo[1] && lo[2] <= phi[2] && hi[2] >= plo[2])
+        if (lo[0] <= phi[0] && hi[0] >= plo[0] && lo[1] <= phi[1] && hi[1] >= plo[1] && lo[2] <= phi[2] && hi[2] >= plo[2]) {
             player.queueCollision(shape->handle());
+        }
     }
 }
 
@@ -1203,7 +1406,11 @@ uint32_t ShapeBase::packUpdate(GameConnection& connection, uint32_t mask, Torque
     // threads as sequence, state, direction and end flags (V12 has threads
     // first with float time scale and position).
     if (w.writeFlag(mask & SoundMask))
-        for (int i = 0; i < 4; ++i) w.writeFlag(false);
+        for (uint32_t i = 0; i < MaxSoundThreads; ++i) {
+            if (!w.writeFlag(mask & (SoundMaskN << i))) continue;
+            const SoundThread& sound = soundThreads[i];
+            if (w.writeFlag(sound.playing)) w.writeInt((int32_t)sound.profileId, 11);
+        }
     if (w.writeFlag(mask & ThreadMask))
         for (uint32_t i = 0; i < MaxScriptThreads; ++i) {
             const ScriptThread& st = threads[i];
@@ -1403,6 +1610,13 @@ void registerShapeBaseNatives(TorqueScript& ts) {
         });
     };
     (void)self;
+    method("setVelocity", [arg](ShapeBase& s, const Args& a) {
+        Point3F velocity{};
+        std::sscanf(arg(a, 1).toString().c_str(), "%f %f %f", &velocity.x, &velocity.y, &velocity.z);
+        s.setVelocity(velocity);
+        s.setControlDirty();
+        return VMValue(1);
+    });
     method("scopeWhenSensorVisible", [arg](ShapeBase& s, const Args& a) {
         s.scopeWhenSensorVisible = arg(a, 1).toBool();
         return VMValue("");
@@ -1439,7 +1653,7 @@ void registerShapeBaseNatives(TorqueScript& ts) {
         return VMValue("");
     });
     method("isHidden", [](ShapeBase& s, const Args&) { return VMValue(s.hidden ? 1 : 0); });
-    // Object mounting is not ported: nothing is mounted.
+    // Object mounting queries (mMount.list order: newest first).
     auto idOf = [](const std::string& handle) -> VMValue {
         ScriptObject* o = handle.empty() ? nullptr : ScriptEngine::instance().findObject(handle.c_str());
         return VMValue(o ? ScriptEngine::instance().objectId(o) : 0);
@@ -1494,7 +1708,11 @@ void registerShapeBaseNatives(TorqueScript& ts) {
             : ScriptEngine::instance().findObject(s.controllingObject.c_str());
         return VMValue(owner ? ScriptEngine::instance().objectId(owner) : 0);
     });
-    method("setEnergyLevel", [arg](ShapeBase& s, const Args& a) { s.setEnergyLevel(arg(a, 1).toFloat()); return VMValue(""); });
+    method("setEnergyLevel", [arg](ShapeBase& s, const Args& a) {
+        s.setEnergyLevel(arg(a, 1).toFloat());
+        s.setControlDirty();
+        return VMValue("");
+    });
     method("getEnergyLevel", [](ShapeBase& s, const Args&) { return VMValue(s.getEnergyLevel()); });
     method("getEnergyPercent", [](ShapeBase& s, const Args&) { return VMValue(s.getEnergyValue()); });
     method("setDamageLevel", [arg](ShapeBase& s, const Args& a) { s.setDamageLevel(arg(a, 1).toFloat()); return VMValue(""); });
@@ -1509,7 +1727,13 @@ void registerShapeBaseNatives(TorqueScript& ts) {
     method("applyRepair", [arg](ShapeBase& s, const Args& a) { s.applyRepair(arg(a, 1).toFloat()); return VMValue(""); });
     method("setRepairRate", [arg](ShapeBase& s, const Args& a) { s.repairRate = std::max(0.0f, arg(a, 1).toFloat()); return VMValue(""); });
     method("getRepairRate", [](ShapeBase& s, const Args&) { return VMValue(s.repairRate); });
-    method("setRechargeRate", [arg](ShapeBase& s, const Args& a) { s.rechargeRate = arg(a, 1).toFloat(); return VMValue(""); });
+    method("setRechargeRate", [arg](ShapeBase& s, const Args& a) {
+        s.rechargeRate = arg(a, 1).toFloat();
+        if (auto* connection = s.controllingClient.empty() ? nullptr
+                : EngineObjects::get<GameConnection>(s.controllingClient))
+            connection->setControlObjectDirty();
+        return VMValue("");
+    });
     method("getRechargeRate", [](ShapeBase& s, const Args&) { return VMValue(s.rechargeRate); });
     method("setDamageFlash", [arg](ShapeBase& s, const Args& a) { s.damageFlash = std::clamp(arg(a, 1).toFloat(), 0.0f, 1.0f); return VMValue(""); });
     method("getDamageFlash", [](ShapeBase& s, const Args&) { return VMValue(s.damageFlash); });
@@ -1518,19 +1742,29 @@ void registerShapeBaseNatives(TorqueScript& ts) {
     method("setInvincibleMode", [arg](ShapeBase& s, const Args& a) {
         s.invincibleTime = arg(a, 1).toFloat();
         s.invincibleSpeed = arg(a, 2).toFloat();
+        s.setMaskBits(ShapeBase::InvincibleMask);
         return VMValue("");
     });
-    method("setCloaked", [arg](ShapeBase& s, const Args& a) { s.cloaked = arg(a, 1).toBool(); return VMValue(""); });
+    method("setCloaked", [arg](ShapeBase& s, const Args& a) {
+        const bool cloaked = arg(a, 1).toBool();
+        if (s.cloaked != cloaked) {
+            s.cloaked = cloaked;
+            s.setMaskBits(ShapeBase::CloakMask);
+        }
+        return VMValue("");
+    });
     method("isCloaked", [](ShapeBase& s, const Args&) { return VMValue(s.cloaked ? 1 : 0); });
     method("setPassiveJammed", [arg](ShapeBase& s, const Args& a) { s.passiveJammed = arg(a, 1).toBool(); return VMValue(""); });
     method("isPassiveJammed", [](ShapeBase& s, const Args&) { return VMValue(s.passiveJammed ? 1 : 0); });
     method("setHeat", [arg](ShapeBase& s, const Args& a) {
         const float heat = arg(a, 1).toFloat();
-        if (heat < 0.0f || heat > 1.0f) {
-            Console::instance().printf(LogLevel::Error, "Heat must be in the range [0, 1]");
+        if (!std::isfinite(heat)) {
+            Console::instance().printf(LogLevel::Error, "Heat must be finite");
             return VMValue("");
         }
-        s.heat = heat;
+        // ShapeBase::setHeat in the retail engine clamps finite values to the
+        // inclusive [0, 1] range rather than rejecting out-of-range values.
+        s.heat = std::clamp(heat, 0.0f, 1.0f);
         return VMValue("");
     });
     method("getHeat", [](ShapeBase& s, const Args&) { return VMValue(s.heat); });
@@ -1569,9 +1803,13 @@ void registerShapeBaseNatives(TorqueScript& ts) {
     method("isTracking", [](ShapeBase& s, const Args&) { return VMValue(s.tracking ? 1 : 0); });
     // ShapeBase::applyImpulse: the shape's own response (Player, Vehicle and
     // Item override it); a plain shape ignores it.
-    method("applyImpulse", [](ShapeBase&, const Args&) { return VMValue(1); });
+    method("applyImpulse", [](ShapeBase& s, const Args&) {
+        s.setControlDirty();
+        return VMValue(1);
+    });
     method("blowup", [](ShapeBase& s, const Args&) {
         s.blowApart = true;
+        s.setMaskBits(ShapeBase::DamageMask);
         return VMValue("");
     });
     method("setMomentumVector", [arg](ShapeBase& s, const Args& a) {
@@ -1613,6 +1851,20 @@ void registerShapeBaseNatives(TorqueScript& ts) {
         s.shieldNormal = l > 0 ? Point3F{n.x / l, n.y / l, n.z / l} : Point3F{0, 0, 1};
         s.setMaskBits(ShapeBase::ShieldMask);
         return VMValue("");
+    });
+    method("playAudio", [arg](ShapeBase& s, const Args& a) {
+        const int slot = arg(a, 1).toInt();
+        if (slot < 0 || slot >= ShapeBase::MaxSoundThreads) return VMValue(0);
+        ScriptObject* profile = ScriptEngine::instance().findObject(arg(a, 2).toString().c_str());
+        if (!profile || (strcasecmp(profile->className.c_str(), "AudioProfile") != 0 &&
+                         !EngineClasses::isA(profile->className, "AudioProfile")))
+            return VMValue(0);
+        const uint32_t id = (uint32_t)ScriptEngine::instance().objectId(profile);
+        return VMValue(s.playAudio((uint32_t)slot, id) ? 1 : 0);
+    });
+    method("stopAudio", [arg](ShapeBase& s, const Args& a) {
+        const int slot = arg(a, 1).toInt();
+        return VMValue(slot >= 0 && s.stopAudio((uint32_t)slot) ? 1 : 0);
     });
     method("hide", [arg](ShapeBase& s, const Args& a) { s.hidden = arg(a, 1).toBool(); return VMValue(""); });
     method("isHidden", [](ShapeBase& s, const Args&) { return VMValue(s.hidden ? 1 : 0); });

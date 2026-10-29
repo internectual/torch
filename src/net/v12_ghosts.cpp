@@ -350,17 +350,23 @@ static bool readShapeBasePayload(V12BitStream& stream, bool initial,
             if (stream.readFlag()) {
                 stream.readFlag();
             } else {
-                stream.readNormalVector(8);
+                const V12Vec3 normal=stream.readNormalVector(8);
                 const float shield = stream.readFloat(5);
                 if (state) {
                     state->shieldLevel = shield;
+                    state->shieldNormal=normal;
                     state->hasShield = true;
                 }
             }
         }
         if (stream.readFlag()) {
-                stream.readUnsigned(32);
-                stream.readUnsigned(32);
+            const float time = stream.readF32();
+            const float speed = stream.readF32();
+            if (state) {
+                state->invincibleTime = time;
+                state->invincibleSpeed = speed;
+                state->hasInvincible = true;
+            }
         }
     }
     if (stream.readFlag()) {
@@ -448,12 +454,14 @@ static bool readWheeledVehiclePayload(V12BitStream& stream,
         state->hasVehicleState = true;
     }
     if (stream.readFlag()) {
+        // T2 25034's sole stock WheeledVehicle is the six-wheel MPB. This
+        // packet carries no wheel count, so its fixed payload is six entries.
         for (int i = 0; i < 6; ++i) {
             const float angularVelocity = stream.readF32();
-            const float suspension = stream.readF32();
-            const float lateral = stream.readF32();
+            const float longitudinalDeformation = stream.readF32();
+            const float lateralDeformation = stream.readF32();
             if (state)
-                state->wheels[i] = {angularVelocity, suspension, lateral, true};
+                state->wheels[i] = {angularVelocity, longitudinalDeformation, lateralDeformation, true};
         }
     }
     return !stream.failed();
@@ -1087,13 +1095,28 @@ bool readPlayerGhostPayload(V12BitStream& stream, bool initial,
     if (!readShapeBasePayload(stream, initial, state)) return false;
     if (stream.readFlag()) stream.readUnsigned(3);
     if (stream.readFlag()) {
-        stream.readUnsigned(8);
-        stream.readFlag();
+        const int action = (int)stream.readUnsigned(8);
+        const bool holdAtEnd = stream.readFlag();
         const bool atEnd = stream.readFlag();
-        stream.readFlag();
-        if (!atEnd && stream.readFlag()) stream.readSignedFloat(6);
+        const bool firstPerson = stream.readFlag();
+        float position = atEnd ? 1.0f : 0.0f;
+        if (!atEnd && stream.readFlag()) position = stream.readSignedFloat(6);
+        if (state) {
+            state->actionAnim = action;
+            state->actionHoldAtEnd = holdAtEnd;
+            state->actionAtEnd = atEnd;
+            state->actionFirstPerson = firstPerson;
+            state->actionAnimPosition = std::clamp(position, 0.0f, 1.0f);
+            state->hasActionAnim = true;
+        }
     }
-    if (stream.readFlag()) stream.readUnsigned(8);
+    if (stream.readFlag()) {
+        const int armAction = (int)stream.readUnsigned(8);
+        if (state) {
+            state->armAction = armAction;
+            state->hasArmAction = true;
+        }
+    }
     if (stream.readFlag()) return !stream.failed();
     if (stream.readFlag()) {
         const uint32_t actionState = stream.readUnsigned(3);
@@ -1236,6 +1259,8 @@ PlayerGhostState mergePlayerGhostState(const PlayerGhostState& base,
     }
     if (update.hasShield) {
         merged.shieldLevel = update.shieldLevel;
+        merged.shieldNormal=update.shieldNormal;
+        merged.shieldRevision=base.shieldRevision+1;
         merged.hasShield = true;
     }
     for (int i = 0; i < 4; ++i) {

@@ -49,8 +49,8 @@ struct PlayerGhostState {
     };
     struct WheelState {
         float angularVelocity = 0.0f;
-        float suspension = 0.0f;
-        float lateral = 0.0f;
+        float longitudinalDeformation = 0.0f; // WheeledVehicle::Wheel::Dy
+        float lateralDeformation = 0.0f;      // WheeledVehicle::Wheel::Dx
         bool valid = false;
     };
     uint16_t datablockId = 0;
@@ -75,6 +75,14 @@ struct PlayerGhostState {
     bool hasDamageState = false;
     bool hasEnergy = false;
     bool hasSteering = false;
+    int actionAnim = -1;
+    int armAction = -1;
+    bool hasActionAnim = false;
+    bool hasArmAction = false;
+    bool actionHoldAtEnd = false;
+    bool actionAtEnd = false;
+    bool actionFirstPerson = false;
+    float actionAnimPosition = 0.0f;
     int kills = 0;
     int deaths = 0;
     int score = 0;
@@ -111,7 +119,12 @@ struct PlayerGhostState {
     bool cloaked = false;
     bool hasCloak = false;
     float shieldLevel = 0.0f;
+    V12Vec3 shieldNormal{0,0,1};
+    uint32_t shieldRevision = 0;
     bool hasShield = false;
+    float invincibleTime = 0.0f;
+    float invincibleSpeed = 0.0f;
+    bool hasInvincible = false;
     bool interiorAlarm = false; // InteriorInstance mAlarmState
     bool hasInteriorAlarm = false;
 };

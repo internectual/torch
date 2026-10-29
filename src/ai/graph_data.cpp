@@ -2,6 +2,11 @@
 // ai/graphVolume.cc.
 #include "ai/graph_data.h"
 #include "core/console.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <utility>
 
 using namespace NavMath;
 
@@ -29,6 +34,12 @@ bool GraphEdgeInfo::read(GraphStream& s) {
     return s.read(&segPoints[0]) && s.read(&segPoints[1]) && s.read(&segNormal);
 }
 
+bool GraphEdgeInfo::write(GraphWriter& s) const {
+    for (const auto& way : to)
+        if (!s.write((uint32_t)way.flags) || !s.write(way.res) || !s.write(way.dest)) return false;
+    return s.write(segPoints[0]) && s.write(segPoints[1]) && s.write(segNormal);
+}
+
 bool IndoorNodeInfo::read(GraphStream& s) {
     uint32_t mask;
     if (!s.read(&mask)) return false;
@@ -36,8 +47,16 @@ bool IndoorNodeInfo::read(GraphStream& s) {
     return s.read(&unused) && s.read(&antecedent) && s.read(&pos);
 }
 
+bool IndoorNodeInfo::write(GraphWriter& s) const {
+    return s.write((uint32_t)flags) && s.write(unused) && s.write(antecedent) && s.write(pos);
+}
+
 bool OutdoorNodeInfo::read(GraphStream& s) {
     return s.read(&level) && s.read(&flags) && s.read(&height) && s.read(&x) && s.read(&y);
+}
+
+bool OutdoorNodeInfo::write(GraphWriter& s) const {
+    return s.write(level) && s.write(flags) && s.write(height) && s.write(x) && s.write(y);
 }
 
 //-------------------------------------------------------------------------------------
@@ -54,9 +73,20 @@ bool SpawnLocations::read(GraphStream& s) {
     return false;
 }
 
+bool SpawnLocations::write(GraphWriter& s) const {
+    if (!s.write(mRes0) || !writeVector2(s, static_cast<const std::vector<Point3F>&>(*this))) return false;
+    return writeVector1(s, mSpheres, [](GraphWriter& stream, const Sphere& sphere) {
+        return sphere.write(stream);
+    });
+}
+
 bool SpawnLocations::Sphere::read(GraphStream& s) {
     return s.read(&mRes0) && s.read(&mSphere.center) && s.read(&mSphere.radius) && s.read(&mInside) &&
            s.read(&mCount) && s.read(&mOffset);
+}
+
+bool SpawnLocations::Sphere::write(GraphWriter& s) const {
+    return s.write(mRes0) && s.write(mSphere) && s.write(mInside) && s.write(mCount) && s.write(mOffset);
 }
 
 // A random location from the pre-computed data: the closest sphere of the
@@ -93,23 +123,40 @@ bool GraphBridgeData::read(GraphStream& s) {
     return s.read(&nodes[0]) && s.read(&nodes[1]) && s.read(&jetClear) && s.read(&howTo);
 }
 
+bool GraphBridgeData::write(GraphWriter& s) const {
+    return s.write(nodes[0]) && s.write(nodes[1]) && s.write(jetClear) && s.write(howTo);
+}
+
 bool BridgeDataList::read(GraphStream& s) {
-    mSaveTotal = 0;
     if (readVector1(s, *this, 6)) {
-        mSaveTotal = (int32_t)size();
-        // What accumEdgeCounts (sizing makeRunTimeNodes' edge pool) tallies.
-        mReplaced[0] = mReplaced[1] = 0;
-        for (const GraphBridgeData& b : *this)
-            if (b.isReplacement()) mReplaced[b.isUnreachable() != 0]++;
+        rebuildCounts();
         return true;
     }
     return false;
+}
+
+void BridgeDataList::rebuildCounts() {
+    mSaveTotal = (int32_t)size();
+    mReplaced[0] = mReplaced[1] = 0;
+    for (const GraphBridgeData& bridge : *this)
+        if (bridge.isReplacement()) mReplaced[bridge.isUnreachable() ? 1 : 0]++;
+}
+
+bool BridgeDataList::write(GraphWriter& s) const {
+    return writeVector1(s, static_cast<const std::vector<GraphBridgeData>&>(*this),
+                        [](GraphWriter& stream, const GraphBridgeData& bridge) { return bridge.write(stream); });
 }
 
 //-------------------------------------------------------------------------------------
 // Volumes
 
 bool GraphVolumeList::read(GraphStream& s) { return readVector1(s, *this, 8) && readVector2(s, mPlanes); }
+
+bool GraphVolumeList::write(GraphWriter& s) const {
+    return writeVector1(s, static_cast<const std::vector<GraphVolInfo>&>(*this),
+                        [](GraphWriter& stream, const GraphVolInfo& info) { return info.write(stream); }) &&
+           writeVector2(s, mPlanes);
+}
 
 bool GraphVolumeList::closestPoint(int32_t ind, const Point3F& point, Point3F& soln) const {
     std::vector<Point3F> corners;
@@ -154,6 +201,22 @@ int32_t GraphVolumeList::getCorners(int32_t ind, std::vector<Point3F>& points, b
     intersectWalls(ind, floorPlane(ind), points);
     if (!justFloor) intersectWalls(ind, abovePlane(ind), points);
     return (int32_t)points.size();
+}
+
+void GraphVolumeList::addVolume(Point3F pos,float boxWidth,float boxHeight) {
+    GraphVolInfo volume;
+    volume.mPlaneCount=6;
+    volume.mPlaneIndex=(int32_t)mPlanes.size();
+    const Point3F normals[4]={{-1,0,0},{0,1,0},{1,0,0},{0,-1,0}};
+    for (const Point3F& normal:normals) {
+        const Point3F point{pos.x+normal.x*boxWidth,pos.y+normal.y*boxWidth,pos.z};
+        mPlanes.push_back({normal.x,normal.y,normal.z,
+                           -(normal.x*point.x+normal.y*point.y+normal.z*point.z)});
+    }
+    mPlanes.push_back({0,0,-1,pos.z});
+    pos.z+=boxHeight;
+    mPlanes.push_back({0,0,1,-pos.z});
+    push_back(volume);
 }
 
 // Minimum over the walls of the maximum distance of the floor corners in
@@ -226,15 +289,26 @@ uint32_t LOSHashTable::calcTabSize() {
     return mTabSz;
 }
 
-// APPROXIMATION: dQsort is replaced by std::sort; segments with equal hashes
-// may land in a different order within their bucket, which lookups ignore.
 void LOSHashTable::sortByHashVal() {
-    std::sort(mSegments.begin(), mSegments.end(),
-              [this](const Segment& a, const Segment& b) { return calcHash(a.mKey) < calcHash(b.mKey); });
+    if (mSegments.size() < 2) return;
+    static thread_local const LOSHashTable* table = nullptr;
+    table = this;
+    std::qsort(mSegments.data(), mSegments.size(), sizeof(Segment), [](const void* left, const void* right) {
+        const auto& a = *static_cast<const Segment*>(left);
+        const auto& b = *static_cast<const Segment*>(right);
+        const uint32_t hashA = table->calcHash(a.mKey), hashB = table->calcHash(b.mKey);
+        return hashA < hashB ? -1 : (hashA > hashB ? 1 : 0);
+    });
+    table = nullptr;
 }
 
 // Given the segments sorted by hash value, make mTable (bucket starts).
 uint32_t LOSHashTable::makeTheTable() {
+    if (mSegments.empty()) {
+        mTabSz = 1;
+        mTable.assign(2, 0);
+        return (uint32_t)(mTable.size() * sizeof(IndexType));
+    }
     uint32_t deepest = 0, depth;
     // Flag as uninitialized; the extra entry is for the bucket size math.
     mTable.assign(mTabSz + 1, IndexType(-1));
@@ -284,6 +358,45 @@ bool LOSHashTable::read(GraphStream& s) {
     return false;
 }
 
+bool LOSHashTable::write(GraphWriter& s) const {
+    if (!s.write(mNumNodes) || mSegments.size() > (size_t)INT32_MAX) return false;
+    const int32_t count = (int32_t)mSegments.size();
+    if (!s.write(count)) return false;
+    for (const Segment& segment : mSegments)
+        if (!s.write(segment.mKey.mNode) || !s.write(segment.mKey.mSeg) ||
+            !s.bytes(segment.mLOS, SegAlloc)) return false;
+    return s.write(mRes0) && s.write(mRes1);
+}
+
+bool LOSHashTable::setEntries(uint32_t nodeCount,
+                              const std::vector<std::tuple<uint16_t,uint16_t,uint8_t>>& entries) {
+    if (nodeCount > UINT16_MAX) return false;
+    std::map<uint32_t, Segment> segments;
+    for (const auto& [fromValue, toValue, code] : entries) {
+        if (fromValue >= toValue || toValue >= nodeCount || code > FullLOS) return false;
+        if (code == Hidden) continue;
+        const uint32_t bucketKey = uint32_t(fromValue) | (uint32_t(toValue >> SegShift) << 16);
+        Segment& segment = segments[bucketKey];
+        segment.mKey.mNode = fromValue;
+        segment.mKey.mSeg = uint16_t(toValue >> SegShift);
+        const uint32_t offset = toValue & SegMask;
+        segment.mLOS[offset >> 2] = uint8_t((segment.mLOS[offset >> 2] & ~(3u << ((offset & 3u) << 1))) |
+                                             (uint32_t(code) << ((offset & 3u) << 1)));
+    }
+    mNumNodes = nodeCount;
+    mRes0 = mRes1 = 0;
+    mSegments.clear();
+    mSegments.reserve(segments.size());
+    for (const auto& [key, segment] : segments) {
+        (void)key;
+        mSegments.push_back(segment);
+    }
+    calcTabSize();
+    sortByHashVal();
+    makeTheTable();
+    return true;
+}
+
 //-------------------------------------------------------------------------------------
 // Terrain graph info
 
@@ -297,6 +410,48 @@ bool TerrainGraphInfo::read(GraphStream& s) {
                     readVector1(s, consolidated, 8);
     if (ok) doFinalDataSetup();
     return haveGraph = ok;
+}
+
+bool TerrainGraphInfo::write(GraphWriter& s) const {
+    return s.write(smVersion) && s.write(nodeCount) && s.write(originWorld) && s.write(originGrid) &&
+           s.write(gridDimensions) && s.write(gridTopRight) && writeVector2(s, navigableFlags) &&
+           writeVector2(s, neighborFlags) && writeVector2(s, shadowHeights) && writeVector2(s, roamRadii) &&
+           writeVector1(s, consolidated, [](GraphWriter& stream, const OutdoorNodeInfo& node) {
+               return node.write(stream);
+           });
+}
+
+void TerrainGraphInfo::computeRoamRadii() {
+    const int32_t radius = std::min(std::max(gridDimensions.x, gridDimensions.y), 20);
+    std::vector<std::pair<Point2I, float>> offsets;
+    for (int32_t y = -radius; y <= radius; ++y)
+        for (int32_t x = -radius; x <= radius; ++x) {
+            const float distance = std::sqrt((float)(x * x + y * y));
+            if (distance <= (float)radius + 0.00001f) offsets.push_back({{x, y}, distance});
+        }
+    std::stable_sort(offsets.begin(), offsets.end(), [](const auto& a, const auto& b) {
+        return a.second < b.second;
+    });
+
+    roamRadii.assign((size_t)std::max(0, nodeCount), 0);
+    for (int32_t node = 0; node < nodeCount; ++node) {
+        if (obstructed(node)) continue;
+        const Point2I base = indexToPos(node);
+        const uint8_t type = squareType(node);
+        float extraAvoid = 0.0f;
+        size_t s = 0;
+        for (; s < offsets.size(); ++s) {
+            const int32_t index = posToIndex(base + offsets[s].first);
+            if (index < 0 || index >= nodeCount || obstructed(index)) break;
+            if (steep(index)) { extraAvoid = 0.5f; break; }
+            if (squareType(index) != type) break;
+        }
+        float roamDistance = s == offsets.size()
+            ? offsets.back().second : std::max(0.0f, offsets[s].second - 1.4f);
+        roamDistance = std::max(0.0f, roamDistance - extraAvoid);
+        roamRadii[(size_t)node] = (uint16_t)std::clamp(
+            (int)(roamDistance * gNavGlobs.mSquareWidth * 32.0f), 0, (int)UINT16_MAX);
+    }
 }
 
 // The index of the grid location if it's in our region, else -1 (no check

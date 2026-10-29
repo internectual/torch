@@ -2,6 +2,7 @@
 #include "sim/projectiles.h"
 #include "ai/ai_step.h"
 #include "ai/ai_task.h"
+#include "sim/engine_classes.h"
 #include "sim/containers.h"
 #include "sim/nav_graph.h"
 #include "sim/player.h"
@@ -154,7 +155,8 @@ void AIConnection::setWeaponInfo(const std::string& projectile, int minDist, int
     mWeaponErrorFactor = errorFactor;
     mProjectileName.clear();
     if (!projectile.empty() && strcasecmp(projectile.c_str(), "NoAmmo") != 0) {
-        if (ScriptEngine::instance().findObject(projectile.c_str()))
+        ScriptObject* data = ScriptEngine::instance().findObject(projectile.c_str());
+        if (data && EngineClasses::isA(data->className, "ProjectileData"))
             mProjectileName = projectile;
         else
             Console::instance().printf(LogLevel::Info, "setWeaponInfo() failed - unable to find datablock: %s",

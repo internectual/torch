@@ -41,10 +41,18 @@ struct DIFLoadResult {
         uint16_t zoneFront = 0, zoneBack = 0;
         std::vector<Point3F> vertices;
     };
+    struct InteriorSurface {
+        uint16_t planeIndex = 0, textureIndex = 0;
+        uint8_t flags = 0;
+        std::vector<uint16_t> zones;
+        std::vector<Point3F> vertices;
+        bool collisionOnly = false;
+    };
     std::vector<InteriorPlane> interiorPlanes;
     std::vector<InteriorBSPNode> interiorBSP;
     std::vector<std::vector<uint16_t>> interiorZoneNeighbors;
     std::vector<InteriorPortal> interiorPortals;
+    std::vector<InteriorSurface> interiorSurfaces;
 };
 
 DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool skipGpu = false);

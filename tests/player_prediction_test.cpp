@@ -107,6 +107,19 @@ int main() {
     for (int i = 0; i < 5; ++i) processTick(s, d, -20.0f, nullptr, 0, collision, floorGather, nullptr);
     assert(s.position.y > still.y && s.position.y < still.y + 5 * 5 * TickSec + 0.01f);
     {
+        State disabled;
+        disabled.initialized = true;
+        disabled.position = {2, 3, 4};
+        disabled.velocity = {0, 5, 0};
+        disabled.disableMove = true;
+        Move blocked;
+        blocked.y = 1;
+        Collision none;
+        processTick(disabled, d, 0.0f, &blocked, 0, none, nullptr, nullptr);
+        assert(disabled.position.x == 2.0f && disabled.position.y == 3.0f);
+        assert(disabled.velocity.x == 0.0f && disabled.velocity.y == 0.0f);
+    }
+    {
         Data jetData = lightArmor();
         jetData.maxEnergy = 60.0f;
         jetData.minJetEnergy = 2.0f;

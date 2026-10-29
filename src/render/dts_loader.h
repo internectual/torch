@@ -14,6 +14,7 @@ struct DTSLoadResult {
     std::vector<IflMaterial> iflMaterials; // TSShape::IflMaterial
     struct UtilityDetail { std::string name; std::vector<int32_t> meshIndices; };
     std::vector<UtilityDetail> utilityDetails; // negative-size details (Collision-N, LOS-N)
+    std::vector<UtilityDetail> collisionDetails; // Collision-N details in ShapeBaseData order
     struct ObjectDefault { float vis = 1.0f; int32_t frame = 0, matFrame = 0; };
     std::vector<ObjectDefault> objectDefaults; // TSShape::objectStates[object]
     std::vector<int32_t> subShapeFirstNode;    // TSShape::subShapeFirstNode

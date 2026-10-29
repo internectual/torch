@@ -7,7 +7,9 @@
 #include "sim/torque_math.h"
 #include "sim/game_connection.h"
 #include "game/player_prediction.h"
+#include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // game/rigid.cc.
@@ -25,6 +27,7 @@ struct Rigid {
     State state;
     TorqueMath::Matrix invObjectInertia{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     float oneOverMass = 1, mass = 1, restitution = 0.3f, friction = 0.5f;
+    Point3F centerOfMass{0,0,0};
     bool atRest = false;
 
     void clearForces() { state.force = {0, 0, 0}; state.torque = {0, 0, 0}; }
@@ -33,9 +36,10 @@ struct Rigid {
     void applyImpulse(State& t, const Point3F& r, const Point3F& impulse);
     bool resolveCollision(State& t, const Point3F& p, const Point3F& normal);
     float getZeroImpulse(const State& t, const Point3F& r, const Point3F& normal) const;
-    // setObjectInertia: the box moment is not applied (the Tribes 2 engine
-    // keeps the identity inverse inertia), only the world inertia follows.
+    Point3F worldCenterOfMass(const State& t) const;
+    Point3F offsetFromCenterOfMass(const State& t,const Point3F& point) const;
     void setObjectInertia();
+    void setObjectInertia(const Point3F& dimensions);
 };
 
 class VehicleObject : public ShapeBase {
@@ -70,12 +74,15 @@ protected:
         std::string object; // the ShapeBase hit, empty for world geometry
     };
     virtual void updateMove(const ClientMoveIn* move);
+    void updateMass() override;
     virtual void updateForces() {}
     virtual uint32_t collisionMask() const;
+    void resolveContacts(Rigid::State& ns, const std::vector<Contact>& contacts, float dt);
+    void queueCollisionNotification(const std::string& object, float data, bool useData);
     // The closest distance of the collision hull at `mat` to anything
-    // within `tol` (1e7 when nothing is; negative while penetrating), and
-    // the contacts within `tol`; the hull crossing a surface since `from`
-    // reads as the deepest penetration.
+    // within `tol` (1e7 when nothing is; zero while intersecting), and the
+    // contacts within `tol`; the hull crossing a surface since `from` reads
+    // as an intersection.
     // closestObject: the shape the closest contact is with ("" for static
     // geometry), the object findClosestStateBounded's state names.
     float collide(const TorqueMath::Matrix& mat, float tol, std::vector<Contact>* contacts,
@@ -90,26 +97,33 @@ protected:
     bool jetting = false, frozen = false, inLiquid = false;
     int stuckTimer = 0;
     float mass = 1, oneOverMass = 1;
+    float physicsStep = 0.032f;
     // VehicleData's drag and density defaults.
     float defaultDrag() const override { return 0.7f; }
     float defaultDensity() const override { return 4.0f; }
     float objMin[3] = {-1, -1, 0}, objMax[3] = {1, 1, 2}; // mObjBox
+    const std::vector<Point3F>* hull = nullptr;
+    const std::vector<Point3F>* hullRaw = nullptr;
+    int32_t hullNodeIndex = -1;
+    const std::vector<std::pair<uint32_t,uint32_t>>* hullEdges = nullptr;
+    const std::vector<std::array<uint32_t,3>>* hullFaces = nullptr;
 
     float data(const char* field, float fallback) const { return dataFloat(field, fallback); }
+    float collisionTolerance() const { return data("collisionTol", 0.07f); }
+    float contactTolerance() const { return data("contactTol", 0.5f); }
 
 private:
     void updatePos(float dt);
     bool advanceToCollision(float time);
     bool resolveCollision(Rigid::State& ns, const std::vector<Contact>& contacts);
-    void resolveContacts(Rigid::State& ns, const std::vector<Contact>& contacts, float dt);
     void damageQueuedObjects(float collisionVel);
     void setPosition(const Point3F& pos, const TorqueMath::Quat& rot);
     const char* netClass;
-    // CollisionTimeout: the objects struck this tick, with the speed at
-    // which a displaced object was pushed (useData).
+    // CollisionTimeout data for each object hit.
     struct Struck { std::string object; float data; bool useData; };
+    struct CollisionTimeout { std::uint64_t expiresAtMs; Struck struck; };
     std::vector<Struck> struck;
-    const std::vector<Point3F>* hull = nullptr;
+    std::unordered_map<std::string,CollisionTimeout> collisionTimeouts;
 };
 
 class HoverVehicleObject : public VehicleObject {
@@ -118,6 +132,7 @@ public:
     uint32_t packUpdate(GameConnection& connection, uint32_t mask, TorqueBitWriter& w) override;
 
 protected:
+    uint32_t collisionMask() const override;
     void updateMove(const ClientMoveIn* move) override;
     void updateForces() override;
 
@@ -132,8 +147,10 @@ public:
     FlyingVehicleObject() : VehicleObject("FlyingVehicle") {}
     uint32_t packUpdate(GameConnection& connection, uint32_t mask, TorqueBitWriter& w) override;
     void useCreateHeight(bool on);
+    bool createHeightEnabled() const { return createHeightOn; }
 
 protected:
+    uint32_t collisionMask() const override;
     void updateMove(const ClientMoveIn* move) override;
     void updateForces() override;
 
@@ -158,6 +175,7 @@ public:
     // spring%d / turn%d sequences (WheeledVehicleData::preload).
     struct WheelData {
         enum Steering { None, Forward, Backward } steering = None;
+        int shapeIndex = -1; // Authored groundN/springN index before wheel compaction.
         int opposite = -1;
         Point3F safePos, pos, spring;
     };
@@ -169,6 +187,7 @@ public:
     };
 
 protected:
+    uint32_t collisionMask() const override;
     void updateMove(const ClientMoveIn* move) override;
     void updateForces() override;
 
@@ -178,5 +197,13 @@ private:
     Wheel wheels[MaxWheels];
     bool braking = false, wheelContact = false;
 };
+
+const std::vector<WheeledVehicleObject::WheelData>* wheeledVehicleWheelData(
+    const std::string& shapeFile, float tireRadius);
+bool sampleWheeledWheelSupport(const TorqueMath::Matrix& vehicleTransform,
+                               const WheeledVehicleObject::WheelData& wheel,
+                               float tireRadius, float& extension,
+                               Point3F& surfacePos, Point3F& surfaceNormal,
+                               const std::vector<ScriptObject*>& exempt = {});
 
 void registerVehicleNatives(class TorqueScript& ts);

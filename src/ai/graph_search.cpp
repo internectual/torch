@@ -503,8 +503,10 @@ GraphSearch::GraphSearch()
 
 bool GraphSearch::initializeIndices() {
     if (NavigationGraph::gotOneWeCanUse()) {
-        if (gNavGraph->numNodesAll() != (int32_t)mQIndices.size()) {
-            const int32_t totalNodes = gNavGraph->numNodesAll();
+        // NavigationPath can temporarily index its two endpoint nodes just
+        // beyond the graph's persistent node list.
+        const int32_t totalNodes = gNavGraph->numNodesAll() + 2;
+        if (totalNodes != (int32_t)mQIndices.size()) {
             mHeuristicsVec.resize((size_t)totalNodes);
             mQIndices.resize((size_t)totalNodes);
             mPartition.setSize(totalNodes);
@@ -986,11 +988,11 @@ int32_t GraphSearchLOS::findChokePoints(GraphNode* S, std::vector<Point3F>& poin
 
 bool NodeProximity::possible() const { return mLateral < 4.0f; }
 
-// APPROXIMATION: dQsort is replaced by std::sort (candidates with equal
-// proximity may come out in a different order).
 void ProximateList::sort() {
-    std::sort(begin(), end(), [](const ProximateNode& a, const ProximateNode& b) {
-        return a.mProximity.mLateral < b.mProximity.mLateral;
+    std::qsort(data(), size(), sizeof(ProximateNode), [](const void* left, const void* right) {
+        const float a = static_cast<const ProximateNode*>(left)->mProximity.mLateral;
+        const float b = static_cast<const ProximateNode*>(right)->mProximity.mLateral;
+        return a < b ? -1 : (a > b ? 1 : 0);
     });
 }
 

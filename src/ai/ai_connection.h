@@ -51,6 +51,7 @@ public:
     const Point3F& getAimLocation() const { return mAimLocation; }
     void setWeaponInfo(const std::string& projectile, int minDist, int maxDist, int triggerCount,
                        float energyRequired, float errorFactor = 1.0f);
+    ScriptObject* projectileData() const;
     void setEnergyLevels(float eReserve, float eFloat = 0.10f) { mEnergyReserve = eReserve; mEnergyFloat = eFloat; }
     bool setScriptAimLocation(const Point3F& location, int duration);
     bool scriptIsAiming() const;
@@ -148,8 +149,6 @@ private:
     void processMovement(PlayerObject* player);
     void setPathCapabilities(PlayerObject* player);
     PlayerObject* controlPlayer() const;
-    ScriptObject* projectileData() const;
-
     ClientMoveIn packMove() const;
     // Move (float form) built by getMoveList.
     float mMoveYaw = 0, mMovePitch = 0, mMoveX = 0, mMoveY = 0;

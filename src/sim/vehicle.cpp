@@ -1,14 +1,21 @@
 #include "sim/vehicle.h"
+#include "sim/vehicle_collision_math.h"
 #include "sim/force_field.h"
 #include "sim/containers.h"
 #include "sim/player.h"
+#include "sim/static_shapes.h"
 #include "sim/server_container.h"
+#include "sim/sim_state.h"
+#include "sim/shape_node_transform.h"
+#include "game/vehicle_physics.h"
+#include "game/vehicle_wheel_sweep.h"
 #include "net/torque_bit_writer.h"
 #include "render/dts_loader.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/engine.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -23,19 +30,14 @@ namespace {
 
 constexpr float TickSec = 0.032f;
 constexpr float VehicleGravity = -20;  // sHoverVehicleGravity / sFlyingVehicleGravity
-constexpr float CollisionTol = 0.07f;  // sCollisionTol: distance to maintain
 constexpr float IntersectionTol = 0.01f;
-constexpr float ContactTol = 0.5f;     // sContactTol: collision contact velocity
-constexpr float SpringForce = 400;     // sF
-constexpr float SpringDamping = 2;     // sD
-// Deepest a hull vertex may be behind a surface and still touch it (deeper
-// is the far side of a wall; crossing a face is caught as it happens).
-constexpr float MaxPenetration = 0.1f;
+constexpr size_t MaxVehicleContacts = 64; // CollisionList::MaxCollisions in TGE.
 
 // sCollisionMoveMask (hoverVehicle.cc, flyingVehicle.cc).
 constexpr uint32_t CollisionMoveMask = TerrainObjectType | InteriorObjectType | WaterObjectType |
                                        PlayerObjectType | StaticShapeObjectType | VehicleObjectType |
                                        VehicleBlockerObjectType | ForceFieldObjectType | StaticTSObjectType;
+constexpr uint32_t GroundVehicleCollisionMask=CollisionMoveMask&~WaterObjectType;
 
 Point3F mulV(const Matrix& m, const Point3F& v) {
     const float in[3] = {v.x, v.y, v.z};
@@ -62,13 +64,13 @@ Matrix transpose3(const Matrix& m) {
 
 std::string vec3(const Point3F& v) {
     char buffer[96];
-    std::snprintf(buffer, sizeof(buffer), "%f %f %f", v.x, v.y, v.z);
+    std::snprintf(buffer, sizeof(buffer), "%g %g %g", v.x, v.y, v.z);
     return buffer;
 }
 
 std::string f32(float v) {
     char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%f", v);
+    std::snprintf(buffer, sizeof(buffer), "%g", v);
     return buffer;
 }
 
@@ -101,9 +103,12 @@ void Rigid::integrate(State& t, float delta) const {
     t.linPosition = add(t.linPosition, mul(t.linVelocity, delta));
     t.linMomentum = add(t.linMomentum, mul(t.force, delta));
     t.linVelocity = mul(t.linMomentum, oneOverMass);
-    // The rotation rate is the rigid's current angular velocity (state, not t).
+    // Retail Rigid::integrate measures the rotation angle from the accepted
+    // rigid state, while using the trial state's angular-velocity vector.
     const float angle = len(state.angVelocity);
     if (angle != 0.0f) {
+        const Point3F center=worldCenterOfMass(t);
+        const Point3F offset=sub(t.linPosition,center);
         Quat dq;
         float sinHalfAngle = std::sin(angle * delta * -0.5f);
         dq.w = std::cos(angle * delta * -0.5f);
@@ -111,6 +116,7 @@ void Rigid::integrate(State& t, float delta) const {
         dq.x = t.angVelocity.x * sinHalfAngle;
         dq.y = t.angVelocity.y * sinHalfAngle;
         dq.z = t.angVelocity.z * sinHalfAngle;
+        t.linPosition=add(center,mulV(TorqueMath::matrix(dq),offset));
         t.angPosition = TorqueMath::normalize(TorqueMath::mul(t.angPosition, dq));
     }
     t.angMomentum = add(t.angMomentum, mul(t.torque, delta));
@@ -135,7 +141,7 @@ void Rigid::applyImpulse(State& t, const Point3F& r, const Point3F& impulse) {
 
 bool Rigid::resolveCollision(State& s, const Point3F& p, const Point3F& normal) {
     atRest = false;
-    const Point3F r1 = sub(p, s.linPosition);
+    const Point3F r1 = offsetFromCenterOfMass(s,p);
     const Point3F v1 = s.getVelocity(r1);
     const float n = -dot(v1, normal);
     if (n >= 0) {
@@ -161,10 +167,23 @@ float Rigid::getZeroImpulse(const State& s, const Point3F& r, const Point3F& nor
     return 1 / (oneOverMass + dot(c, normal));
 }
 
+Point3F Rigid::worldCenterOfMass(const State& s) const {
+    return add(s.linPosition,mulV(TorqueMath::matrix(s.angPosition),centerOfMass));
+}
+
+Point3F Rigid::offsetFromCenterOfMass(const State& s,const Point3F& point) const {
+    return sub(point,worldCenterOfMass(s));
+}
+
 void Rigid::setObjectInertia() {
-    invObjectInertia = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    invObjectInertia = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     const Matrix qmat = TorqueMath::matrix(state.angPosition);
     state.invWorldInertia = TorqueMath::mul(TorqueMath::mul(qmat, invObjectInertia), transpose3(qmat));
+}
+
+void Rigid::setObjectInertia(const Point3F& dimensions) {
+    (void)dimensions;
+    setObjectInertia();
 }
 
 //----------------------------------------------------------------------------
@@ -174,14 +193,33 @@ void Rigid::setObjectInertia() {
 void VehicleObject::readFields() {
     ShapeBase::readFields();
     disableMove = Fields::boolean(script, "disableMove", disableMove);
-    mass = data("mass", 1.0f);
+    mass = effectiveMass;
     oneOverMass = mass != 0 ? 1 / mass : 1;
     const std::string shapeFile = shapeFileOf(*this);
     shapeFileBounds(shapeFile, objMin, objMax);
-    hull = shapeCollisionHull(shapeFile);
+    const ShapeCollisionHullData* collision = shapeCollisionData(shapeFile);
+    hull = collision ? &collision->vertices : nullptr;
+    hullRaw = collision ? &collision->rawVertices : nullptr;
+    hullNodeIndex = collision ? collision->nodeIndex : -1;
+    hullEdges = collision ? &collision->edges : nullptr;
+    hullFaces = collision ? &collision->faces : nullptr;
     rigid.state.setTransform(transform);
-    rigid.mass = 1;
-    rigid.oneOverMass = 1 / rigid.mass;
+    rigid.mass = 1.0f;
+    rigid.oneOverMass = 1.0f;
+    rigid.friction = data("bodyFriction",0.0f);
+    rigid.restitution = data("bodyRestitution",1.0f);
+    // VehicleData::preload in T2 explicitly resets massCenter to the origin;
+    // the persisted/script field does not move the vehicle's center of mass.
+    rigid.centerOfMass={0,0,0};
+    rigid.setObjectInertia();
+}
+
+void VehicleObject::updateMass() {
+    ShapeBase::updateMass();
+    mass = effectiveMass;
+    oneOverMass = mass != 0.0f ? 1.0f / mass : 1.0f;
+    rigid.mass=1.0f;
+    rigid.oneOverMass=1.0f;
     rigid.setObjectInertia();
 }
 
@@ -198,11 +236,8 @@ void VehicleObject::setTransform(const Matrix& mat) {
 }
 
 void VehicleObject::applyImpulse(const Point3F& pos, const Point3F& impulse) {
-    const float mc[3] = {0, 0, 0}; // VehicleData::massCenter (always zero)
-    float massCenter[3];
-    TorqueMath::mulP(transform, mc, massCenter);
-    const Point3F r = sub(pos, {massCenter[0], massCenter[1], massCenter[2]});
-    rigid.applyImpulse(rigid.state, r, mul(impulse, oneOverMass));
+    const Point3F r=rigid.offsetFromCenterOfMass(rigid.state,pos);
+    rigid.applyImpulse(rigid.state, r, impulse);
 }
 
 void VehicleObject::setEnergyLevel(float level) {
@@ -217,6 +252,12 @@ void VehicleObject::setFrozenState(bool state) {
 
 uint32_t VehicleObject::collisionMask() const { return CollisionMoveMask; }
 
+uint32_t HoverVehicleObject::collisionMask() const { return GroundVehicleCollisionMask; }
+
+uint32_t FlyingVehicleObject::collisionMask() const { return CollisionMoveMask; }
+
+uint32_t WheeledVehicleObject::collisionMask() const { return GroundVehicleCollisionMask; }
+
 // disableCollision: the vehicle and what is mounted on it.
 std::vector<ScriptObject*> VehicleObject::collisionExempt() const {
     std::vector<ScriptObject*> exempt{script};
@@ -228,15 +269,23 @@ std::vector<ScriptObject*> VehicleObject::collisionExempt() const {
 // APPROXIMATION of Convex::getCollisionInfo / findClosestStateBounded: the
 // collision hull's vertices against the world triangles and the boxes of
 // the shapes in the collision mask. A vertex within `tol` of a face it
-// projects onto (and not deeper than MaxPenetration behind it) is a
-// contact; a vertex that crossed a face since `from` intersects. The
-// closest distance is negative while penetrating (so a step that backs out
-// is taken), contacts carry it clamped at 0 as GJK reports an overlap.
+// projects onto (including up to `tol` behind it) is a
+// contact; contact distances stay nonnegative like ConvexFeature, while the
+// aggregate closest separation is signed so an overlapping step backs out.
 float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>* contacts, const Matrix* from,
                              std::string* closestObject) {
+    Matrix nodeTransform{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    MatrixF nodePose;
+    const bool animatedHull=hull&&hullRaw&&hullRaw->size()==hull->size()&&hullNodeIndex>=0&&
+        shapeCollisionNodePose(*this,hullNodeIndex,nodePose);
+    if (animatedHull) nodeTransform=ShapeNodeTransform::toTorque(nodePose);
     auto hullPoints = [&](const Matrix& m) {
         std::vector<Point3F> points;
-        if (hull) {
+        if (animatedHull) {
+            const Matrix scaled=VehicleCollisionMath::scaleTransformColumns(TorqueMath::mul(m,nodeTransform),scale);
+            points.reserve(hullRaw->size());
+            for (const auto& p:*hullRaw) points.push_back(mulP(scaled,p));
+        } else if (hull) {
             points.reserve(hull->size());
             for (const auto& p : *hull) points.push_back(mulP(m, {p.x * scale[0], p.y * scale[1], p.z * scale[2]}));
         } else {
@@ -249,13 +298,45 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
     };
     const std::vector<Point3F> points = hullPoints(mat);
     const std::vector<Point3F> prev = from ? hullPoints(*from) : std::vector<Point3F>{};
+    Point3F vehicleHullCenter{};
+    for (const Point3F& point:points) vehicleHullCenter=add(vehicleHullCenter,point);
+    if (!points.empty()) vehicleHullCenter=mul(vehicleHullCenter,1.0f/(float)points.size());
+    std::vector<Point3F> vehicleFaceNormals(hullFaces?hullFaces->size():0);
+    if (hullFaces) for (size_t i=0;i<hullFaces->size();++i) {
+        const auto& face=(*hullFaces)[i];
+        if (face[0]>=points.size()||face[1]>=points.size()||face[2]>=points.size()) continue;
+        const Point3F& a=points[face[0]];
+        Point3F normal=cross(sub(points[face[1]],a),sub(points[face[2]],a));
+        const float length=len(normal);
+        if (length<1e-8f) continue;
+        normal=mul(normal,1.0f/length);
+        if (dot(normal,sub(vehicleHullCenter,a))>0.0f) normal=mul(normal,-1.0f);
+        vehicleFaceNormals[i]=normal;
+    }
+    std::vector<std::pair<Point3F,Point3F>> hullEdgesWorld;
+    std::vector<std::pair<uint32_t,uint32_t>> hullEdgeIndices;
+    if (hull && hullEdges) {
+        hullEdgesWorld.reserve(hullEdges->size());
+        hullEdgeIndices.reserve(hullEdges->size());
+        for (const auto& edge:*hullEdges)
+            if (edge.first<points.size()&&edge.second<points.size()) {
+                hullEdgesWorld.emplace_back(points[edge.first],points[edge.second]);
+                hullEdgeIndices.push_back(edge);
+            }
+    } else if (!hull && points.size()==8) {
+        for (uint32_t i=0;i<8;++i) for (uint32_t axis=0;axis<3;++axis)
+            if (!(i&(1u<<axis))) {
+                hullEdgesWorld.emplace_back(points[i],points[i|(1u<<axis)]);
+                hullEdgeIndices.emplace_back(i,i|(1u<<axis));
+            }
+    }
     Point3F lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
     for (const auto* list : {&points, &prev})
         for (const auto& p : *list) {
             lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
             hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
         }
-    const float pad = tol + MaxPenetration;
+    const float pad=2.0f*tol;
     lo = sub(lo, {pad, pad, pad});
     hi = add(hi, {pad, pad, pad});
 
@@ -264,10 +345,19 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
     if ((mask & (TerrainObjectType | InteriorObjectType)) && serverCollision().triangles)
         serverCollision().triangles(lo, hi, tris);
     if (mask & ForceFieldObjectType) ForceFields::gather(this, lo, hi, tris);
-    // Shapes collide as their world boxes: a hull vertex within `tol` of a
-    // box touches the face it is least deep behind (the closest feature).
+    // Players and objects without collision-hull data use world boxes.
     struct Box { Point3F min, max; std::string object; };
+    struct ShapeHull {
+        std::vector<Point3F> vertices;
+        std::vector<Point3F> rawVertices;
+        std::vector<std::pair<uint32_t,uint32_t>> edges;
+        std::vector<std::array<uint32_t,3>> faces;
+        std::vector<Point3F> faceNormals;
+        int32_t nodeIndex=-1;
+        std::string object;
+    };
     std::vector<Box> boxes;
+    std::vector<ShapeHull> shapeHulls;
     const auto exempt = collisionExempt();
     for (ScriptObject* object : findObjects(lo, hi, mask & ~(TerrainObjectType | InteriorObjectType | WaterObjectType))) {
         if (std::find(exempt.begin(), exempt.end(), object) != exempt.end()) continue;
@@ -282,9 +372,61 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
         } else if (shape->hidden) {
             continue;
         } else if (!dynamic_cast<PlayerObject*>(shape) && Engine::instance().filesys) {
-            if (!shape->collisionBox(clo, chi)) continue;
-            box.min = {clo[0], clo[1], clo[2]};
-            box.max = {chi[0], chi[1], chi[2]};
+            const ShapeCollisionHullData* collision=shapeCollisionData(shapeFileOf(*shape));
+            bool haveHull=false;
+            auto addShapeHull=[&](const ShapeCollisionHull& data) {
+                if (data.vertices.empty()||data.faces.empty()) return;
+                ShapeHull convex;
+                convex.object=ScriptEngine::instance().objectKey(object);
+                convex.faces=data.faces;
+                convex.edges=data.edges;
+                convex.rawVertices=data.rawVertices;
+                convex.nodeIndex=data.nodeIndex;
+                convex.vertices.reserve(data.vertices.size());
+                Matrix hullTransform=shape->transform;
+                MatrixF pose;
+                if (convex.nodeIndex>=0&&convex.rawVertices.size()==data.vertices.size()&&
+                    shapeCollisionNodePose(*shape,convex.nodeIndex,pose)) {
+                    hullTransform=VehicleCollisionMath::scaleTransformColumns(
+                        TorqueMath::mul(hullTransform,ShapeNodeTransform::toTorque(pose)),shape->scale);
+                    for (const Point3F& vertex:convex.rawVertices)
+                        convex.vertices.push_back(mulP(hullTransform,vertex));
+                } else {
+                    for (const Point3F& vertex:data.vertices)
+                        convex.vertices.push_back(mulP(shape->transform,
+                            {vertex.x*shape->scale[0],vertex.y*shape->scale[1],vertex.z*shape->scale[2]}));
+                }
+                Point3F center{};
+                for (const Point3F& vertex:convex.vertices) center=add(center,vertex);
+                if (!convex.vertices.empty()) center=mul(center,1.0f/(float)convex.vertices.size());
+                convex.faceNormals.resize(convex.faces.size());
+                for (size_t i=0;i<convex.faces.size();++i) {
+                    const auto& face=convex.faces[i];
+                    if (face[0]>=convex.vertices.size()||face[1]>=convex.vertices.size()||face[2]>=convex.vertices.size()) continue;
+                    const Point3F& a=convex.vertices[face[0]];
+                    Point3F normal=cross(sub(convex.vertices[face[1]],a),sub(convex.vertices[face[2]],a));
+                    const float length=len(normal);
+                    if (length<1e-8f) continue;
+                    normal=mul(normal,1.0f/length);
+                    if (dot(normal,sub(center,a))>0.0f) normal=mul(normal,-1.0f);
+                    convex.faceNormals[i]=normal;
+                }
+                shapeHulls.push_back(std::move(convex));
+                haveHull=true;
+            };
+            if (collision) {
+                addShapeHull(*collision);
+                for (const ShapeCollisionHull& detail:collision->additional) addShapeHull(detail);
+            }
+            if (haveHull) {
+                continue;
+            }
+            if (shape->collisionBox(clo, chi)) {
+                box.min = {clo[0], clo[1], clo[2]};
+                box.max = {chi[0], chi[1], chi[2]};
+            } else if (!SimContainer::worldBox(object,box.min,box.max)) {
+                continue;
+            }
         } else if (!SimContainer::worldBox(object, box.min, box.max)) {
             continue;
         }
@@ -293,6 +435,101 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
     }
 
     float closest = 1e7f;
+    auto addContact = [&](Contact contact) {
+        if (contacts && contacts->size() < MaxVehicleContacts) contacts->push_back(std::move(contact));
+    };
+    auto updateClosest = [&](float distance,const std::string& object) {
+        // GJK returns zero, not a negative penetration depth, for intersecting
+        // convexes. Signed local estimates remain useful for response, but
+        // nearest-object selection follows the nonnegative distance contract.
+        const float candidate=std::max(0.0f,distance);
+        if (candidate<closest) {
+            closest=candidate;
+            if (closestObject) *closestObject=object;
+        }
+    };
+    auto testHullFaces = [&](const Point3F& point, bool flip, const std::string& object) {
+        if (!hullFaces || hullFaces->empty() || !hull) return;
+        for (size_t i=0;i<hullFaces->size();++i) {
+            const auto& face=(*hullFaces)[i];
+            if (face[0] >= points.size() || face[1] >= points.size() || face[2] >= points.size()) continue;
+            const Point3F& a = points[face[0]];
+            const Point3F& b = points[face[1]];
+            const Point3F& c = points[face[2]];
+            const Point3F& normal=vehicleFaceNormals[i];
+            if (len(normal)<1e-8f) continue;
+            const float distance = dot(normal,sub(point,a));
+            const Point3F projected = sub(point,mul(normal,distance));
+            if (!VehicleCollisionMath::pointInTriangleBarycentric(projected,a,b,c)) continue;
+            updateClosest(distance,object);
+            if (std::fabs(distance)>tol) continue;
+            addContact({point,flip?mul(normal,-1.0f):normal,std::fabs(distance),object});
+        }
+    };
+    auto pointInsideHull = [&](const Point3F& point) {
+        if (!hullFaces || hullFaces->empty() || points.empty()) return false;
+        for (size_t i=0;i<hullFaces->size();++i) {
+            const auto& face=(*hullFaces)[i];
+            if (face[0]>=points.size()||face[1]>=points.size()||face[2]>=points.size()) continue;
+            const Point3F& a=points[face[0]];
+            const Point3F& normal=vehicleFaceNormals[i];
+            if (len(normal)<1e-8f) continue;
+            if (dot(normal,sub(point,a))>1e-4f) return false;
+        }
+        return true;
+    };
+    auto pointInTriangle = [&](const Point3F& point,const Point3F& a,const Point3F& b,const Point3F& c) {
+        return VehicleCollisionMath::pointInTriangleBarycentric(point,a,b,c);
+    };
+    for (const ShapeHull& other:shapeHulls) {
+        // Both vertex/face directions from ConvexFeature::collide.
+        for (const Point3F& vertex:other.vertices) testHullFaces(vertex,true,other.object);
+        for (size_t i=0;i<points.size();++i) for (size_t faceIndex=0;faceIndex<other.faces.size();++faceIndex) {
+            const auto& face=other.faces[faceIndex];
+            if (face[0]>=other.vertices.size()||face[1]>=other.vertices.size()||face[2]>=other.vertices.size()) continue;
+            const Point3F& a=other.vertices[face[0]];
+            const Point3F& b=other.vertices[face[1]];
+            const Point3F& c=other.vertices[face[2]];
+            const Point3F& normal=other.faceNormals[faceIndex];
+            if (len(normal)<1e-8f) continue;
+            const float distance=dot(normal,sub(points[i],a));
+            const Point3F projected=sub(points[i],mul(normal,distance));
+            if (!pointInTriangle(projected,a,b,c)) continue;
+            updateClosest(distance,other.object);
+            if (std::fabs(distance)>tol) continue;
+            addContact({points[i],normal,std::fabs(distance),other.object});
+        }
+
+        // Keep a signed overlap estimate for the aggregate distance. The
+        // ConvexFeature contact itself reports the unsigned edge separation.
+        auto insideOther=[&](const Point3F& point) {
+            for (size_t i=0;i<other.faces.size();++i) {
+                const auto& face=other.faces[i];
+                if (face[0]>=other.vertices.size()||face[1]>=other.vertices.size()||face[2]>=other.vertices.size()) continue;
+                const Point3F& a=other.vertices[face[0]];
+                const Point3F& normal=other.faceNormals[i];
+                if (len(normal)<1e-8f) continue;
+                if (dot(normal,sub(point,a))>1e-4f) return false;
+            }
+            return !other.faces.empty();
+        };
+        for (const auto& vehicleEdge:hullEdgesWorld) for (const auto& edge:other.edges) {
+            if (edge.first>=other.vertices.size()||edge.second>=other.vertices.size()) continue;
+            if (!VehicleCollisionMath::convexFeatureEdgesNonParallel(vehicleEdge.first,vehicleEdge.second,
+                    other.vertices[edge.first],other.vertices[edge.second])) continue;
+            Point3F onVehicle{},onOther{};
+            const float squared=VehicleCollisionMath::closestPointsOnSegments(vehicleEdge.first,vehicleEdge.second,
+                other.vertices[edge.first],other.vertices[edge.second],onVehicle,onOther);
+            if (squared>tol*tol) continue;
+            const float unsignedDistance=std::sqrt(std::max(0.0f,squared));
+            const float signedDistance=VehicleCollisionMath::signedEdgeDistance(unsignedDistance,
+                pointInsideHull(onOther)||insideOther(onVehicle));
+            const Point3F normal=VehicleCollisionMath::convexFeatureSeparationNormal(
+                sub(onVehicle,onOther),{0,0,1});
+            updateClosest(signedDistance,other.object);
+            addContact({onVehicle,normal,unsignedDistance,other.object});
+        }
+    }
     for (size_t i = 0; i < points.size(); ++i) {
         const Point3F& p = points[i];
         for (const auto& b : boxes) {
@@ -301,42 +538,196 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
             int face = 0;
             for (int k = 1; k < 6; ++k) if (gaps[k] > gaps[face]) face = k;
             const float d = gaps[face];
-            if (d >= tol) continue;
-            // Outside the box, the vertex must be over the face.
-            bool over = true;
-            for (int k = 0; k < 6 && over; ++k) if (k / 2 != face / 2 && gaps[k] > tol) over = false;
-            if (!over) continue;
-            const float value = std::max(d, -MaxPenetration);
-            if (value < closest) {
-                closest = value;
-                if (closestObject) *closestObject = b.object;
+            if (d <= tol) {
+                // Outside the box, the vertex must be over the face.
+                bool over = true;
+                for (int k = 0; k < 6 && over; ++k) if (k / 2 != face / 2 && gaps[k] > tol) over = false;
+                if (over) {
+                    updateClosest(d,b.object);
+                    addContact({p, normals[face], d, b.object});
+                }
             }
-            if (contacts) contacts->push_back({p, normals[face], std::max(d, 0.0f), b.object});
+            if (from && i < prev.size()) {
+                VehicleCollisionMath::SegmentAabbHit hit;
+                if (VehicleCollisionMath::sweepPointAabb(prev[i],p,b.min,b.max,tol,hit)) {
+                    updateClosest(0.0f,b.object);
+                    addContact({sub(hit.point,mul(hit.normal,tol)),hit.normal,0.0f,b.object});
+                }
+            }
         }
         for (const auto& t : tris) {
             auto over = [&](const Point3F& q) {
-                const Point3F e0 = sub(t.b, t.a), e1 = sub(t.c, t.a), e2 = sub(q, t.a);
-                const float d00 = dot(e0, e0), d01 = dot(e0, e1), d11 = dot(e1, e1), d20 = dot(e2, e0),
-                            d21 = dot(e2, e1);
-                const float denom = d00 * d11 - d01 * d01;
-                if (std::fabs(denom) < 1e-12f) return false;
-                const float v = (d11 * d20 - d01 * d21) / denom, w = (d00 * d21 - d01 * d20) / denom;
-                return v >= -1e-4f && w >= -1e-4f && v + w <= 1 + 1e-4f;
+                return VehicleCollisionMath::pointInTriangleBarycentric(q,t.a,t.b,t.c,1e-4f);
             };
             const float d = dot(sub(p, t.a), t.n);
             if (from) {
                 const float d0 = dot(sub(prev[i], t.a), t.n);
-                if (d0 >= 0 && d < 0 && over(add(prev[i], mul(sub(p, prev[i]), d0 / (d0 - d))))) {
-                    closest = -MaxPenetration;
-                    if (closestObject) closestObject->clear();
+                if (d0 >= 0 && d < 0) {
+                    const Point3F crossing = add(prev[i],mul(sub(p,prev[i]),d0/(d0-d)));
+                    if (over(crossing)) {
+                        updateClosest(0.0f,{});
+                        // Preserve the swept impact point for the response pass.
+                        // Without a contact here, a fast vehicle could cross a
+                        // thin terrain/interior triangle and only report a
+                        // negative distance, leaving nothing to resolve against.
+                        addContact({crossing,t.n,0.0f,{}});
+                    }
                 }
             }
-            if (d >= tol || d <= -MaxPenetration || !over(sub(p, mul(t.n, d)))) continue;
-            if (d < closest) {
-                closest = d;
-                if (closestObject) closestObject->clear();
+            // Keep near-plane contacts so a missed discrete step still has a
+            // response surface. Retail feature contacts require the projected
+            // vertex to lie inside the triangle without an edge epsilon.
+            if (std::fabs(d) > tol ||
+                !VehicleCollisionMath::pointInTriangleBarycentric(sub(p,mul(t.n,d)),t.a,t.b,t.c)) continue;
+            updateClosest(d,{});
+            addContact({p, t.n, std::fabs(d), {}});
+        }
+    }
+    // If a small world triangle is wholly contained by the vehicle hull,
+    // none of the hull's vertices or edges reaches its plane. Preserve the
+    // overlap as a contact using the hull support distance along the plane
+    // normal, as a convex-distance query would.
+    if (hullFaces && !hullFaces->empty()) for (const auto& triangle:tris) {
+        if (!pointInsideHull(triangle.a)&&!pointInsideHull(triangle.b)&&!pointInsideHull(triangle.c)) continue;
+        float supportDistance=1e30f;
+        Point3F supportPoint{};
+        for (const Point3F& point:points) {
+            const float projected=dot(point,triangle.n);
+            if (projected<supportDistance) {
+                supportDistance=projected;
+                supportPoint=point;
             }
-            if (contacts) contacts->push_back({p, t.n, std::max(d, 0.0f), {}});
+        }
+        const float distance=supportDistance-dot(triangle.a,triangle.n);
+        if (distance<=tol) {
+            updateClosest(distance,{});
+            addContact({supportPoint,triangle.n,0.0f,{}});
+        }
+    }
+    // ConvexFeature::collide also tests the other convex's vertices against
+    // our faces; this catches a small obstacle vertex entering a hull face
+    // between the hull's own vertices.
+    if (hullFaces && !hullFaces->empty()) {
+        for (const auto& triangle : tris)
+            for (const Point3F& point : {triangle.a,triangle.b,triangle.c})
+                testHullFaces(point,true,{});
+        for (const auto& box : boxes)
+            for (int corner=0;corner<8;++corner) {
+                const Point3F point{(corner&1)?box.max.x:box.min.x,
+                                    (corner&2)?box.max.y:box.min.y,
+                                    (corner&4)?box.max.z:box.min.z};
+                testHullFaces(point,true,box.object);
+            }
+    }
+    if (!hullEdgesWorld.empty()) {
+        const float toleranceSquared=tol*tol;
+        for (const auto& triangle:tris) {
+            const Point3F triangleMin{std::min({triangle.a.x,triangle.b.x,triangle.c.x}),
+                                      std::min({triangle.a.y,triangle.b.y,triangle.c.y}),
+                                      std::min({triangle.a.z,triangle.b.z,triangle.c.z})};
+            const Point3F triangleMax{std::max({triangle.a.x,triangle.b.x,triangle.c.x}),
+                                      std::max({triangle.a.y,triangle.b.y,triangle.c.y}),
+                                      std::max({triangle.a.z,triangle.b.z,triangle.c.z})};
+            // An edge can pierce the interior of a triangle without reaching
+            // any triangle edge or bringing either hull endpoint near its
+            // plane. Test the segment/face feature explicitly.
+            const Point3F triangleNormal=triangle.n;
+            const Point3F e0=sub(triangle.b,triangle.a),e1=sub(triangle.c,triangle.a);
+            const float d00=dot(e0,e0),d01=dot(e0,e1),d11=dot(e1,e1);
+            const float denominator=d00*d11-d01*d01;
+            if (std::fabs(denominator)>1e-12f) for (const auto& edge:hullEdgesWorld) {
+                const float da=dot(sub(edge.first,triangle.a),triangleNormal);
+                const float db=dot(sub(edge.second,triangle.a),triangleNormal);
+                if ((da>0.0f&&db>0.0f)||(da<0.0f&&db<0.0f)||std::fabs(da-db)<1e-12f) continue;
+                const Point3F point=add(edge.first,mul(sub(edge.second,edge.first),da/(da-db)));
+                const Point3F offset=sub(point,triangle.a);
+                const float d20=dot(offset,e0),d21=dot(offset,e1);
+                const float v=(d11*d20-d01*d21)/denominator;
+                const float w=(d00*d21-d01*d20)/denominator;
+                if (v < -1e-4f || w < -1e-4f || v+w > 1.0001f) continue;
+                updateClosest(0.0f,{});
+                addContact({point,triangleNormal,0.0f,{}});
+            }
+            const Point3F triEdges[3][2]={{triangle.a,triangle.b},{triangle.b,triangle.c},
+                                          {triangle.c,triangle.a}};
+            if (from&&prev.size()==points.size()) {
+                // A moving hull edge sweeps a quad between the previous and
+                // current poses. Test both triangles of that quad so an
+                // obstacle can intersect its interior even when every
+                // endpoint trajectory misses the obstacle triangle.
+                for (const auto& edge:hullEdgeIndices) {
+                    if (edge.first>=prev.size()||edge.second>=prev.size()) continue;
+                    const Point3F a0=prev[edge.first],b0=prev[edge.second];
+                    const Point3F a1=points[edge.first],b1=points[edge.second];
+                    const Point3F edgeMin{std::min({a0.x,b0.x,a1.x,b1.x}),
+                                          std::min({a0.y,b0.y,a1.y,b1.y}),
+                                          std::min({a0.z,b0.z,a1.z,b1.z})};
+                    const Point3F edgeMax{std::max({a0.x,b0.x,a1.x,b1.x}),
+                                          std::max({a0.y,b0.y,a1.y,b1.y}),
+                                          std::max({a0.z,b0.z,a1.z,b1.z})};
+                    if (edgeMax.x<triangleMin.x-1e-4f||edgeMin.x>triangleMax.x+1e-4f||
+                        edgeMax.y<triangleMin.y-1e-4f||edgeMin.y>triangleMax.y+1e-4f||
+                        edgeMax.z<triangleMin.z-1e-4f||edgeMin.z>triangleMax.z+1e-4f) continue;
+                    const Point3F swept[2][3]={{a0,b0,b1},{a0,b1,a1}};
+                    for (const auto& quadTriangle:swept) {
+                        const Point3F sweptEdges[3][2]={{quadTriangle[0],quadTriangle[1]},
+                            {quadTriangle[1],quadTriangle[2]},{quadTriangle[2],quadTriangle[0]}};
+                        VehicleCollisionMath::SegmentAabbHit hit;
+                        for (const auto& sweptEdge:sweptEdges)
+                            if (VehicleCollisionMath::segmentTriangle(sweptEdge[0],sweptEdge[1],
+                                triangle.a,triangle.b,triangle.c,hit)) {
+                                updateClosest(0.0f,{});
+                                addContact({hit.point,triangle.n,0.0f,{}});
+                            }
+                        for (const auto& triEdge:triEdges)
+                            if (VehicleCollisionMath::segmentTriangle(triEdge[0],triEdge[1],
+                                quadTriangle[0],quadTriangle[1],quadTriangle[2],hit)) {
+                                updateClosest(0.0f,{});
+                                addContact({hit.point,triangle.n,0.0f,{}});
+                            }
+                    }
+                }
+            }
+            for (const auto& hullEdge:hullEdgesWorld) for (const auto& triEdge:triEdges) {
+                if (!VehicleCollisionMath::convexFeatureEdgesNonParallel(hullEdge.first,hullEdge.second,
+                        triEdge[0],triEdge[1])) continue;
+                Point3F onHull{},onTriangle{};
+                const float squared=VehicleCollisionMath::closestPointsOnSegments(hullEdge.first,hullEdge.second,
+                    triEdge[0],triEdge[1],onHull,onTriangle);
+                if (squared>toleranceSquared) continue;
+                float distance=std::sqrt(std::max(0.0f,squared));
+                const Point3F normal=VehicleCollisionMath::convexFeatureSeparationNormal(
+                    sub(onHull,onTriangle),{0,0,1});
+                updateClosest(distance,{});
+                addContact({onHull,normal,distance,{}});
+            }
+        }
+        for (const auto& box:boxes) {
+            Point3F corners[8];
+            for (int corner=0;corner<8;++corner)
+                corners[corner]={(corner&1)?box.max.x:box.min.x,
+                                 (corner&2)?box.max.y:box.min.y,
+                                 (corner&4)?box.max.z:box.min.z};
+            for (const auto& hullEdge:hullEdgesWorld) for (uint32_t first=0;first<8;++first)
+                for (uint32_t axis=0;axis<3;++axis) if (!(first&(1u<<axis))) {
+                    const Point3F& boxA=corners[first];
+                    const Point3F& boxB=corners[first|(1u<<axis)];
+                    if (!VehicleCollisionMath::convexFeatureEdgesNonParallel(hullEdge.first,hullEdge.second,
+                            boxA,boxB)) continue;
+                    Point3F onHull{},onBox{};
+                    const float squared=VehicleCollisionMath::closestPointsOnSegments(hullEdge.first,hullEdge.second,
+                        boxA,boxB,onHull,onBox);
+                    if (squared>toleranceSquared) continue;
+                    const float unsignedDistance=std::sqrt(std::max(0.0f,squared));
+                    const bool insideBox=onHull.x>=box.min.x&&onHull.x<=box.max.x&&
+                        onHull.y>=box.min.y&&onHull.y<=box.max.y&&onHull.z>=box.min.z&&onHull.z<=box.max.z;
+                    const float signedDistance=VehicleCollisionMath::signedEdgeDistance(unsignedDistance,
+                        insideBox||pointInsideHull(onBox));
+                    const Point3F normal=VehicleCollisionMath::convexFeatureSeparationNormal(
+                        sub(onHull,onBox),{0,0,1});
+                    updateClosest(signedDistance,box.object);
+                    addContact({onHull,normal,unsignedDistance,box.object});
+                }
         }
     }
     // The other way round: a shape's box corners inside the hull's bounds
@@ -354,7 +745,7 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
         llo = {objMin[0] * scale[0], objMin[1] * scale[1], objMin[2] * scale[2]};
         lhi = {objMax[0] * scale[0], objMax[1] * scale[1], objMax[2] * scale[2]};
     }
-    if (llo.x <= lhi.x)
+    if ((!hullFaces || hullFaces->empty()) && llo.x <= lhi.x)
         for (const auto& b : boxes)
             for (int c = 0; c < 8; ++c) {
                 const Point3F w{(c & 1) ? b.max.x : b.min.x, (c & 2) ? b.max.y : b.min.y, (c & 4) ? b.max.z : b.min.z};
@@ -366,20 +757,17 @@ float VehicleObject::collide(const Matrix& mat, float tol, std::vector<Contact>*
                 int face = 0;
                 for (int k = 1; k < 6; ++k) if (gaps[k] > gaps[face]) face = k;
                 const float d = gaps[face];
-                if (d >= tol) continue;
+                if (d > tol) continue;
                 bool over = true;
                 for (int k = 0; k < 6 && over; ++k) if (k / 2 != face / 2 && gaps[k] > tol) over = false;
                 if (!over) continue;
-                const float value = std::max(d, -MaxPenetration);
-                if (value < closest) {
-                    closest = value;
-                    if (closestObject) *closestObject = b.object;
-                }
+                const float value=std::max(d,-tol);
+                updateClosest(value,b.object);
                 if (contacts) {
                     const Point3F& n = faceNormals[face];
                     const Point3F nw{mat[0] * n.x + mat[1] * n.y + mat[2] * n.z, mat[4] * n.x + mat[5] * n.y + mat[6] * n.z,
                                      mat[8] * n.x + mat[9] * n.y + mat[10] * n.z};
-                    contacts->push_back({w, mul(nw, -1.0f), std::max(d, 0.0f), b.object});
+                    addContact({w, mul(nw, -1.0f), std::max(d, 0.0f), b.object});
                 }
             }
     return closest;
@@ -390,9 +778,14 @@ void VehicleObject::processMove(const ClientMoveIn* m) {
     ShapeBase::processMove(m);
     if (!frozen) {
         updateMove(m);
-        rigid.clearForces();
-        updateForces();
-        updatePos(TickSec);
+        const int integration=std::clamp((int)std::lround(data("integration",1.0f)),1,64);
+        physicsStep=TickSec/(float)integration;
+        for (int step=0;step<integration;++step) {
+            rigid.clearForces();
+            updateForces();
+            updatePos(physicsStep);
+        }
+        physicsStep=TickSec;
         setPosition(rigid.state.linPosition, rigid.state.angPosition);
         setMaskBits(PositionMask);
         updateContainer();
@@ -464,18 +857,18 @@ bool VehicleObject::advanceToCollision(float time) {
     Rigid::State ns = rigid.state;
     Matrix mat = rigid.state.getTransform();
     std::string closestObject;
-    float dist = collide(mat, CollisionTol, nullptr, nullptr, &closestObject);
+    const float collisionTol=collisionTolerance();
+    float dist = collide(mat, collisionTol, nullptr, nullptr, &closestObject);
     std::vector<Contact> info;
     const float mt = time / 2.0f;
     dt = mt;
     bool collided = false, displaced = false;
     bool success = true;
     const Point3F origVelocityStart = rigid.state.linVelocity;
-    Point3F origVelocity = origVelocityStart;
     do {
         const float prevDist = dist;
         info.clear();
-        if (dist < CollisionTol) {
+        if (dist < collisionTol) {
             // Try to displace the object by the amount we're trying to move
             if (auto* player = closestObject.empty() ? nullptr : EngineObjects::get<PlayerObject>(closestObject)) {
                 const float objMass = player->mass();
@@ -494,16 +887,17 @@ bool VehicleObject::advanceToCollision(float time) {
                 player->setMomentum(objNewMom);
                 if (player->displaceObject(mul(objNewVel, 1.1f * mt))) {
                     // Determine the speed at which we will damage this object
-                    const float speed = len(sub(mul(objOldMom, 1.0f / objMass), mul(objNewMom, 1.0f / objMass)));
-                    if (std::none_of(struck.begin(), struck.end(), [&](const Struck& s) { return s.object == closestObject; }))
-                        struck.push_back({closestObject, speed, true});
+                    const Point3F relativeVelocity=sub(mul(objOldMom,1.0f/objMass),
+                                                       mul(objNewMom,1.0f/objMass));
+                    const float speed=len(relativeVelocity);
+                    queueCollisionNotification(closestObject,speed,true);
                     dist = 1e7f;
                     closestObject.clear();
                     displaced = true;
                     continue;
                 }
             }
-            collide(mat, CollisionTol * 1.25f, &info);
+            collide(mat, collisionTol * 1.25f, &info);
             collided |= resolveCollision(ns, info);
             resolveContacts(ns, info, dt);
             if (collided) {
@@ -515,7 +909,7 @@ bool VehicleObject::advanceToCollision(float time) {
         const Matrix before = mat;
         mat = ns.getTransform();
         closestObject.clear();
-        dist = collide(mat, CollisionTol, nullptr, &before, &closestObject);
+        dist = collide(mat, collisionTol, nullptr, &before, &closestObject);
         if (dist <= IntersectionTol && dist <= prevDist) {
             if ((dt *= 0.25f) < 0.0001f) {
                 // Make sure we check the collision damage...
@@ -537,14 +931,13 @@ bool VehicleObject::advanceToCollision(float time) {
     } while (ct < time);
 
     if (collided || displaced) {
-        const float collVel = len(sub(origVelocity, rigid.state.linVelocity));
-        if (origVelocity.x != 0 || origVelocity.y != 0 || origVelocity.z != 0)
-            origVelocity = normalize(origVelocity);
-        else
-            origVelocity = {0, 0, 1};
+        const Point3F impactVelocity=sub(rigid.state.linVelocity,origVelocityStart);
+        const float collVel=len(impactVelocity);
         if (collVel > data("minImpactSpeed", 25.0f)) {
-            const Point3F vec = mul(origVelocity, collVel);
-            callDataBlock("onImpact", {"0", vec3(vec), f32(len(vec))});
+            const float incomingSpeed=len(origVelocityStart);
+            const Point3F incomingDirection=incomingSpeed>0.0f
+                ? mul(origVelocityStart,1.0f/incomingSpeed) : Point3F{0,0,1};
+            callDataBlock("onImpact", {"0", vec3(mul(incomingDirection,collVel)), f32(collVel)});
         }
         damageQueuedObjects(collVel);
         const Point3F up = column(rigid.state.getTransform(), 2);
@@ -577,7 +970,8 @@ void VehicleObject::damageQueuedObjects(float collisionVel) {
     std::vector<Struck> list;
     list.swap(struck);
     for (const auto& s : list) {
-        callDataBlock("onCollision", {EngineObjects::get<ShapeBase>(s.object) ? EngineObjects::get<ShapeBase>(s.object)->handle() : ""});
+        if (auto* collisionObject=EngineObjects::get<ShapeBase>(s.object))
+            callDataBlock("onCollision",{collisionObject->handle()});
         if (!EngineObjects::get<ShapeBase>(key)) return;
         auto* other = EngineObjects::get<ShapeBase>(s.object);
         if (!other) continue;
@@ -587,26 +981,46 @@ void VehicleObject::damageQueuedObjects(float collisionVel) {
         else if (s.data > threshold)
             other->callDataBlock("damageObject", {self, position, f32((s.data - threshold) * multiplier), damageType});
         if ((other = EngineObjects::get<ShapeBase>(s.object)) && EngineObjects::get<ShapeBase>(key))
-            other->callDataBlock("onCollision", {self});
+            other->callDataBlock("onCollision",{self});
         if (!EngineObjects::get<ShapeBase>(key)) return;
     }
+}
+
+void VehicleObject::queueCollisionNotification(const std::string& object,float data,bool useData) {
+    constexpr uint64_t CollisionTimeoutMs=250;
+    const double simTime=SimState::simTime();
+    const uint64_t nowMs=simTime>0.0?(uint64_t)(simTime*1000.0):0;
+    auto it=collisionTimeouts.find(object);
+    if (!VehiclePhysics::collisionNotificationDue(it!=collisionTimeouts.end(),
+            it==collisionTimeouts.end()?0:it->second.expiresAtMs,nowMs)) return;
+
+    const Struck record=it==collisionTimeouts.end()?Struck{object,data,useData}:it->second.struck;
+    for (auto timeout=collisionTimeouts.begin();timeout!=collisionTimeouts.end();) {
+        if (timeout->first!=object&&timeout->second.expiresAtMs<nowMs)
+            timeout=collisionTimeouts.erase(timeout);
+        else
+            ++timeout;
+    }
+    collisionTimeouts[object]={nowMs+CollisionTimeoutMs,record};
+    struck.push_back(record);
 }
 
 bool VehicleObject::resolveCollision(Rigid::State& ns, const std::vector<Contact>& contacts) {
     // Apply impulses to resolve collision
     bool collided = false, colliding;
+    const float collisionTol=collisionTolerance();
+    const float contactTol=contactTolerance();
     do {
         colliding = false;
         for (const auto& c : contacts) {
-            if (c.distance >= CollisionTol) continue;
-            const Point3F v = ns.getVelocity(sub(c.point, ns.linPosition));
-            if (dot(v, c.normal) < -ContactTol) {
+            if (c.distance >= collisionTol) continue;
+            const Point3F v = ns.getVelocity(rigid.offsetFromCenterOfMass(ns,c.point));
+            if (dot(v, c.normal) < -contactTol) {
                 rigid.resolveCollision(ns, c.point, c.normal);
                 colliding = collided = true;
                 // Track collisions (shapes only: a VehicleBlocker is not one)
-                if (!c.object.empty() && EngineObjects::get<ShapeBase>(c.object) &&
-                    std::none_of(struck.begin(), struck.end(), [&](const Struck& s) { return s.object == c.object; }))
-                    struck.push_back({c.object, 0, false});
+                if (!c.object.empty() && EngineObjects::get<ShapeBase>(c.object))
+                    queueCollisionNotification(c.object,0,false);
             }
         }
     } while (colliding);
@@ -616,21 +1030,27 @@ bool VehicleObject::resolveCollision(Rigid::State& ns, const std::vector<Contact
 void VehicleObject::resolveContacts(Rigid::State& ns, const std::vector<Contact>& contacts, float dt) {
     // Apply impulse to resolve contacts
     Point3F p{0, 0, 0}, l{0, 0, 0};
+    const float collisionTol=collisionTolerance();
+    const float contactTol=contactTolerance();
     for (const auto& c : contacts) {
-        if (c.distance >= CollisionTol) continue;
-        const Point3F r = sub(c.point, ns.linPosition);
+        if (c.distance >= collisionTol) continue;
+        const Point3F r=rigid.offsetFromCenterOfMass(ns,c.point);
         const Point3F v = ns.getVelocity(r);
         const float vn = dot(v, c.normal);
-        if (vn > -ContactTol) {
-            // Penetration force (the zero impulse is the rigid's current state's)
-            const float zi = rigid.getZeroImpulse(rigid.state, r, c.normal);
-            const float d = (CollisionTol - c.distance) / CollisionTol;
-            const float s = (d * d) * zi * SpringForce - vn * SpringDamping;
-            Point3F f = mul(c.normal, s * dt);
-            // Frictional force
+        if (vn > -contactTol) {
+            // The zero impulse uses the current rigid state, as in
+            // Vehicle::resolveContacts; the force accumulates on the trial ns.
+            const float zi=rigid.getZeroImpulse(rigid.state,r,c.normal);
+            const float s=VehiclePhysics::vehicleContactNormalMagnitude(
+                collisionTol,c.distance,zi,vn);
+            Point3F f=mul(c.normal,s*dt);
+            // Retail friction is capped by the spring/damping magnitude.
             const Point3F uv = sub(v, mul(c.normal, vn));
             const float ul = len(uv);
-            if (s > 0 && ul) f = sub(f, mul(uv, s * rigid.friction * dt / ul));
+            if (s>0.0f&&ul>0.0f) {
+                const float friction=s*rigid.friction;
+                f=sub(f,mul(uv,friction*dt/ul));
+            }
             p = add(p, f);
             l = add(l, cross(r, f));
         }
@@ -736,13 +1156,14 @@ void HoverVehicleObject::updateForces() {
     const float dragForce = std::max(data("dragForce", 0), 0.01f);
     const float maxThrustSpeed = (mainThrust + strafeForce) / dragForce;
     const float stabLenMin = data("stabLenMin", 0.5f), stabLenMax = data("stabLenMax", 2.0f);
-    const float velRatio = (maxThrustSpeed - std::min(len(rigid.state.linVelocity), maxThrustSpeed)) / maxThrustSpeed;
+    const float velRatio=VehiclePhysics::hoverStabilizerVelocityRatio(
+        maxThrustSpeed,len(rigid.state.linVelocity));
     const float baseStabLen = stabLenMin + (stabLenMax - stabLenMin) * (1.0f - velRatio);
     const Point3F stabExtend = mulV(currTransform, {0, 0, -baseStabLen});
 
-    // The stabilizers at the box's front and back (min.x twice, as shipped).
-    const Point3F osPoints[2] = {{(objMin[0] + objMin[0]) * 0.5f, objMax[1], (objMin[2] + objMax[2]) * 0.5f},
-                                 {(objMin[0] + objMin[0]) * 0.5f, objMin[1], (objMin[2] + objMax[2]) * 0.5f}};
+    // V12's two stabilizers both use mObjBox.min.x.
+    const auto osPoints=VehiclePhysics::hoverStabilizerPoints(
+        {objMin[0],objMin[1],objMin[2]},{objMax[0],objMax[1],objMax[2]});
     Point3F wsPoints[2];
     for (int i = 0; i < 2; ++i) wsPoints[i] = mulP(currTransform, osPoints[i]);
 
@@ -817,11 +1238,11 @@ void HoverVehicleObject::updateForces() {
     torque = sub(torque, mul(normalize(cross(y, z)), steering[1] * data("pitchForce", 2.5f)));
     // Apply drag
     Point3F vDrag = rigid.state.linVelocity;
-    const float vertFactor = std::clamp(data("vertFactor", 0.25f), 0.0f, 1.0f);
+    const float vertFactor=data("vertFactor",0.25f);
     vDrag = floating ? Point3F{vDrag.x * 0.25f, vDrag.y * 0.25f, vDrag.z * vertFactor}
                      : Point3F{vDrag.x, vDrag.y, vDrag.z * vertFactor};
     force = sub(force, mul(vDrag, dragForce));
-    force = add(force, floating ? mul(thrustForce, std::clamp(data("floatingThrustFactor", 0.15f), 0.0f, 1.0f))
+    force = add(force, floating ? mul(thrustForce, data("floatingThrustFactor",0.15f))
                                 : thrustForce);
     // Physical zone force, container buoyancy & drag
     force = add(force, appliedForce);
@@ -843,7 +1264,7 @@ uint32_t HoverVehicleObject::packUpdate(GameConnection& connection, uint32_t mas
 
 void FlyingVehicleObject::updateMove(const ClientMoveIn* m) {
     VehicleObject::updateMove(m);
-    if (!m) steering[0] = steering[1] = 0;
+    if (!m||m->nullMove) steering[0] = steering[1] = 0;
     if (len(rigid.state.linVelocity) < data("maxAutoSpeed", 0)) {
         const float damping = data("autoInputDamping", 1);
         steering[0] *= damping;
@@ -879,6 +1300,7 @@ float FlyingVehicleObject::getHeight() {
     const float r = 10 + height;
     const Point3F sp{transform[3], transform[7], transform[11]};
     RayInfo collision;
+    // FlyingVehicle::getHeight casts with mask -1, not its movement mask.
     if (!castRay(sp, {sp.x, sp.y, sp.z - r}, 0xFFFFFFFFu, collision, collisionExempt())) collision.t = 1;
     return (r * collision.t - height) / 10;
 }
@@ -944,8 +1366,8 @@ void FlyingVehicleObject::updateForces() {
     force = add(force, appliedForce);
     force = sub(force, {0, 0, buoyancy * VehicleGravity * gravityMod});
     force = sub(force, mul(rigid.state.linVelocity, drag));
-    rigid.state.force = mul(force, oneOverMass);
-    rigid.state.torque = mul(torque, oneOverMass);
+    rigid.state.force = mul(force,oneOverMass);
+    rigid.state.torque = mul(torque,oneOverMass);
 }
 
 void FlyingVehicleObject::useCreateHeight(bool on) {
@@ -974,8 +1396,12 @@ namespace {
 const std::vector<WheeledVehicleObject::WheelData>* shapeWheels(const std::string& shapeFile, float tireRadius) {
     static std::unordered_map<std::string, std::vector<WheeledVehicleObject::WheelData>> cache;
     if (shapeFile.empty() || !Engine::instance().filesys) return nullptr;
+    if (!std::isfinite(tireRadius) || tireRadius < 0.0f) tireRadius = 0.6f;
     std::string key = shapeFile;
     for (char& ch : key) ch = (char)std::tolower((unsigned char)ch);
+    // safePos includes tireRadius, so sharing wheel metadata by DTS path alone
+    // gives later datablocks the radius from whichever one loaded first.
+    key += ':' + std::to_string(std::bit_cast<uint32_t>(tireRadius));
     auto it = cache.find(key);
     if (it == cache.end()) {
         std::vector<WheeledVehicleObject::WheelData> wheels;
@@ -999,6 +1425,7 @@ const std::vector<WheeledVehicleObject::WheelData>* shapeWheels(const std::strin
                 const int seq = find("spring" + std::to_string(i), false);
                 if (node == -1 || seq == -1) continue;
                 WheeledVehicleObject::WheelData w;
+                w.shapeIndex = i;
                 w.spring = nodePos(dtsSequencePose(shape, seq, 0)[node]);
                 w.pos = nodePos(dtsSequencePose(shape, seq, 1)[node]);
                 w.safePos = {w.pos.x, w.pos.y, w.pos.z + tireRadius};
@@ -1032,6 +1459,122 @@ constexpr uint32_t WheelCollisionMask = TerrainObjectType | InteriorObjectType |
 constexpr float WheeledGravity = -20;     // sWheeledVehicleGravity
 constexpr float BreakZeroEpsilon = 0.02f; // sBreakZeroEpsilon (m/s)
 } // namespace
+
+const std::vector<WheeledVehicleObject::WheelData>* wheeledVehicleWheelData(
+    const std::string& shapeFile, float tireRadius) {
+    return shapeWheels(shapeFile, tireRadius);
+}
+
+bool sampleWheeledWheelSupport(const TorqueMath::Matrix& vehicleTransform,
+                               const WheeledVehicleObject::WheelData& wheel,
+                               float tireRadius, float& extension,
+                               Point3F& surfacePos, Point3F& surfaceNormal,
+                               const std::vector<ScriptObject*>& exempt) {
+    extension = 1.0f;
+    if (!std::isfinite(tireRadius) || tireRadius < 0.0f) tireRadius = 0.6f;
+    const Point3F sp = mulP(vehicleTransform, wheel.pos);
+    const Point3F spring = mulV(vehicleTransform, wheel.spring);
+    const Point3F hp = sub(sp, spring);
+    const std::array<Point3F, 8> corners = VehicleWheelSweep::tireBoxCorners(
+        hp, normalize(column(vehicleTransform, 0)), normalize(column(vehicleTransform, 1)),
+        normalize(column(vehicleTransform, 2)), std::max(0.0f, tireRadius));
+    const Point3F motion = mul(spring, 2.0f);
+    Point3F lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+    for (const Point3F& corner : corners) {
+        const Point3F end = add(corner, motion);
+        lo = {std::min(lo.x, std::min(corner.x, end.x)),
+              std::min(lo.y, std::min(corner.y, end.y)),
+              std::min(lo.z, std::min(corner.z, end.z))};
+        hi = {std::max(hi.x, std::max(corner.x, end.x)),
+              std::max(hi.y, std::max(corner.y, end.y)),
+              std::max(hi.z, std::max(corner.z, end.z))};
+    }
+    constexpr float padding = 0.01f;
+    lo = sub(lo, {padding, padding, padding});
+    hi = add(hi, {padding, padding, padding});
+    std::vector<PlayerPrediction::Triangle> geometry;
+    ServerContainer::gatherGeometry(lo, hi, true, true, geometry);
+    ForceFields::gather(nullptr, lo, hi, geometry);
+    std::vector<VehicleWheelSweep::Triangle> triangles;
+    triangles.reserve(geometry.size() + 48);
+    for (const auto& triangle : geometry)
+        triangles.push_back({triangle.a, triangle.b, triangle.c});
+    auto addBox = [&](const Point3F& boxMin, const Point3F& boxMax) {
+        Point3F boxCorners[8];
+        for (int corner = 0; corner < 8; ++corner)
+            boxCorners[corner] = {(corner & 1) ? boxMax.x : boxMin.x,
+                                  (corner & 2) ? boxMax.y : boxMin.y,
+                                  (corner & 4) ? boxMax.z : boxMin.z};
+        static constexpr uint8_t faces[12][3] = {{0,2,3},{0,3,1},{4,5,7},{4,7,6},
+            {0,1,5},{0,5,4},{2,6,7},{2,7,3},{0,4,6},{0,6,2},{1,3,7},{1,7,5}};
+        for (const auto& face : faces)
+            triangles.push_back({boxCorners[face[0]], boxCorners[face[1]], boxCorners[face[2]]});
+    };
+    constexpr uint32_t dynamicWheelMask = WheelCollisionMask &
+        ~(TerrainObjectType | InteriorObjectType | ForceFieldObjectType);
+    for (ScriptObject* object : SimContainer::findObjects(lo, hi, dynamicWheelMask)) {
+        if (!object || !object->engine ||
+            std::find(exempt.begin(), exempt.end(), object) != exempt.end()) continue;
+        Point3F boxMin{}, boxMax{};
+        if (auto* shape = dynamic_cast<ShapeBase*>(object->engine.get());
+            shape && !dynamic_cast<PlayerObject*>(shape) && Engine::instance().filesys) {
+            auto addShapeHull = [&](const ShapeCollisionHull& hull) {
+                if (hull.vertices.empty() || hull.faces.empty()) return false;
+                std::vector<Point3F> vertices;
+                vertices.reserve(hull.vertices.size());
+                Matrix hullTransform = shape->transform;
+                MatrixF pose;
+                if (hull.nodeIndex >= 0 && hull.rawVertices.size() == hull.vertices.size() &&
+                    shapeCollisionNodePose(*shape, hull.nodeIndex, pose)) {
+                    hullTransform = VehicleCollisionMath::scaleTransformColumns(
+                        TorqueMath::mul(hullTransform, ShapeNodeTransform::toTorque(pose)), shape->scale);
+                    for (const Point3F& vertex : hull.rawVertices)
+                        vertices.push_back(mulP(hullTransform, vertex));
+                } else {
+                    for (const Point3F& vertex : hull.vertices)
+                        vertices.push_back(mulP(shape->transform,
+                            {vertex.x * shape->scale[0], vertex.y * shape->scale[1],
+                             vertex.z * shape->scale[2]}));
+                }
+                bool added = false;
+                for (const auto& face : hull.faces) {
+                    if (face[0] >= vertices.size() || face[1] >= vertices.size() ||
+                        face[2] >= vertices.size()) continue;
+                    triangles.push_back({vertices[face[0]], vertices[face[1]], vertices[face[2]]});
+                    added = true;
+                }
+                return added;
+            };
+            bool hasHull = false;
+            if (const ShapeCollisionHullData* hull = shapeCollisionData(shapeFileOf(*shape))) {
+                hasHull |= addShapeHull(*hull);
+                for (const ShapeCollisionHull& detail : hull->additional)
+                    hasHull |= addShapeHull(detail);
+            }
+            if (hasHull) continue;
+            float boundsMin[3], boundsMax[3];
+            if (!shape->collisionBox(boundsMin, boundsMax)) continue;
+            boxMin = {boundsMin[0], boundsMin[1], boundsMin[2]};
+            boxMax = {boundsMax[0], boundsMax[1], boundsMax[2]};
+            addBox(boxMin, boxMax);
+        } else if (SimContainer::worldBox(object, boxMin, boxMax)) {
+            addBox(boxMin, boxMax);
+        }
+    }
+    VehicleWheelSweep::SweepHit hit;
+    if (VehicleWheelSweep::sweepBoxTriangles(corners, motion, triangles, padding, hit)) {
+        extension = hit.t > 0.5f ? (hit.t - 0.5f) * 2.0f : 0.0f;
+        surfacePos = add(sp, mul(spring, extension));
+        surfaceNormal = hit.normal;
+        return true;
+    }
+    RayInfo ray;
+    if (!castRay(mulP(vehicleTransform, wheel.safePos), sp, WheelCollisionMask, ray, exempt)) return false;
+    extension = 0.0f;
+    surfacePos = ray.point;
+    surfaceNormal = ray.normal;
+    return true;
+}
 
 // WheeledVehicle::onNewDataBlock: the springs at their datablock rate.
 void WheeledVehicleObject::readFields() {
@@ -1067,12 +1610,10 @@ void WheeledVehicleObject::updateMove(const ClientMoveIn* m) {
     } else if ((throttle > 0 && wvel < 0) || (throttle < 0 && wvel > 0)) {
         braking = true;
     }
-    updateWheels();
-    if (wheelContact) steering[1] = 0;
 }
 
-// WheeledVehicle::updateWheels. APPROXIMATION: the tire box's sweep along
-// the spring is a ray through the bottom of the tire.
+// WheeledVehicle::updateWheels: sample the tire cross-section while sweeping
+// along the spring, and keep the earliest support hit.
 void WheeledVehicleObject::updateWheels() {
     wheelContact = false;
     const Matrix currMatrix = rigid.state.getTransform();
@@ -1080,56 +1621,40 @@ void WheeledVehicleObject::updateWheels() {
     for (size_t i = 0; wheelData && i < wheelData->size(); ++i) {
         const WheelData& wd = (*wheelData)[i];
         Wheel& w = wheels[i];
-        w.extension = 1;
-        const Point3F sp = mulP(currMatrix, wd.pos), vec = mulV(currMatrix, wd.spring);
-        const Point3F hp = sub(sp, mul(vec, w.extension)), ep = add(sp, mul(vec, w.extension));
-        RayInfo info;
-        if (castRay(hp, ep, WheelCollisionMask, info, exempt)) {
-            w.extension = info.t > 0.5f ? w.extension * (info.t - 0.5f) * 2.0f : 0;
+        w.contact=false;
+        if (sampleWheeledWheelSupport(currMatrix,wd,data("tireRadius",0.6f),
+                                      w.extension,w.surfacePos,w.surfaceNormal,exempt)) {
             w.contact = true;
-            w.surfacePos = add(sp, mul(vec, w.extension));
-            w.surfaceNormal = info.normal;
             wheelContact = true;
-        } else {
-            // Make sure that we haven't sunk into the ground...
-            if (castRay(mulP(currMatrix, wd.safePos), sp, WheelCollisionMask, info, exempt)) {
-                w.extension = 0;
-                w.surfaceNormal = info.normal;
-                w.surfacePos = info.point;
-                w.contact = true;
-                wheelContact = true;
-            } else {
-                w.contact = false;
-            }
         }
     }
 }
 
 void WheeledVehicleObject::updateForces() {
-    const float dt = TickSec;
+    updateWheels();
+    if (wheelContact) steering[1]=0;
+    const float dt=physicsStep;
     const Matrix currMatrix = rigid.state.getTransform();
     const size_t count = wheelData ? wheelData->size() : 0;
     const float tireRadius = data("tireRadius", 0.6f);
-    const float oneOverSprungMass = 1 / (mass * 0.8f);
     const float maxAvel = data("maxWheelSpeed", 40) / tireRadius;
     const float aMomentum = count ? mass / count : mass;
     rigid.state.force = {0, 0, 0};
     rigid.state.torque = {0, 0, 0};
     // Drag
-    rigid.state.force = sub(rigid.state.force, mul(rigid.state.linVelocity, data("minDrag", 0) * oneOverMass));
-    rigid.state.torque = sub(rigid.state.torque, mul(rigid.state.angMomentum, data("antiRockForce", 0) * oneOverMass));
+    rigid.state.force = sub(rigid.state.force,
+        mul(rigid.state.linVelocity, data("minDrag", 0)*oneOverMass));
+    rigid.state.torque = sub(rigid.state.torque,
+        mul(rigid.state.angMomentum, data("antiRockForce", 0)*oneOverMass));
     // Body & Steering Vectors
     const Point3F bx = column(currMatrix, 0), by = column(currMatrix, 1), bz = column(currMatrix, 2);
     const Point3F worldY = by;
     const float quadraticSteering = -(steering[0] * std::fabs(steering[0]));
     const float sinSteering = std::sin(quadraticSteering), cosSteering = std::cos(quadraticSteering);
     // Center of mass in world space (the origin: massCenter is zero)
-    const Point3F massCenter = mulP(currMatrix, {0, 0, 0});
+    const Point3F massCenter=rigid.worldCenterOfMass(rigid.state);
     Point3F wheelForce[MaxWheels];
-    // Vertical load for friction ("a hack", TimG)
-    uint32_t contactCount = 0;
-    for (size_t j = 0; j < count; ++j) if (wheels[j].contact) ++contactCount;
-    const float verticalLoad = contactCount ? data("staticLoadScale", 1) * (mass * -WheeledGravity) / contactCount : 0;
+    Point3F wheelTorque[MaxWheels];
     // Engine and break torque
     float engineTorque, breakTorque, maxBreakVel;
     if (braking) {
@@ -1149,8 +1674,12 @@ void WheeledVehicleObject::updateForces() {
     }
     Point3F force{0, 0, WheeledGravity};
     // Jet Force
-    if (jetting) force = add(force, mul(worldY, data("jetForce", 500) * oneOverMass));
+    if (jetting) force = add(force, mul(worldY, data("jetForce", 500)*oneOverMass));
     const float friction = data("tireFriction", 0.3f);
+    const size_t contactCount=(size_t)std::count_if(wheels,wheels+count,
+        [](const Wheel& wheel) { return wheel.contact; });
+    const float staticLoad=VehiclePhysics::wheeledStaticLoad(
+        mass,WheeledGravity,data("staticLoadScale",1.0f),contactCount);
     const float lateralForce = data("tireLateralForce", 1000), lateralDamping = data("tireLateralDamping", 100),
                 lateralRelaxation = data("tireLateralRelaxation", 1);
     const float longForce = data("tireLongitudinalForce", 1000), longDamping = data("tireLongitudinalDamping", 100),
@@ -1160,6 +1689,7 @@ void WheeledVehicleObject::updateForces() {
         const WheelData& wheelData_ = (*wheelData)[j];
         Point3F& forceVector = wheelForce[j];
         forceVector = {0, 0, 0};
+        wheelTorque[j] = {0, 0, 0};
         if (wheel.contact) {
             const Point3F pos = mulP(currMatrix, wheelData_.pos);
             const Point3F localVel = rigid.state.getVelocity(sub(pos, massCenter));
@@ -1173,7 +1703,12 @@ void WheeledVehicleObject::updateForces() {
                 if (opposite.contact) antiSway = (opposite.extension - wheel.extension) * data("antiSwayForce", 1);
                 if (antiSway < 0) antiSway = 0;
             }
-            forceVector = add(forceVector, mul(bz, (spring + damping + antiSway) * oneOverSprungMass));
+            const float suspensionLoad=spring+damping+antiSway;
+            const float verticalLoad=staticLoad;
+            const Point3F suspensionForce=mul(bz,
+                suspensionLoad*VehiclePhysics::wheeledSuspensionForceScale()*oneOverMass);
+            forceVector = add(forceVector, suspensionForce);
+            wheelTorque[j]=cross(sub(pos,massCenter),suspensionForce);
             // Tire direction vectors perpendicular to surface normal
             Point3F wheelXVec = bx;
             if (wheelData_.steering == WheelData::Forward)
@@ -1193,24 +1728,18 @@ void WheeledVehicleObject::updateForces() {
             const float ddx = xVelocity - lateralRelaxation * std::fabs(wheel.avel) * wheel.Dx;
             wheel.Dx += ddx * dt;
             float Fx = -(lateralForce * wheel.Dx + lateralDamping * ddx);
-            // Reduce forces based on friction limit
-            const float Fz = verticalLoad;
-            const float sN = wheel.surfaceNormal.z;
-            if (sN > 0) {
-                const float muS = Fz * friction * sN, muS2 = muS * muS;
-                const float Fn = (Fz * Fz) * muS2, Ff = (Fx * Fx + Fy * Fy) * muS2;
-                if (Ff > Fn) {
-                    const float K = std::sqrt(Fn / Ff);
-                    Fy *= K;
-                    Fx *= K;
-                    wheel.Dy *= K;
-                    wheel.Dx *= K;
-                }
-            } else {
-                Fy = Fx = 0;
+            // Retail T2's tire-force cap uses its squared muS calculation.
+            const float forceScale=VehicleWheelSweep::frictionScale(
+                Fy,Fx,verticalLoad,friction,wheel.surfaceNormal.z);
+            if (forceScale<1.0f) {
+                Fy*=forceScale;
+                Fx*=forceScale;
+                wheel.Dy*=forceScale;
+                wheel.Dx*=forceScale;
             }
-            // Apply forces to wheel ground contact point
-            forceVector = add(forceVector, add(mul(tireX, Fx * oneOverMass), mul(tireY, Fy * oneOverMass)));
+            const Point3F tireForce=mul(add(mul(tireX,Fx),mul(tireY,Fy)),oneOverMass);
+            forceVector = add(forceVector,tireForce);
+            wheelTorque[j]=add(wheelTorque[j],cross(sub(pos,massCenter),tireForce));
             // Wheel angular acceleration from engine torque and tire deformation force
             wheel.torqueScale = std::fabs(wheel.avel) > maxAvel ? 0 : 1 - std::fabs(wheel.avel) / maxAvel;
             wheel.avel += (((wheel.torqueScale * engineTorque) - Fy * tireRadius) / aMomentum) * dt;
@@ -1226,8 +1755,7 @@ void WheeledVehicleObject::updateForces() {
     // Sum up the torques and forces
     Point3F torque{0, 0, 0};
     for (size_t j = 0; j < count; ++j) {
-        const Point3F r = sub(mulP(currMatrix, (*wheelData)[j].pos), massCenter);
-        torque = add(torque, cross(r, wheelForce[j]));
+        torque = add(torque, wheelTorque[j]);
         force = add(force, wheelForce[j]);
     }
     // Container buoyancy & drag
@@ -1294,6 +1822,7 @@ void registerVehicleNatives(TorqueScript& ts) {
         std::sscanf(args[1].toString().c_str(), "%f %f %f", &pos.x, &pos.y, &pos.z);
         std::sscanf(args[2].toString().c_str(), "%f %f %f", &vec.x, &vec.y, &vec.z);
         v->applyImpulse(pos, vec);
+        v->setControlDirty();
         return VMValue(1);
     });
     ts.registerNative("FlyingVehicle::useCreateHeight", [](const Args& args) -> VMValue {

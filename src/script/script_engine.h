@@ -72,6 +72,8 @@ struct ScriptObjectState {
     float barrelPitch = 0.0f;
     float barrelYaw = 0.0f;
     float shieldLevel = 0.0f;
+    Point3F shieldNormal{0,0,1};
+    uint32_t shieldRevision = 0;
     bool hasHeadAngles = false;
     bool hasTurretAim = false;
     bool hasShield = false;
@@ -407,13 +409,17 @@ public:
     bool deleteScriptObject(const std::string& name);
 
     void setMissionObjects(std::vector<ScriptMissionObject> objects, bool worldBacked = false);
+    int addMissionObjectRecord(ScriptMissionObject object);
+    bool removeMissionObjectRecord(const std::string& name);
     bool missionObjectsWorldBacked() const { return missionObjectsWorldBacked_; }
     void clearMissionObjects();
     void cancelMissionEvents();
     void dispatchMissionObjectRemovalCallbacks();
     const std::vector<ScriptMissionObject>& missionObjects() const { return missionObjects_; }
+    std::vector<ScriptMissionObject>& missionObjects() { return missionObjects_; }
     std::vector<std::string> missionDeletionOrder(const std::string& name) const;
     void removeMissionObjects(const std::vector<std::string>& names);
+    void processNetworkObjects();
 
     // Global object registry (Sim::gIdDictionary), keyed by objectKey: the
     // object's id. Names live in the name dictionary.

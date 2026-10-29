@@ -48,6 +48,8 @@ struct ClientMoveIn {
     // An AIConnection's move is never clamped: its floats reach the control
     // object as they are (the packed fields above are for packing it).
     bool exact = false;
+    // Internal Move::NullMove marker; never serialized in the wire Move.
+    bool nullMove = false;
     float fx = 0, fy = 0, fz = 0, fyaw = 0, fpitch = 0, froll = 0;
 };
 
@@ -74,6 +76,7 @@ public:
     std::function<void(const std::vector<uint8_t>&)> deliver;
 
     void postEvent(std::shared_ptr<NetEventOut> event);
+    size_t orderedEventCount() const { return orderedQueue.size(); }
     // sendRemoteCommand: tags among argv get their NetStringEvent first.
     void sendRemoteCommand(const std::vector<std::string>& argv);
     void setMissionCRC(uint32_t crc);
@@ -109,6 +112,7 @@ public:
     bool setControlCameraFov(float fov);
     bool getControlCameraFov(float& fov) const;
     void setControlObjectDirty() { ++controlObjectModifyKey; }
+    uint32_t controlObjectRevision() const { return controlObjectModifyKey; }
     int ghostIndex(const std::string& object) const;
     bool isGhosting() const { return ghosting; }
 

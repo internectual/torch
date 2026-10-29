@@ -587,7 +587,21 @@ int main() {
     assert(decodedEvents.size() == 2);
     assert(decodedEvents[0].classId == 7);
     assert(decodedEvents[1].classId == 9);
+    assert(serverStrings.get(1) && *serverStrings.get(1) == "setPlayerTeam");
     assert(decodedEvents[1].message == "setPlayerTeam 0");
+    V12BitWriter clearNetStringWriter;
+    clearNetStringWriter.writeFlag(false);
+    clearNetStringWriter.writeFlag(true);
+    V12::writeEventHeader(clearNetStringWriter, true, netEvent);
+    clearNetStringWriter.writeUnsigned(1, 10);
+    clearNetStringWriter.writeFlag(false); // slot is cleared/released
+    clearNetStringWriter.writeFlag(false);
+    V12BitStream clearNetStringStream(clearNetStringWriter.data().data(),
+                                      clearNetStringWriter.data().size());
+    std::vector<V12::ServerEvent> clearedStringEvents;
+    assert(V12::readServerEvents(clearNetStringStream, serverStrings,
+                                 clearedStringEvents));
+    assert(!serverStrings.get(1));
     V12BitWriter mixedEventsWriter;
     mixedEventsWriter.writeFlag(false);
     mixedEventsWriter.writeFlag(true);

@@ -13,22 +13,43 @@
 // and NavigationPath's public API (graphPath.h). The Torque arithmetic on
 // Point3F comes from NavMath (ai/graph_math.h).
 //
-// Not ported: graph generation (FloorPlan, GroundPlan, graphMake's table
-// and bridge builders, graphBuildLOS, seeds, island culling, saving) and
-// all rendering / debug drawing.
+// The graph's terrain and indoor FloorPlan generators, bridge construction,
+// LOS/roam tables, island culling, and serialization are available. Mapper
+// mode draws nodes selected by NavigationGraph::info; full graph and interior
+// volume debug visualization remains incomplete.
 #include "ai/graph_data.h"
 #include "sim/engine_object.h"
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 class NavigationGraph;
 class NavigationPath;
 class GraphSearch;
+struct Texture;
 class TransientNode;
 using GraphQIndex = int32_t;
 using GraphThreatSet = uint64_t;
+
+// Temporary scope used by NavigationGraph::genDebug while testing graph
+// generation. The optional endpoint boxes narrow bridge validation further.
+struct NavigationGraphDebugFilter {
+    bool active = false;
+    Point3F center{};
+    float radius = 0.0f;
+    bool haveEndpointFocus = false;
+    Point3F endpointA{}, endpointB{};
+    float endpointXY = 0.5f;
+    float endpointZ = 2.0f;
+
+    bool contains(const Point3F& point) const;
+    bool containsBridge(const Point3F& from, const Point3F& to) const;
+};
+
+const NavigationGraphDebugFilter& navigationGraphDebugFilter();
+void setNavigationGraphDebugFilter(const NavigationGraphDebugFilter& filter);
 
 //-------------------------------------------------------------------------------------
 //       Graph Edges (graphBase.cc)
@@ -183,6 +204,7 @@ public:
     bool liquidZone() const { return test(LiquidZone); }
     bool potentialSeed() const { return test(PotentialSeed); }
     bool usefulSeed() const { return test(UsefulSeed); }
+    bool uselessSeed() const { return potentialSeed() && !usefulSeed(); }
     int32_t island() const { return mIsland; }
     uint32_t onPath() const { return (uint32_t)mOnPath; }
     uint32_t avoidUntil() const { return mAvoidUntil; }
@@ -871,9 +893,13 @@ protected:
     EdgeInfoList mEdgeInfoList;
     NodeInfoList mNodeInfoList;
     GraphVolumeList mNodeVolumes;
+    GraphVolumeList mRuntimeNodeVolumes;
+    std::vector<Point3F> mChuteHints;
     TerrainGraphInfo mTerrainInfo;
     BridgeDataList mBridgeList;
     LOSHashTable mLOSHashTable;
+    // NavigationGraph::Preload retains every handle on the graph instance.
+    std::vector<Texture*> mPreloadedTextures;
 
     // Run time node / edge lists:
     GraphNodeList mNodeList;
@@ -886,6 +912,9 @@ protected:
     std::vector<int32_t> mIslandSizes;
     GraphBSPTree mIndoorTree;
     LOSTable* mLOSTable = nullptr;
+    int32_t mLOSBuildSource = -1;
+    std::vector<int32_t> mLOSBuildOrder;
+    std::vector<std::tuple<uint16_t,uint16_t,uint8_t>> mLOSBuildEntries;
 
     int32_t mVersion = -1;
     int32_t mLargestIsland = -1;
@@ -897,7 +926,11 @@ protected:
     bool mValidLOSTable = false;
     bool mValidPathTable = false;
     bool mHaveVolumes = false;
+    bool mSourceHaveVolumes = false;
     bool mPushedBridges = false;
+    bool mBridgeListMatchesRuntimeGraph = true;
+    bool mRuntimeGraphFiltered = false;
+    bool mGenerationReady = true;
     bool mIsSpawnGraph = false;
     bool mDeadlyLiquid = false;
     float mSubmergedScale = 1.0f;
@@ -926,7 +959,7 @@ protected:
     int32_t markIslands();
     int32_t doFinalFixups();
     void clearLoadData();
-    bool initInteriorNodes(const EdgeInfoList&, const NodeInfoList&, int32_t);
+    bool initInteriorNodes(const EdgeInfoList&, const NodeInfoList&, const GraphVolumeList&, int32_t);
     int32_t getNodesInArea(GraphNodeList& listOut, GridArea gridArea);
     void makeRunTimeNodes();
     int32_t setupOutdoorNodes(const GridArea& area, const Consolidated& cons, GraphNodeList& grid,
@@ -938,6 +971,9 @@ protected:
     int32_t hookTransient(TransientNode&);
     void unhookTransient(TransientNode&);
     void resetSpawnList() { mSpawnList.reset(); }
+    const GraphVolumeList& runtimeVolumes() const {
+        return mRuntimeGraphFiltered ? mRuntimeNodeVolumes : mNodeVolumes;
+    }
 
 public:
     NavigationGraph();
@@ -981,9 +1017,30 @@ public:
 
     // Loading and the run-time graph
     bool load(const std::vector<uint8_t>& bytes, bool isSpawn = false);
+    bool serializeGraph(std::vector<uint8_t>& bytes, bool spawnGraph) const;
     bool loadGraph();
     bool loadGraph(const std::string& missionName);
     bool makeGraph();
+    bool makeTables();
+    void retainPreloadedTexture(Texture* texture) { mPreloadedTextures.push_back(texture); }
+    size_t numPreloadedTextures() const { return mPreloadedTextures.size(); }
+    bool setGroundData(const TerrainGraphInfo& terrain);
+    bool setGround(const TerrainGraphInfo& terrain);
+    void invalidateGenerationOutput() { mGenerationReady = false; }
+    bool generationReady() const { return mGenerationReady; }
+    int32_t cullIslands();
+    int32_t setNodesAndEdges(const EdgeInfoList& edges, const NodeInfoList& nodes);
+    int32_t setEdgesAndNodes(const EdgeInfoList& edges, const NodeInfoList& nodes);
+    int32_t setAlgorithmic(const EdgeInfoList& edges, const NodeInfoList& nodes);
+    int32_t clearAlgorithmic();
+    int32_t setNodeVolumes(const GraphVolumeList& volumes);
+    int32_t appendNodeVolumes(const GraphVolumeList& volumes);
+    int32_t setChuteHints(const std::vector<Point3F>& hints);
+    int32_t crossNearbyVolumes(const Point3F& from,std::vector<Point3F>& points);
+    bool assemble();
+    bool findBridges();
+    bool prepLOSTableWork(const Point3F& viewLoc);
+    bool makeLOSTableEntries();
     const char* pushBridges();
     int32_t randNode(const Point3F& P, float R, bool in, bool out);
     void detectForceFields() { mForceFields.atMissionStart(); }
@@ -1025,6 +1082,8 @@ public:
     float shoreLineScale() const { return mShoreLineScale; }
     bool deadlyLiquids() const { return mDeadlyLiquid; }
     bool haveTerrain() const { return mHaveTerrainBlock; }
+    bool runtimeGraphFiltered() const { return mRuntimeGraphFiltered; }
+    bool bridgeListMatchesRuntimeGraph() const { return mBridgeListMatchesRuntimeGraph; }
     int32_t numBridges() const { return mBridgeList.numPositiveBridges(); }
     int32_t largestIsland() const { return mLargestIsland; }
     int32_t numSpawns() const { return (int32_t)mSpawnList.size(); }

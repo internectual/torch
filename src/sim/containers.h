@@ -43,6 +43,7 @@ enum TypeMasks : uint32_t {
     ProjectileObjectType = 1u << 18,
     CorpseObjectType = 1u << 20,
     TurretObjectType = 1u << 21,
+    PhysicalZoneObjectType = 1u << 23,
     StaticTSObjectType = 1u << 24,
     DamagableItemObjectType = 1u << 27,
     SensorObjectType = 1u << 28,

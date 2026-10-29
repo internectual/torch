@@ -871,21 +871,25 @@ void registerCommanderTreeNatives(TorqueScript& ts) {
     });
     ts.registerNative("GuiCommanderTree::getNumTargets", [](const Args& args) -> VMValue {
         CommanderTree* t = treeOf(args);
+        if (t && Engine::instance().hasGame()) t->updateEntries();
         return VMValue(t && args.size() > 1 ? countTargets(t->findCategory(args[1].toString()), false, -1) : 0);
     });
     ts.registerNative("GuiCommanderTree::getTarget", [](const Args& args) -> VMValue {
         CommanderTree* t = treeOf(args);
         if (!t || args.size() < 3) return VMValue(-1);
+        if (Engine::instance().hasGame()) t->updateEntries();
         const int idx = std::atoi(args[2].toString().c_str());
         return VMValue(idx < 0 ? -1 : countTargets(t->findCategory(args[1].toString()), false, idx));
     });
     ts.registerNative("GuiCommanderTree::getNumSelectedTargets", [](const Args& args) -> VMValue {
         CommanderTree* t = treeOf(args);
+        if (t && Engine::instance().hasGame()) t->updateEntries();
         return VMValue(t && args.size() > 1 ? countTargets(t->findCategory(args[1].toString()), true, -1) : 0);
     });
     ts.registerNative("GuiCommanderTree::getSelectedTarget", [](const Args& args) -> VMValue {
         CommanderTree* t = treeOf(args);
         if (!t || args.size() < 3) return VMValue(-1);
+        if (Engine::instance().hasGame()) t->updateEntries();
         const int idx = std::atoi(args[2].toString().c_str());
         return VMValue(idx < 0 ? -1 : countTargets(t->findCategory(args[1].toString()), true, idx));
     });

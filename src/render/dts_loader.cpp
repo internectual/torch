@@ -1,4 +1,6 @@
 #include "render/dts_loader.h"
+#include "render/dts_animation.h"
+#include "render/dts_detail.h"
 #include "render/texture_frames.h"
 #include "core/console.h"
 #include "core/engine.h"
@@ -296,10 +298,10 @@ static void buildDTSNodeAnimation(DTSShape::Animation& anim, const DTSSequenceHe
     // TSShape::Sequence flags: Blend=0x08, Cyclic=0x10.
     anim.looping = (seq.flags & 0x10) != 0;
     anim.blend = (seq.flags & 0x8) != 0;
-    if (numKFrames <= 0 || dur <= 0.0f) return;
+    if (numKFrames <= 0) return;
 
     auto frameTime = [&](int k) {
-        return (numKFrames > 1) ? (float)k / (float)(numKFrames - 1) * dur : 0.0f;
+        return dtsKeyframeTime(k,numKFrames,dur);
     };
     // Keyframes are shared by node and frame across the channels.
     std::unordered_map<int64_t, size_t> keyframeIndex;
@@ -383,7 +385,7 @@ static void buildDTSObjectAnimation(DTSShape::Animation& anim, const DTSSequence
     const std::vector<int32_t>& frameMatters = seq.frameMatters;
     const std::vector<int32_t>& matFrameMatters = seq.matFrameMatters;
     // Generate object keyframes for vis/frame animation
-    if (numKFrames > 0 && dur > 0.0f && (!visMatters.empty() || !frameMatters.empty() || !matFrameMatters.empty())) {
+    if (numKFrames > 0 && (!visMatters.empty() || !frameMatters.empty() || !matFrameMatters.empty())) {
         // Torque packs object states using the union of all object-state
         // memberships, rather than a separate index per membership set.
         std::vector<int32_t> objectMatters;
@@ -412,7 +414,7 @@ static void buildDTSObjectAnimation(DTSShape::Animation& anim, const DTSSequence
                 if (stateIdx < 0 || stateIdx >= (int)objStates.size()) continue;
                 DTSShape::ObjectKeyframe okf;
                 okf.objectIndex = objIdx;
-                okf.time = (numKFrames > 1) ? (float)k / (float)(numKFrames - 1) * dur : 0.0f;
+                okf.time = dtsKeyframeTime(k,numKFrames,dur);
                 okf.vis = objStates[stateIdx].vis;
                 okf.frameIndex = objStates[stateIdx].frameIndex;
                 okf.matFrameIndex = objStates[stateIdx].matFrameIndex;
@@ -1898,10 +1900,15 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
     // Note: result.meshes[sm + od] maps to original DTS mesh index because
     // Null and Decal meshes push empty entries to preserve index mapping.
     for (auto& dl : dtsDetails) {
-        if (dl.size < 0.0f) {
-            // Collision-N / LOS-N details: kept for ray casts, never drawn.
+        std::string detailName;
+        if (dl.nameIdx>=0&&dl.nameIdx<(int)names.size()) detailName=names[dl.nameIdx];
+        const bool collisionDetail=DTSDetail::isCollisionDetailName(detailName);
+        if (dl.size<0.0f||collisionDetail) {
+            // ShapeBaseData finds Collision-N by name in detail order,
+            // regardless of size; other negative utility details remain
+            // raycast-only and are never drawn.
             DTSLoadResult::UtilityDetail utility;
-            if (dl.nameIdx >= 0 && dl.nameIdx < (int)names.size()) utility.name = names[dl.nameIdx];
+            utility.name=detailName;
             for (int i = 0; i < numObjects; i++) {
                 if (!inSubShape(dl.subShape, i)) continue;
                 const int32_t od = dl.objDetail, sm = dtsObjects[i].sm, nm = dtsObjects[i].nm;
@@ -1909,8 +1916,11 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
                     !result.meshes[sm + od].vertices.empty())
                     utility.meshIndices.push_back(sm + od);
             }
-            result.utilityDetails.push_back(std::move(utility));
-            continue;
+            if (collisionDetail) result.collisionDetails.push_back(utility);
+            if (dl.size<0.0f) {
+                result.utilityDetails.push_back(std::move(utility));
+                continue;
+            }
         }
         DTSShape::DetailLevel detail;
         detail.size = dl.size;
@@ -2218,16 +2228,36 @@ static std::vector<MatrixF> threadsPose(const Shape& shape, const std::vector<st
     if (numNodes == 0 || shape.defaultLocalTransforms.size() < (size_t)numNodes) return world;
     for (int32_t i = 0; i < numNodes; ++i) {
         const MatrixF& bind = shape.defaultLocalTransforms[i];
-        QuatF rot = QuatF::fromMatrix(bind);
+        Point3F bindScale{
+            std::sqrt(bind.m[0][0]*bind.m[0][0]+bind.m[1][0]*bind.m[1][0]+bind.m[2][0]*bind.m[2][0]),
+            std::sqrt(bind.m[0][1]*bind.m[0][1]+bind.m[1][1]*bind.m[1][1]+bind.m[2][1]*bind.m[2][1]),
+            std::sqrt(bind.m[0][2]*bind.m[0][2]+bind.m[1][2]*bind.m[1][2]+bind.m[2][2]*bind.m[2][2])};
+        if (bindScale.x<1e-6f) bindScale.x=1.0f;
+        if (bindScale.y<1e-6f) bindScale.y=1.0f;
+        if (bindScale.z<1e-6f) bindScale.z=1.0f;
+        MatrixF bindRotation=bind;
+        for (int row=0;row<3;++row) {
+            bindRotation.m[row][0]/=bindScale.x;
+            bindRotation.m[row][1]/=bindScale.y;
+            bindRotation.m[row][2]/=bindScale.z;
+        }
+        QuatF rot = QuatF::fromMatrix(bindRotation);
         Point3F trans{bind.m[0][3], bind.m[1][3], bind.m[2][3]};
-        bool animated = false, rotSet = false, transSet = false;
+        Point3F scale=bindScale;
+        bool animated = false, rotSet = false, transSet = false, scaleSet = false;
+        std::vector<std::pair<const DTSShape::Animation*,float>> blendAnimations;
         for (const auto& [sequence, position] : threads) {
             const DTSShape::Animation* anim =
                 sequence >= 0 && sequence < (int)shape.animations.size() ? &shape.animations[sequence] : nullptr;
             if (!anim) continue;
-            const float t = std::clamp(position, 0.0f, 1.0f) * anim->duration;
+            if (anim->blend) {
+                blendAnimations.emplace_back(anim,position);
+                continue;
+            }
+            const float t=dtsPositionTime(position,anim->duration,!anim->keyframes.empty());
             // The keyframes bracketing t for this node's rotation and translation.
-            const DTSShape::Keyframe *r0 = nullptr, *r1 = nullptr, *t0 = nullptr, *t1 = nullptr;
+            const DTSShape::Keyframe *r0 = nullptr, *r1 = nullptr, *t0 = nullptr, *t1 = nullptr,
+                                     *s0 = nullptr, *s1 = nullptr;
             for (const auto& k : anim->keyframes) {
                 if (k.nodeIndex != i) continue;
                 if (k.hasRotation) {
@@ -2237,6 +2267,10 @@ static std::vector<MatrixF> threadsPose(const Shape& shape, const std::vector<st
                 if (k.hasTranslation) {
                     if (k.time <= t && (!t0 || k.time >= t0->time)) t0 = &k;
                     if (k.time >= t && (!t1 || k.time <= t1->time)) t1 = &k;
+                }
+                if (k.hasScale) {
+                    if (k.time <= t && (!s0 || k.time >= s0->time)) s0 = &k;
+                    if (k.time >= t && (!s1 || k.time <= s1->time)) s1 = &k;
                 }
             }
             if (r0 && !rotSet) {
@@ -2255,14 +2289,78 @@ static std::vector<MatrixF> threadsPose(const Shape& shape, const std::vector<st
                              t0->translation.z + a * (t1->translation.z - t0->translation.z)};
                 }
             }
+            if (s0 && !scaleSet) {
+                animated = scaleSet = true;
+                if (!s1 || s1 == s0 || std::abs(s1->time - s0->time) < 0.0001f) {
+                    scale = s0->scale;
+                } else {
+                    const float a=(t-s0->time)/(s1->time-s0->time);
+                    scale={s0->scale.x+a*(s1->scale.x-s0->scale.x),
+                           s0->scale.y+a*(s1->scale.y-s0->scale.y),
+                           s0->scale.z+a*(s1->scale.z-s0->scale.z)};
+                }
+            }
         }
         MatrixF local = bind;
         if (animated) {
             local = rot.toMatrix();
+            MatrixF scaleMatrix;
+            scaleMatrix.setScale(scale);
+            local=local*scaleMatrix;
             local.m[0][3] = trans.x;
             local.m[1][3] = trans.y;
             local.m[2][3] = trans.z;
             local.m[3][3] = 1.0f;
+        }
+        for (const auto& [blend,position] : blendAnimations) {
+            const float t=dtsPositionTime(position,blend->duration,!blend->keyframes.empty());
+            const DTSShape::Keyframe *r0=nullptr,*r1=nullptr,*t0=nullptr,*t1=nullptr,*s0=nullptr,*s1=nullptr;
+            for (const auto& key:blend->keyframes) {
+                if (key.nodeIndex!=i) continue;
+                if (key.hasRotation) {
+                    if (key.time<=t&&(!r0||key.time>=r0->time)) r0=&key;
+                    if (key.time>=t&&(!r1||key.time<=r1->time)) r1=&key;
+                }
+                if (key.hasTranslation) {
+                    if (key.time<=t&&(!t0||key.time>=t0->time)) t0=&key;
+                    if (key.time>=t&&(!t1||key.time<=t1->time)) t1=&key;
+                }
+                if (key.hasScale) {
+                    if (key.time<=t&&(!s0||key.time>=s0->time)) s0=&key;
+                    if (key.time>=t&&(!s1||key.time<=s1->time)) s1=&key;
+                }
+            }
+            if (!r0&&!t0&&!s0) continue;
+            QuatF blendRotation{0,0,0,1};
+            Point3F blendTranslation{},blendScale{1,1,1};
+            if (r0) blendRotation=(!r1||r1==r0||std::abs(r1->time-r0->time)<0.0001f)
+                ? r0->rotation : Math::quatSlerp(r0->rotation,r1->rotation,(t-r0->time)/(r1->time-r0->time));
+            if (t0) {
+                if (!t1||t1==t0||std::abs(t1->time-t0->time)<0.0001f) blendTranslation=t0->translation;
+                else {
+                    const float a=(t-t0->time)/(t1->time-t0->time);
+                    blendTranslation={t0->translation.x+a*(t1->translation.x-t0->translation.x),
+                                      t0->translation.y+a*(t1->translation.y-t0->translation.y),
+                                      t0->translation.z+a*(t1->translation.z-t0->translation.z)};
+                }
+            }
+            if (s0) {
+                if (!s1||s1==s0||std::abs(s1->time-s0->time)<0.0001f) blendScale=s0->scale;
+                else {
+                    const float a=(t-s0->time)/(s1->time-s0->time);
+                    blendScale={s0->scale.x+a*(s1->scale.x-s0->scale.x),
+                                s0->scale.y+a*(s1->scale.y-s0->scale.y),
+                                s0->scale.z+a*(s1->scale.z-s0->scale.z)};
+                }
+            }
+            MatrixF blendLocal=blendRotation.toMatrix();
+            MatrixF scaleMatrix;
+            scaleMatrix.setScale(blendScale);
+            blendLocal=blendLocal*scaleMatrix;
+            blendLocal.m[0][3]=blendTranslation.x;
+            blendLocal.m[1][3]=blendTranslation.y;
+            blendLocal.m[2][3]=blendTranslation.z;
+            local=local*blendLocal;
         }
         const int32_t parent = shape.nodes[i].parentIndex;
         world[i] = parent >= 0 && parent < i ? world[parent] * local : local;

@@ -813,7 +813,8 @@ static void testSparseVehicleStateMerge() {
     const auto merged = V12::mergePlayerGhostState(base, update);
     assert(merged.hasVelocity && merged.velocity.x == 4.0f && merged.velocity.z == 6.0f);
     assert(merged.wheels[0].valid && merged.wheels[0].angularVelocity == 9.0f);
-    assert(merged.wheels[0].suspension == 0.25f && merged.wheels[0].lateral == -0.5f);
+    assert(merged.wheels[0].longitudinalDeformation == 0.25f &&
+           merged.wheels[0].lateralDeformation == -0.5f);
 }
 
 static void testSparseAppearanceStateMerge() {
@@ -821,17 +822,21 @@ static void testSparseAppearanceStateMerge() {
     base.cloaked = true;
     base.hasCloak = true;
     base.shieldLevel = 0.75f;
+    base.shieldRevision=4;
+    base.shieldNormal={0,0,1};
     base.hasShield = true;
     V12::PlayerGhostState update;
     update.cloaked = false;
     update.hasCloak = true;
     update.shieldLevel = 0.25f;
+    update.shieldNormal={0,1,0};
     update.hasShield = true;
     update.threads[0] = {9, 2, 1.5f, 0.25f, false, true, true};
     update.soundThreads[0] = {321, true, true};
     const auto merged = V12::mergePlayerGhostState(base, update);
     assert(merged.hasCloak && !merged.cloaked);
-    assert(merged.hasShield && merged.shieldLevel == 0.25f);
+    assert(merged.hasShield && merged.shieldLevel == 0.25f&&merged.shieldRevision==5&&
+           merged.shieldNormal.y==1.0f);
     assert(merged.threads[0].sequence == 9 && merged.threads[0].timescale == 1.5f &&
            merged.threads[0].position == 0.25f && !merged.threads[0].forward);
     assert(merged.soundThreads[0].playing && merged.soundThreads[0].profileId == 321);
@@ -1535,6 +1540,31 @@ static void testPrecipitationEnableRestoresCoverage() {
     assert(!world.precipitation.active && world.precipitation.percentage == 0.0f);
     assert(world.setPrecipitationEnabled(true));
     assert(world.precipitation.active && world.precipitation.percentage == 0.25f);
+    world.setScenePrecipitation([](const char* field) {
+        return std::strcmp(field,"stormShow")==0?std::string("0"):std::string();
+    },[](const char*) { return std::string(); });
+    assert(world.precipitation.active&&!world.precipitation.visible);
+    world.setScenePrecipitation([](const char* field) {
+        return std::strcmp(field,"stormShow")==0?std::string("1"):std::string();
+    },[](const char*) { return std::string(); });
+    assert(world.precipitation.active&&world.precipitation.visible);
+    World stormWorld;
+    stormWorld.setScenePrecipitation([](const char* field) {
+        if (std::strcmp(field,"percentage")==0) return std::string("0.2");
+        if (std::strcmp(field,"maxNumDrops")==0) return std::string("20");
+        if (std::strcmp(field,"stormSerial")==0) return std::string("1");
+        if (std::strcmp(field,"stormCurrentTime")==0) return std::string("0");
+        if (std::strcmp(field,"stormEndPercentage")==0) return std::string("0.8");
+        if (std::strcmp(field,"stormTime")==0) return std::string("2");
+        return std::string();
+    },[](const char*) { return std::string(); });
+    assert(stormWorld.precipitation.storming&&std::fabs(stormWorld.precipitation.percentage-0.2f)<1e-6f);
+    for (int i=0;i<20;++i) stormWorld.updatePrecipitation(0.05f,{});
+    assert(std::fabs(stormWorld.precipitation.percentage-0.5f)<1e-5f&&
+           stormWorld.precipitation.drops.size()==10);
+    for (int i=0;i<20;++i) stormWorld.updatePrecipitation(0.05f,{});
+    assert(!stormWorld.precipitation.storming&&std::fabs(stormWorld.precipitation.percentage-0.8f)<1e-5f&&
+           stormWorld.precipitation.drops.size()==16);
 }
 
 static void testProjectileDirectHitParity() {

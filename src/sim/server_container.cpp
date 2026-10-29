@@ -342,6 +342,12 @@ bool terrainBlock(Point3F& origin, float& squareSize) {
     return true;
 }
 
+const TerrainBlock* terrainBlockData() {
+    ensureBuilt();
+    const auto& s = state();
+    return s.terrains.empty() ? nullptr : s.terrains.front().block.get();
+}
+
 bool terrainHeight(const Point2F& pos, float* height, Point3F* normal, bool normalize) {
     ensureBuilt();
     const auto& s = state();

@@ -4,6 +4,7 @@
 #include "ai/ai_step.h"
 #include "ai/ai_task.h"
 #include "sim/net_object.h"
+#include "sim/game_base.h"
 #include "sim/player.h"
 #include "sim/sim_state.h"
 #include "script/script_engine.h"
@@ -280,10 +281,10 @@ void registerAINatives(TorqueScript& ts) {
     });
     method("stepRangeObject", [](AIConnection& ai, const Args& a) {
         if (a.size() < 5) return VMValue("");
-        ScriptObject* target = ScriptEngine::instance().findObject(a[1].toString().c_str());
+        auto* target = EngineObjects::get<GameBase>(a[1].toString());
         if (!target) return VMValue("");
         const Point3F from = a.size() == 6 ? point(a[5]) : Point3F{0, 0, 0};
-        setStep<AIStepRangeObject>(ai, "AIStepRangeObject", ScriptEngine::instance().objectKey(target), a[2].toString(),
+        setStep<AIStepRangeObject>(ai, "AIStepRangeObject", ScriptEngine::instance().objectKey(target->script), a[2].toString(),
                                    a[3].toFloat(), a[4].toFloat(), a.size() == 6 ? &from : nullptr);
         return VMValue("");
     });

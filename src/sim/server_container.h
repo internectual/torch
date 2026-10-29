@@ -9,6 +9,7 @@
 #include <vector>
 
 struct ScriptObject;
+struct TerrainBlock;
 
 namespace ServerContainer {
 
@@ -40,6 +41,9 @@ void gatherGeometry(const Point3F& min, const Point3F& max, bool terrain, bool i
 // The first TerrainBlock's origin (its position) and square size; false
 // when there is none.
 bool terrainBlock(Point3F& origin, float& squareSize);
+// The loaded collision TerrainBlock used by the server and navigation graph.
+// The pointer is invalidated when the server-container cache is rebuilt.
+const TerrainBlock* terrainBlockData();
 // TerrainBlock::getHeight / getNormal (terrain/terrData.cc) at a position
 // relative to that block's origin: the block repeats, and an empty square
 // has no height. The normal is left unnormalized unless asked.

@@ -67,7 +67,7 @@ bool PlayerObject::canJump() const {
 }
 
 float PlayerObject::getJetAbility(float& thrust, float& duration, float& jumpSpeed) const {
-    const float mass = dataFloat("mass", 1.0f);
+    const float mass = this->mass();
     thrust = dataFloat("jetForce", 0) * PlayerPrediction::TickSec / mass;
     const float drain = waterCoverage < 0.9f ? dataFloat("jetEnergyDrain", 0) : dataFloat("underwaterJetEnergyDrain", 0);
     const float net = std::max(drain - rechargeRate, 0.01f);
@@ -178,7 +178,7 @@ bool PlayerObject::displaceObject(const Point3F& displacement) {
 }
 
 void PlayerObject::applyImpulse(const Point3F& impulse) {
-    const float mass = dataFloat("mass", 1.0f);
+    const float mass = this->mass();
     if (mass <= 0) return;
     setVelocity({state.velocity.x + impulse.x / mass, state.velocity.y + impulse.y / mass,
                  state.velocity.z + impulse.z / mass});
@@ -238,11 +238,12 @@ bool PlayerObject::setActionThread(const std::string& name, bool hold, bool firs
     const auto& names = actionNames();
     for (size_t i = 1; i < names.size(); ++i) {
         if (names[i].empty() || strcasecmp(names[i].c_str(), name.c_str()) != 0) continue;
-        if (action != (int)i) {
-            action = (int)i;
-            actionHold = hold;
-            actionFirstPerson = firstPerson;
-        }
+        // Even an unchanged sequence can change the hold-at-end or
+        // first-person policy; retail refreshes the ActionMask for the full
+        // setActionThread call, not only for sequence changes.
+        action = (int)i;
+        actionHold = hold;
+        actionFirstPerson = firstPerson;
         setMaskBits(ActionMask);
         return true;
     }
@@ -253,10 +254,9 @@ bool PlayerObject::setArmThread(const std::string& name) {
     const auto& names = actionNames();
     for (size_t i = 0; i < names.size(); ++i)
         if (!names[i].empty() && strcasecmp(names[i].c_str(), name.c_str()) == 0) {
-            if (armAction != (int)i) {
-                armAction = (int)i;
-                setMaskBits(ActionMask);
-            }
+            if (armAction == (int)i) return false;
+            armAction = (int)i;
+            setMaskBits(ActionMask);
             return true;
         }
     return false;
@@ -295,11 +295,14 @@ void PlayerObject::onRemove() {
 void PlayerObject::processMove(const ClientMoveIn* move) {
     // The control object gets the move, less the jump trigger while mounted
     // and the view while free-looking; the player keeps those.
-    ClientMoveIn pMove;
+    ClientMoveIn pMove{}, nullMove{};
+    pMove.nullMove=true;
+    nullMove.nullMove=true;
     if (auto* control = controlObject.empty() ? nullptr : EngineObjects::get<ShapeBase>(controlObject)) {
         control->controllingClient = controllingClient;
         if (!move) {
-            control->processMove(nullptr);
+            control->processMove(&nullMove);
+            move = &nullMove;
         } else {
             ClientMoveIn cMove = *move;
             if (!mount.empty()) {
@@ -314,9 +317,11 @@ void PlayerObject::processMove(const ClientMoveIn* move) {
                 cMove.freeLook = false;
                 cMove.yaw = cMove.pitch = cMove.roll = 0;
             }
-            control->processMove(damageState == Enabled ? &cMove : nullptr);
+            control->processMove(damageState == Enabled ? &cMove : &nullMove);
             move = &pMove;
         }
+    } else if (!move) {
+        move = &nullMove;
     }
     ShapeBase::processMove(move);
     const PlayerPrediction::Data* data = physics();
@@ -464,8 +469,14 @@ void registerPlayerNatives(TorqueScript& ts) {
     ts.registerNative("Player::setControlObject", [player](const Args& args) -> VMValue {
         auto* p = player(args);
         if (!p || args.size() < 2) return VMValue(0);
+        p->setControlDirty();
         ScriptObject* object = ScriptEngine::instance().findObject(args[1].toString().c_str());
-        p->setControlObject(object ? ScriptEngine::instance().objectKey(object) : std::string());
+        auto* shape = object ? EngineObjects::get<ShapeBase>(ScriptEngine::instance().objectKey(object)) : nullptr;
+        if (!shape) {
+            p->setControlObject({});
+            return VMValue(0);
+        }
+        p->setControlObject(ScriptEngine::instance().objectKey(object));
         return VMValue(1);
     });
     ts.registerNative("Player::getControlObject", [player](const Args& args) -> VMValue {
@@ -475,11 +486,17 @@ void registerPlayerNatives(TorqueScript& ts) {
         return VMValue(object ? ScriptEngine::instance().objectId(object) : 0);
     });
     ts.registerNative("Player::clearControlObject", [player](const Args& args) -> VMValue {
-        if (auto* p = player(args)) p->setControlObject("");
+        if (auto* p = player(args)) {
+            p->setControlDirty();
+            p->setControlObject("");
+        }
         return VMValue("");
     });
     ts.registerNative("Player::setPilot", [player](const Args& args) -> VMValue {
-        if (auto* p = player(args); p && args.size() > 1) p->pilot = args[1].toBool();
+        if (auto* p = player(args); p && args.size() > 1) {
+            p->pilot = args[1].toBool();
+            p->setControlDirty();
+        }
         return VMValue("");
     });
     ts.registerNative("Player::getState", [player](const Args& args) -> VMValue {
@@ -559,7 +576,8 @@ void registerPlayerNatives(TorqueScript& ts) {
             exempt.push_back(mount);
         using namespace SimContainer;
         constexpr uint32_t moveMask = TerrainObjectType | InteriorObjectType | WaterObjectType | PlayerObjectType |
-                                      StaticShapeObjectType | VehicleObjectType | ForceFieldObjectType | StaticTSObjectType;
+                                      StaticShapeObjectType | VehicleObjectType | ForceFieldObjectType |
+                                      PhysicalZoneObjectType | StaticTSObjectType;
         RayInfo info;
         if (castRay(oldPos, pos, moveMask, info, exempt)) return VMValue(0);
         const auto size = Fields::point(ScriptEngine::instance().findObject(p->dataBlock().c_str()), "boxSize", {1, 1, 2.3f});
@@ -570,11 +588,12 @@ void registerPlayerNatives(TorqueScript& ts) {
     });
     ts.registerNative("Player::applyImpulse", [player](const Args& args) -> VMValue {
         auto* p = player(args);
-        if (!p || args.size() < 3) return VMValue("");
+        if (!p || args.size() < 3) return VMValue(0);
         Point3F v{};
         std::sscanf(args[2].toString().c_str(), "%f %f %f", &v.x, &v.y, &v.z);
         p->applyImpulse(v);
-        return VMValue("");
+        p->setControlDirty();
+        return VMValue(1);
     });
     ts.registerNative("Player::setVelocity", [player](const Args& args) -> VMValue {
         auto* p = player(args);
@@ -582,6 +601,7 @@ void registerPlayerNatives(TorqueScript& ts) {
         Point3F v{};
         std::sscanf(args[1].toString().c_str(), "%f %f %f", &v.x, &v.y, &v.z);
         p->setVelocity(v);
+        p->setControlDirty();
         return VMValue(1);
     });
     ts.registerNative("Player::getVelocity", [player](const Args& args) -> VMValue {
@@ -608,8 +628,28 @@ void registerPlayerNatives(TorqueScript& ts) {
     });
     ts.registerNative("SceneObject::setTransform", [scene](const Args& args) -> VMValue {
         if (auto* o = scene(args); o && args.size() > 1) {
-            o->transform = TorqueMath::parse(args[1].toString());
+            const std::string transform=args[1].toString();
+            float values[7]{};
+            const std::string current=TorqueMath::format(o->transform);
+            std::sscanf(current.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                        &values[3],&values[4],&values[5],&values[6]);
+            std::sscanf(transform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                        &values[3],&values[4],&values[5],&values[6]);
+            const float position[3]={values[0],values[1],values[2]};
+            o->transform=TorqueMath::matrix(position,{values[3],values[4],values[5],values[6]});
             o->setMaskBits(0xFFFFFFFFu & ~1u);
+            if (o->script&&Engine::instance().hasGame()) {
+                std::string worldTransform=TorqueMath::format(o->transform);
+                float values[7]{};
+                if (std::sscanf(worldTransform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                                &values[3],&values[4],&values[5],&values[6])==7) {
+                    values[6]*=180.0f/(float)M_PI;
+                    char formatted[160];
+                    std::snprintf(formatted,sizeof(formatted),"%g %g %g %g %g %g %g",values[0],values[1],values[2],
+                                  values[3],values[4],values[5],values[6]);
+                    Engine::instance().game().world().setMissionObjectTransform(o->script->name,formatted);
+                }
+            }
         }
         return VMValue("");
     });

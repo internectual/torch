@@ -6,11 +6,17 @@
 // Ported for the run time: indoor edges / nodes / volumes, the terrain grid
 // info with its consolidated outdoor nodes, bridges, the spawn list and the
 // LOS hash table. The path cross-reference table (PathXRefTable) is read
-// past: the engine dropped it (mValidPathTable is always false). Not ported:
-// writing (graph generation) and the old LOSXRefTable format (only graphs
-// before RevisedLOSToHash carry it; the shipped graphs are all version 8).
+// past: the engine dropped it (mValidPathTable is always false). The current
+// writer serializes runtime graph data and the version-8 LOS hash table; graph
+// generation and the old LOSXRefTable format remain separate work (only graphs
+// before RevisedLOSToHash carry that format; the shipped graphs are version 8).
 #include "ai/graph_math.h"
 #include <cstdint>
+#include <cstring>
+#include <climits>
+#include <type_traits>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 // graphDefines.h
@@ -134,6 +140,49 @@ private:
     size_t pos = 0;
 };
 
+// Matching writer for GraphStream's little-endian retail serialization.
+// Compound graph structures write fields explicitly, avoiding padding bytes.
+class GraphWriter {
+public:
+    bool bytes(const void* data, size_t n) {
+        if (n == 0) return true;
+        if (n && !data) return false;
+        const auto* first = static_cast<const uint8_t*>(data);
+        output.insert(output.end(), first, first + n);
+        return true;
+    }
+    template <class T> bool write(const T& value) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        return bytes(&value, sizeof(value));
+    }
+    bool write(bool value) { const uint8_t byte = value ? 1 : 0; return write(byte); }
+    bool write(const Point3F& p) { return write(p.x) && write(p.y) && write(p.z); }
+    bool write(const Point2I& p) { return write(p.x) && write(p.y); }
+    bool write(const PlaneF& p) { return write(p.x) && write(p.y) && write(p.z) && write(p.d); }
+    bool write(const SphereF& s) { return write(s.center) && write(s.radius); }
+    const std::vector<uint8_t>& data() const { return output; }
+    std::vector<uint8_t> take() { return std::move(output); }
+
+private:
+    std::vector<uint8_t> output;
+};
+
+template <class T, class Writer> bool writeVector1(GraphWriter& stream, const std::vector<T>& values, Writer writeValue) {
+    if (values.size() > (size_t)INT32_MAX) return false;
+    const int32_t count = (int32_t)values.size();
+    if (!stream.write(count)) return false;
+    for (const T& value : values) if (!writeValue(stream, value)) return false;
+    return true;
+}
+
+template <class T> bool writeVector2(GraphWriter& stream, const std::vector<T>& values) {
+    if (values.size() > (size_t)INT32_MAX) return false;
+    const int32_t count = (int32_t)values.size();
+    if (!stream.write(count)) return false;
+    for (const T& value : values) if (!stream.write(value)) return false;
+    return true;
+}
+
 // readVector1: count, then T::read on each element.
 template <class T> bool readVector1(GraphStream& s, std::vector<T>& vec, size_t minElementSize) {
     int32_t num;
@@ -167,6 +216,7 @@ struct GraphEdgeInfo {
     Point3F segPoints[2] = {{0, 0, 1}, {0, 0, 1}};
     Point3F segNormal{0, 0, 1};
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
 };
 
 struct IndoorNodeInfo {
@@ -186,6 +236,7 @@ struct IndoorNodeInfo {
     bool isBelowPortal() const { return flags.test(BelowPortal); }
     bool isSeed() const { return flags.test(Seed); }
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
 };
 
 // Persisted terrain (consolidated) node.
@@ -197,6 +248,7 @@ struct OutdoorNodeInfo {
     Point2I getPoint() const { return {x, y}; }
     int8_t getLevel() const { return level; }
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
 };
 
 using NodeInfoList = std::vector<IndoorNodeInfo>;
@@ -213,6 +265,7 @@ struct SpawnLocations : std::vector<Point3F> {
         int32_t mOffset = 0;
         int32_t mRes0 = 0;
         bool read(GraphStream& s);
+        bool write(GraphWriter& s) const;
     };
     int32_t mRes0 = 0;
     std::vector<Sphere> mSpheres;
@@ -221,6 +274,7 @@ struct SpawnLocations : std::vector<Point3F> {
     void printInfo() const;
     void reset();
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
 };
 
 //-------------------------------------------------------------------------------------
@@ -233,11 +287,18 @@ struct GraphBridgeData {
     uint16_t nodes[2] = {0xffff, 0xffff};
     uint8_t jetClear = 0;
     uint8_t howTo = 0;
+    GraphBridgeData() = default;
+    GraphBridgeData(uint16_t first, uint16_t second) : nodes{first, second} {}
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
     bool isWalkable() const { return howTo & CanWalk; }
     bool isReplacement() const { return howTo & Replacement; }
     bool isUnreachable() const { return howTo & Unreachable; }
     bool mustJet() const { return !isWalkable(); }
+    void setWalkable() { howTo |= CanWalk; }
+    void setReplacement() { howTo |= Replacement; }
+    void setUnreachable() { howTo |= Unreachable; }
+    void setHop(float amount) { jetClear = mapJetHopToU8(amount); }
 };
 
 class BridgeDataList : public std::vector<GraphBridgeData> {
@@ -248,7 +309,9 @@ public:
     int32_t replaced() const { return mReplaced[0] + mReplaced[1]; }
     // Non-replacement bridges: how many edges they add (memory tracking).
     int32_t numPositiveBridges() const { return (mSaveTotal << 1) - replaced(); }
+    void rebuildCounts();
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
 };
 
 //-------------------------------------------------------------------------------------
@@ -267,6 +330,7 @@ struct GraphVolInfo {
     int32_t mPlaneCount = 0;
     int32_t mPlaneIndex = 0;
     bool read(GraphStream& s) { return s.read(&mPlaneCount) && s.read(&mPlaneIndex); }
+    bool write(GraphWriter& s) const { return s.write(mPlaneCount) && s.write(mPlaneIndex); }
 };
 
 class GraphVolumeList : public std::vector<GraphVolInfo> {
@@ -282,7 +346,9 @@ public:
     float getMinExt(int32_t i, std::vector<Point3F>& ptBuffer) const;
     bool closestPoint(int32_t ind, const Point3F& point, Point3F& soln) const;
     int32_t getCorners(int32_t i, std::vector<Point3F>& pts, bool noTop = false) const;
+    void addVolume(Point3F pos,float boxWidth,float boxHeight);
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
 };
 
 //-------------------------------------------------------------------------------------
@@ -333,6 +399,9 @@ public:
     uint32_t value(int32_t ind1, int32_t ind2) const override;
     bool valid(int32_t numNodes) const override { return uint32_t(numNodes) == mNumNodes; }
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
+    bool setEntries(uint32_t nodeCount, const std::vector<std::tuple<uint16_t,uint16_t,uint8_t>>& entries);
+    size_t numSegments() const { return mSegments.size(); }
     void clear() override;
 };
 
@@ -383,6 +452,8 @@ struct TerrainGraphInfo {
     float checkOpenTerrain(const Point3F& from, Point3F& to) const;
 
     bool read(GraphStream& s);
+    bool write(GraphWriter& s) const;
+    void computeRoamRadii();
     void setSideSegs();
     // After data is loaded, the last needed calcs.
     void doFinalDataSetup();

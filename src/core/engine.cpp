@@ -994,8 +994,10 @@ bool Engine::init(int argc, char* argv[]) {
           state.barrelPitch = ghost->barrelPitch;
           state.barrelYaw = ghost->barrelYaw;
           state.hasTurretAim = ghost->hasTurretAim;
-          state.shieldLevel = ghost->shieldLevel;
-          state.hasShield = ghost->hasShield;
+           state.shieldLevel = ghost->shieldLevel;
+           state.shieldNormal = {ghost->shieldNormal.x,ghost->shieldNormal.y,ghost->shieldNormal.z};
+           state.shieldRevision = ghost->shieldRevision;
+           state.hasShield = ghost->hasShield;
           state.state = ghost->damageState;
         return true;
     });

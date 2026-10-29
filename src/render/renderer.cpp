@@ -829,10 +829,11 @@ void Renderer::drawShockwaveRing(const Point3F& center, float radius, float widt
     if (renderBottom) drawSurface(height, -height);
 }
 
-Texture* Renderer::loadTexture(const char* path) {
+Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {
     if (!path || !*path) return nullptr;
     if (impl->missingTextures.contains(path)) return nullptr;
-    auto it = impl->textures.find(path);
+    const std::string cacheKey = std::string(path) + '\x1f' + (clampToEdge ? "clamp" : "repeat");
+    auto it = impl->textures.find(cacheKey);
     if (it != impl->textures.end()) {
         // Do not retain failed/no-context loads as permanent asset handles.
         if (it->second && it->second->loaded) return it->second;
@@ -871,7 +872,8 @@ Texture* Renderer::loadTexture(const char* path) {
         delete tex;
         return nullptr;
     }
-    impl->textures[path] = tex;
+    tex->setClampToEdge(clampToEdge);
+    impl->textures[cacheKey] = tex;
     stats.textures++;
     Console::instance().printf(LogLevel::Debug, "Texture loaded: %s (%dx%d)", path, tex->width, tex->height);
     return tex;
@@ -1244,8 +1246,9 @@ void Texture::loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t chann
     glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, pixels);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    const GLint wrap = clampToEdge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
     glGenerateMipmap(GL_TEXTURE_2D);
     width = w; height = h;
     loaded = true;
@@ -1254,6 +1257,18 @@ void Texture::loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t chann
 void Texture::bind(int32_t unit) {
     glActiveTexture(GL_TEXTURE0 + unit);
     glBindTexture(GL_TEXTURE_2D, id);
+}
+
+void Texture::setClampToEdge(bool clamp) {
+    clampToEdge = clamp;
+    if (!id || !SDL_GL_GetCurrentContext()) return;
+    GLint previous = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    glBindTexture(GL_TEXTURE_2D, id);
+    const GLint wrap = clamp ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)previous);
 }
 
 void Texture::destroy() {

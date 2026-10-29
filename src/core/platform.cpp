@@ -1,6 +1,7 @@
 #include "core/platform.h"
 #include "core/input_parity.h"
 #include <SDL3/SDL.h>
+#include <GL/glew.h>
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
@@ -263,7 +264,17 @@ bool Platform::processEvents() {
     return true;
 }
 
-void Platform::swapBuffers() { SDL_GL_SwapWindow(impl->window); }
+void Platform::swapBuffers() {
+    if (renderFront) {
+        glFlush();
+        return;
+    }
+    SDL_GL_SwapWindow(impl->window);
+}
+void Platform::setRenderFront(bool front) {
+    renderFront = front;
+    glDrawBuffer(front ? GL_FRONT : GL_BACK);
+}
 bool Platform::isRunning() const { return running; }
 bool Platform::hasJoystick() const {
     return impl && impl->joystick && SDL_JoystickConnected(impl->joystick);

@@ -35,7 +35,7 @@ public:
     // Player::updateDamageLevel: disabled (dead) at maxDamage.
     void updateDamageLevel() override;
     bool worldBox(float lo[3], float hi[3]) const override;
-    void setVelocity(const Point3F& velocity);
+    void setVelocity(const Point3F& velocity) override;
     // Player::applyImpulse: players ignore the angular part.
     void applyImpulse(const Point3F& impulse);
 
@@ -57,7 +57,7 @@ public:
     float getJetAbility(float& thrust, float& duration, float& jumpSpeed) const;
     // Player::getMomentum / setMomentum / displaceObject: a vehicle pushes
     // the player out of its way (Vehicle::advanceToCollision).
-    float mass() const { return dataFloat("mass", 1.0f); }
+    float mass() const { return effectiveMass; }
     Point3F getMomentum() const;
     void setMomentum(const Point3F& momentum);
     bool displaceObject(const Point3F& displacement);

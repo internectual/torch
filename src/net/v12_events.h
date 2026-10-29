@@ -133,6 +133,7 @@ class NetStringTable {
 public:
     std::pair<uint16_t, bool> getOrAdd(const std::string& value);
     bool set(uint16_t id, std::string value);
+    bool erase(uint16_t id);
     const std::string* get(uint16_t id) const;
     std::vector<std::pair<uint16_t, std::string>> entries() const;
     void clear() { values.clear(); }
