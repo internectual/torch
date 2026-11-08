@@ -21,6 +21,8 @@ struct Input {
     bool right = false;
     bool jump = false;
     bool jet = false;
+    bool up = false;   // moveup / movedown actions drive the z axis;
+    bool down = false; // jump and jet are triggers only
     bool fire = false;
     bool altFire = false;
     bool freeLook = false;
@@ -76,7 +78,7 @@ inline ClientMoveIn makeMove(const Input& input) {
     move.roll = angle(input.roll);
     move.x = axis((input.right ? 1.0f : 0.0f) - (input.left ? 1.0f : 0.0f));
     move.y = axis((input.forward ? 1.0f : 0.0f) - (input.backward ? 1.0f : 0.0f));
-    move.z = axis((input.jump ? 1.0f : 0.0f) - (input.jet ? 1.0f : 0.0f));
+    move.z = axis((input.up ? 1.0f : 0.0f) - (input.down ? 1.0f : 0.0f));
     move.trigger[0] = input.fire;
     move.trigger[1] = input.altFire;
     move.trigger[2] = input.jump;

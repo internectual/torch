@@ -3,7 +3,7 @@ set -euo pipefail
 
 torch=$1
 root=$(mktemp -d "${TMPDIR:-/tmp}/torch-script-deps.XXXXXX")
-display=:97
+display=:89
 xvfb_pid=
 cleanup() { [[ -n "$xvfb_pid" ]] && kill "$xvfb_pid" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT

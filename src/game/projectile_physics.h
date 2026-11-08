@@ -31,7 +31,8 @@ inline Point3F bounceVelocity(const Point3F& v, const Point3F& n, float friction
 
 // One tick. Returns false once the projectile stops at an armed contact.
 inline bool stepBallistic(Point3F& pos, Point3F& vel, float gravity, float elasticity,
-                          float friction, bool armed, const CastRay& cast) {
+                          float friction, bool armed, const CastRay& cast,
+                          Point3F* contactNormal = nullptr) {
     constexpr int MaxBounces = 5;      // sMaxBounceCount
     constexpr float Backoff = 0.05f;   // off the surface after a bounce
     vel.y += gravity * TickSeconds;
@@ -44,6 +45,7 @@ inline bool stepBallistic(Point3F& pos, Point3F& vel, float gravity, float elast
         if (armed) {
             pos = hit.point;
             vel = {0, 0, 0};
+            if (contactNormal) *contactNormal = hit.normal;
             return false;
         }
         vel = bounceVelocity(vel, hit.normal, friction, elasticity);

@@ -14,6 +14,8 @@
 #include "core/gui_geometry.h"
 #include "core/input_parity.h"
 #include "game/hud_parity.h"
+#include "game/eye_candy.h"
+#include "game/radar_hud.h"
 #include "script/script_engine.h"
 #include "sim/engine_classes.h"
 #include "script/torquescript.h"
@@ -168,7 +170,8 @@ static std::vector<std::string> guiChildren(ScriptObject* parent) {
         if (cls.find("Gui") != 0 && cls.find("Shell") != 0 && cls.find("Hud") != 0 &&
             cls != "GameTSCtrl" && cls != "VirtualScrollCtrl" && cls != "VirtualScrollContentCtrl")
             return;
-        names.push_back(engine.nameOrId(std::to_string(child->id)));
+        // By id: two controls can share a name (a dialog the script rebuilt), and the id says which.
+        names.push_back(std::to_string(engine.objectId(child)));
     };
     auto count = parent->internals.find("__childCount");
     if (count != parent->internals.end()) {
@@ -199,8 +202,7 @@ static void orderGuiChildren(const std::vector<std::pair<std::string, ScriptObje
                              GuiRenderer& renderer) {
     for (const auto& [key, object] : objects) {
         if (!object) continue;
-        const std::string parentName = object->name.empty() ? key : object->name;
-        GuiControl* parent = renderer.findControl(parentName);
+        GuiControl* parent = renderer.findControl(key);  // the object's own control, not another of its name
         if (!parent) continue;
         std::vector<GuiControl*> ordered;
         std::unordered_set<GuiControl*> included;
@@ -376,6 +378,7 @@ GuiRenderer::~GuiRenderer() {
 static std::string normalizeGuiClassName(const std::string& cn) {
     static const std::map<std::string, std::string> sShellToGui = {
         {"ShellTextEditCtrl",        "GuiTextEditCtrl"},
+        {"GuiLoginPasswordCtrl",     "GuiTextEditCtrl"},  // a text edit whose text is masked (the dialog sets password = 1)
         {"ShellToggleButton",        "GuiCheckBoxCtrl"},
         {"ShellRadioButton",         "GuiRadioCtrl"},
         {"ShellBitmapButton",        "GuiBitmapButtonCtrl"},
@@ -581,8 +584,9 @@ const char* GuiRenderer::scancodeToKeyName(int sc) {
 // Used to resolve remapped binds (e.g. toggleConsole) into scancodes.
 int GuiRenderer::keyNameToScancode(const std::string& name) {
     auto& t = scancodeKeyNameTable();
+    // Retail key names are case-insensitive ("G" in voiceBinds.cs is the g key).
     for (auto& [sc, nm] : t)
-        if (name == nm) return sc;
+        if (strcasecmp(name.c_str(), nm) == 0) return sc;
     return -1;
 }
 
@@ -2099,15 +2103,17 @@ static void computeContentExtent(GuiControl* ctl) {
 void GuiRenderer::launchPopupGeometry(const GuiControl* lm, float x, float y,
                                       float& popX, float& popY, float& popW, float& popH, float& lineH) {
     auto* font = Engine::instance().renderer().getFont();
-    lineH = 26.0f;
+    // Retail: 20px rows (separators take a row too) packed ~56px above the
+    // button, inside a strip that spans the button's width from the left edge.
+    lineH = 20.0f;
     float maxTextW = 0;
     if (font)
         for (auto& item : lm->menuItems)
             maxTextW = std::max(maxTextW, font->measure(item.text.c_str()).x);
-    popW = std::max(lm->extentX + 21.0f, maxTextW + 40.0f);
+    popW = std::max(lm->extentX, maxTextW + 20.0f);
     popH = lineH * (float)lm->menuItems.size() + 2.0f;
-    popX = x - 8.0f;
-    popY = y - popH - 6.0f;
+    popX = x - lm->posX;
+    popY = y - popH - 56.0f;
 }
 
 // Tab layout knobs live on the script object (GameGui.gui /
@@ -2155,47 +2161,34 @@ bool GuiRenderer::launchStyleTabs(const GuiControl* grp) {
     return false;
 }
 
-float GuiRenderer::launchTabWidth(const GuiControl* grp, int ti, float maxTabW) {
-    float textW = 60.f;
-    Font* f = nullptr;
-    if (ScriptObject* prof = getProfile(grp->profileName)) f = getProfileFont(prof);
-    if (!f) f = Engine::instance().renderer().getFont();
-    if (ti >= 0 && ti < (int)grp->tabs.size()) {
-        if (f) textW = f->measure(grp->tabs[ti].text.c_str()).x;
-        else textW = (float)grp->tabs[ti].text.size() * 9.0f;
-    }
-    // Label + dot zone; ref.png buttons measure ~55-56 GUI px wide.
-    return std::min(maxTabW, std::max(44.f, textW + 26.f));
+float GuiRenderer::launchTabWidth(const GuiControl*, int, float maxTabW) {
+    // Retail (LaunchToolbarDlg: maxTabWidth=160, stretchToFit=0) draws every
+    // lnch_Tab button at the full maxTabWidth, never sized to its label.
+    return maxTabW;
 }
 
 // LAUNCH sidebar popup list — renders ABOVE the button (ShellLaunchMenu).
 // Called from the top-most post pass in GuiRenderer::render().
 static void drawLaunchPopupList(Renderer& r, GuiControl* ctl, float x, float y) {
     auto* font = getProfileFont(getProfile(ctl->profileName));
-    const float lineH = 26.0f;
-    // Width: T2 sizes the popup to its widest item; never narrower than the
-    // button it belongs to (reference: 136px popup over a 115px button).
-    float maxTextW = 0;
-    if (font)
-        for (auto& item : ctl->menuItems)
-            maxTextW = std::max(maxTextW, font->measure(item.text.c_str()).x);
-    float popW = std::max(ctl->extentX + 21.0f, maxTextW + 40.0f);
-    float popH = lineH * (float)ctl->menuItems.size() + 2.0f;
-    float popX = x - 8.0f;
-    float popY = y - popH - 6.0f; // opens above the LAUNCH button
-    // Panel: shll_menufield is the game's own vertical teal-gradient strip
-    // (4x136, alpha fades top→bottom); lay it over a dark base so the fade
-    // matches the reference (#0D2023 → ~#133134).
-    r.drawRectFill({popX, popY, 0}, {popX + popW, popY + popH, 0}, {0.051f, 0.125f, 0.137f, 0.97f});
-    if (Texture* mf = getShellTex(r, "shll_menufield.png"); mf && mf->loaded)
-        drawTexRegion(r, mf, 0, 1, (float)mf->width, (float)mf->height - 2,
-                      popX, popY, popW, popH);
-    // Hairline frame (#145A4B measured off the reference)
+    float popX, popY, popW, popH, lineH;
+    GuiRenderer::launchPopupGeometry(ctl, x, y, popX, popY, popW, popH, lineH);
+    // Retail opens a full-height strip from the top of the screen down to the
+    // button and dims everything else (the LAUNCH button stays lit).
+    GuiControl* root = ctl;
+    float rootX = x, rootY = y;
+    for (; root->parent; root = root->parent) { rootX -= root->posX; rootY -= root->posY; }
+    const float rootW = root->extentX, rootH = root->extentY;
+    const ColorF dim{0, 0, 0, 0.62f};
+    const float btnR = x + ctl->extentX, btnB = y + ctl->extentY;
+    r.drawRectFill({rootX, rootY, 0}, {rootX + rootW, y, 0}, dim);                    // above
+    r.drawRectFill({btnR, y, 0}, {rootX + rootW, btnB, 0}, dim);                      // right of button
+    r.drawRectFill({rootX, btnB, 0}, {rootX + rootW, rootY + rootH, 0}, dim);         // below
+    const float stripX = popX, stripW = popW;
+    // Strip: retail paints it a flat, opaque teal (sampled ~#04535E top to
+    // bottom); the dimmed screen shows only around it.
+    r.drawRectFill({stripX, rootY, 0}, {stripX + stripW, y, 0}, {4 / 255.f, 83 / 255.f, 93 / 255.f, 1.0f});
     ColorF edge{0x14 / 255.f, 0x5A / 255.f, 0x4B / 255.f, 1};
-    r.drawRectFill({popX, popY, 0}, {popX + popW, popY + 1, 0}, edge);
-    r.drawRectFill({popX, popY + popH - 1, 0}, {popX + popW, popY + popH, 0}, edge);
-    r.drawRectFill({popX, popY, 0}, {popX + 1, popY + popH, 0}, edge);
-    r.drawRectFill({popX + popW - 1, popY, 0}, {popX + popW, popY + popH, 0}, edge);
     Texture* rolTex = getShellTex(r, "shll_bar_rol.png");
     Texture* sepTex = getShellTex(r, "shll_launch_sep.png");
     float iy = popY + 1;
@@ -2230,10 +2223,18 @@ static void drawLaunchPopupList(Renderer& r, GuiControl* ctl, float x, float y) 
     }
 }
 
+// ShellSliderCtrl with usePlusMinus: "LOW" and "HIGH" labels sit at the ends
+// of the track and select the extreme value when clicked.
+static float sliderEndLabelWidth(GuiControl* ctl, const char* text) {
+    Font* f = getProfileFont(getProfile(ctl->profileName));
+    return f ? f->measure(text).x + 6.0f : 30.0f;
+}
+
 // GuiPopUpMenuCtrl dropdown list — renders BELOW the control.
 // Called from the top-most post pass in GuiRenderer::render().
 static void drawPopupDropdownList(Renderer& r, GuiControl* ctl, float x, float y) {
-    auto* font = r.getFont();
+    auto* listProfile = getProfile(ctl->profileName);
+    auto* font = listProfile ? getProfileFont(listProfile) : r.getFont();
     float popX = x;
     float popY = y + ctl->extentY;
     float popW = ctl->extentX, lineH = 20;
@@ -2384,6 +2385,31 @@ static const std::array<std::array<int, 4>, 5>& toggleBitmapCells(Texture* tex) 
 
 static std::vector<int> frameSetOffsets(const GuiControl* control, const char* field);
 
+// The field of a server a browser column shows. The stock browser adds its columns by key
+// ($BrowserColumnName: 0 Server Name, 3 Ping, 4 Game Type, 5 Mission Name, 6 Rules Set,
+// 7 # Players (Bots), 9 IP Address, 10 Version, 11 Visibility), so the key says which field it is;
+// a browser built without keyed columns falls back to the column's own name.
+static std::string serverBrowserColumnKey(const GuiControl& ctl, size_t index) {
+    if (index < ctl.listColumns.size()) {
+        switch (ctl.listColumns[index].id) {
+            case 0: return "Name";
+            case 1: return "Status";
+            case 2: return "Favorite";
+            case 3: return "Ping";
+            case 4: return "Type";
+            case 5: return "Map";
+            case 6: return "Rules";
+            case 7: return "PlayersBots";
+            case 8: return "Cpu";
+            case 9: return "Address";
+            case 10: return "Version";
+            case 11: return "Visibility";
+            default: return "";
+        }
+    }
+    return index < ctl.sbColumns.size() ? ctl.sbColumns[index].name : std::string();
+}
+
 static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canvas,
     float scrollOfsX, float scrollOfsY, const ClipRect* clip)
 {
@@ -2405,7 +2431,6 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
 
 
     const std::string& cn = ctl->className;
-
     // GuiTextCtrl::onPreRender: a control bound to a console variable shows
     // its value (a text edit being typed in writes it back instead).
     if (!ctl->variable.empty() && ctl->variable[0] == '$' && ctl != gr->getFocused() &&
@@ -2556,6 +2581,21 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         }
         for (auto* child : ctl->children)
             renderControlRec(gr, child, canvas, scrollOfsX, scrollOfsY, clip);
+        // The t2launch RadarHUD belongs to PlayGui: hidden with it, under
+        // the dialogs pushed over it.
+        if (ctl->name == "PlayGui" && Engine::instance().hasGame()) {
+            // Sit above the HUDs along PlayGui's bottom-left edge (the team
+            // score / flag HUD grows with the number of teams).
+            float bottom = ctl->extentY;
+            const float strip = 2.0f * EyeCandy::RadarInset;
+            for (const GuiControl* child : ctl->children) {
+                if (!child || !child->visible || child->extentY >= ctl->extentY / 3.0f) continue;
+                const bool atBottom = child->posY + child->extentY >= ctl->extentY - 16.0f;
+                if (atBottom && child->posX < strip && child->posY > ctl->extentY / 2.0f)
+                    bottom = std::min(bottom, child->posY);
+            }
+            renderRadarHud(Engine::instance().game(), x, y, ctl->extentX, ctl->extentY, bottom);
+        }
         return;
     }
 
@@ -2789,6 +2829,54 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
         }
     } else if (cn == "GuiMLTextCtrl" || cn == "GuiMessageVectorCtrl") {
+        // Rich text inside a scroll control moves with the scroll position (a plain, top-anchored scroll;
+        // the console and message-vector views keep their own bottom-anchored handling).
+        if (cn == "GuiMLTextCtrl" && ctl->fields.find("messageVector") == ctl->fields.end()) {
+            for (GuiControl* sp = ctl->parent; sp; sp = sp->parent) {
+                if (sp->className != "GuiScrollCtrl") continue;
+                bool consoleChild = false;
+                std::function<void(GuiControl*)> find = [&](GuiControl* c) {
+                    for (auto* ch : c->children) {
+                        if (ch->className.find("Console") != std::string::npos) consoleChild = true;
+                        if (!consoleChild) find(ch);
+                    }
+                };
+                find(sp);
+                if (!consoleChild) { y -= sp->scrollY; x -= sp->scrollX; }
+                break;
+            }
+        }
+        // Torque clips a control to its ancestors' bounds, so rich text that grows past a plain container
+        // (the credits roll inside its pane) is cut at that container's edges, not drawn over the frame.
+        // Scroll controls and scripted containers with their own clipping are left to their own handling.
+        struct MlClip {
+            decltype(r)& renderer;
+            GuiScissorState saved;
+            bool on = false;
+            ~MlClip() {
+                if (!on) return;
+                renderer.flushSpriteBatch();
+                saved.restore();
+            }
+        } mlClip{r, {}, false};
+        if (ctl->parent && ctl->parent->className == "GuiControl" && ctl->parent->extentX > 0 && ctl->parent->extentY > 0) {
+            const auto [px, py] = guiControlAbsolutePosition(ctl->parent, canvas);
+            float cx = px + scrollOfsX, cy = py + scrollOfsY, cxe = cx + ctl->parent->extentX, cye = cy + ctl->parent->extentY;
+            if (clip) {
+                cx = std::max(cx, clip->x);
+                cy = std::max(cy, clip->y);
+                cxe = std::min(cxe, clip->x + clip->w);
+                cye = std::min(cye, clip->y + clip->h);
+            }
+            if (cxe > cx && cye > cy) {
+                r.flushSpriteBatch();
+                int sx, sy, sw, sh;
+                guiLogicalToScissor(s_renderViewport, s_renderDrawableHeight, cx, cy, cxe - cx, cye - cy, sx, sy, sw, sh);
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(sx, sy, sw, sh);
+                mlClip.on = true;
+            }
+        }
         // Rich text renderer — parses GuiMLTextCtrl markup tags
         auto vectorIt = ctl->fields.find("messageVector");
         if (vectorIt != ctl->fields.end()) {
@@ -3322,7 +3410,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             const std::string command = row.substr(0, tab);
             const std::string key = tab == std::string::npos ? std::string() : row.substr(tab + 1);
             ColorF rowColor = isSel ? selTc : tc;
-            Font* rowFont = font;
+            // Rows use the list profile's font (ShellTextArrayProfile: $ShellFont).
+            Font* rowFont = prof ? getProfileFont(prof) : font;
+            if (!rowFont) rowFont = font;
             auto styleIt = ctl->fields.find("rowStyle" + std::to_string(i));
             if (styleIt != ctl->fields.end()) {
                 const std::string prefix = "styleSet" + styleIt->second;
@@ -3412,9 +3502,19 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         }
                         rowFont->render(row.c_str(),x+44.0f,rowY+1.0f,rowColor,1.0f);
                     } else {
+                        // GuiTextListCtrl "columns" are start offsets, one per
+                        // TAB-separated cell ("0 200" puts the key column past a
+                        // 169px list, so retail never shows it).
+                        float keyX = 136.0f;
+                        const std::string cols = GuiShared::field(*ctl, "columns");
+                        if (!cols.empty()) {
+                            float first = 0, second = 0;
+                            const int n = std::sscanf(cols.c_str(), "%f %f", &first, &second);
+                            if (n >= 2) keyX = second;
+                        }
                         rowFont->render(command.c_str(), x + 3, rowY + 1, rowColor, 1.0f);
-                        if (!key.empty())
-                            rowFont->render(key.c_str(), x + 136, rowY + 1, rowColor, 1.0f);
+                        if (!key.empty() && x + keyX < x + ctl->extentX)
+                            rowFont->render(key.c_str(), x + keyX, rowY + 1, rowColor, 1.0f);
                     }
                 }
             }
@@ -3548,16 +3648,62 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         ColorF fc{0.4f,0.4f,0.5f,1}, kc{0.7f,0.7f,0.8f,1};
         auto* prof = getProfile(ctl->profileName);
         if (prof) { auto fi = prof->fields.find("fillColor"); if (fi != prof->fields.end()) parseColor(fi->second.toString(), fc); }
-        float barY = y + ctl->extentY * 0.4f;
-        float barH = ctl->extentY * 0.2f;
-        float barInset = ctl->usePlusMinus ? 16 : 0;
-        float barX = x + barInset;
-        float barW = ctl->extentX - barInset * 2;
         // Normalize value to 0..1
         float range = ctl->sliderMax - ctl->sliderMin;
         float norm = range > 0 ? (ctl->sliderValue - ctl->sliderMin) / range : 0.5f;
         if (norm < 0) norm = 0;
         if (norm > 1) norm = 1;
+        // ShellSliderProfile uses gui/shll_scroll: a horizontal scroll bar with
+        // the +/- arrows at the ends and a fixed-size thumb on the field.
+        const ScrollTex& sField = getScrollTex(r, "shll_scroll_horzfield.png");
+        const ScrollTex& sBar = getScrollTex(r, "shll_scroll_horzbar.png");
+        const ScrollTex& sBtn = getScrollTex(r, "shll_scroll_horzbuttons.png");
+        if (sField.tex && sBar.tex && sBtn.tex && sField.cell(1, 0)) {
+            const float g = 4.0f;
+            const float thickness = (float)sField.cell(1, 0)->h;
+            const float btnS = sBtn.cell(0, 0) ? (float)sBtn.cell(0, 0)->h : thickness + 8.0f;
+            const float arrowLen = btnS - 2.0f * g;
+            const float trackY = std::floor((ctl->extentY - thickness) * 0.5f);
+            const float btnY = y + trackY - g;
+            const float lowW = ctl->usePlusMinus ? sliderEndLabelWidth(ctl, "LOW") : 0.0f;
+            const float highW = ctl->usePlusMinus ? sliderEndLabelWidth(ctl, "HIGH") : 0.0f;
+            const float trackL = lowW;
+            const float rightArrowX = ctl->extentX - highW;
+            const float leftW = (float)sField.cell(0, 0)->w, rightW = (float)sField.cell(2, 0)->w;
+            const int state = ctl->hovered ? 1 : 0;
+            if (ctl->usePlusMinus) {
+                Font* lf = getProfileFont(getProfile(ctl->profileName));
+                ColorF lc{60 / 255.0f, 180 / 255.0f, 180 / 255.0f, 1};
+                if (auto* lp = getProfile(ctl->profileName)) {
+                    auto fi = lp->fields.find("fontColor");
+                    if (fi != lp->fields.end()) parseColor(fi->second.toString(), lc);
+                }
+                if (lf) {
+                    const float ty = y + (ctl->extentY - (float)lf->charHeight) * 0.5f;
+                    lf->render("LOW", x + 3, ty, lc, 1.0f);
+                    lf->render("HIGH", x + ctl->extentX - highW + 3, ty, lc, 1.0f);
+                }
+            }
+            drawT2Cell(r, sField, 0, 0, x + trackL, y + trackY, leftW, thickness);
+            const float midW = rightArrowX - trackL - leftW - rightW;
+            if (midW > 0) drawT2Cell(r, sField, 1, 0, x + trackL + leftW, y + trackY, midW, thickness);
+            drawT2Cell(r, sField, 2, 0, x + rightArrowX - rightW, y + trackY, rightW, thickness);
+            const float capL = (float)sBar.cell(0, 0)->w, capR = (float)sBar.cell(2, 0)->w;
+            const float thumbW = std::max(capL + capR - 2.0f * g, 10.0f);
+            const float travel = rightArrowX - trackL - thumbW;
+            const float thumbX = x + trackL + std::clamp(norm, 0.0f, 1.0f) * std::max(travel, 0.0f);
+            const float thumbH = (float)sBar.cell(0, 0)->h;
+            const float midT = thumbW - capL - capR + 2.0f * g;
+            drawT2Cell(r, sBar, 0, state, thumbX - g, btnY, capL, thumbH);
+            if (midT > 0) drawT2Cell(r, sBar, 1, state, thumbX - g + capL, btnY, midT, thumbH);
+            drawT2Cell(r, sBar, 2, state, thumbX - g + capL + std::max(midT, 0.0f), btnY, capR, thumbH);
+            return;
+        }
+        float barY = y + ctl->extentY * 0.4f;
+        float barH = ctl->extentY * 0.2f;
+        float barInset = ctl->usePlusMinus ? 16 : 0;
+        float barX = x + barInset;
+        float barW = ctl->extentX - barInset * 2;
         float knobX = barX + barW * norm;
         // Bar
         r.drawRectFill({barX, barY, 0}, {barX + barW, barY + barH, 0}, fc);
@@ -3699,24 +3845,33 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         ColorF fc{0.12f,0.12f,0.15f,1.0f}, txc{1,1,1,1};
         Font* paneTitleFont = font;
         auto* prof = getProfile(ctl->profileName);
+        // Shell panes use the retail skin named by the profile's bitmapBase:
+        // gui/shll (ShellPaneProfile) or gui/dlg (ShellDlgPaneProfile, the
+        // dialog frame). Both are a fill, a top glow and the "U" frame (a
+        // gradient strip down each side joined by a solid bottom band), under
+        // a title band with the title centred in it.
+        const std::string paneBase = prof && prof->fields.count("bitmapBase")
+            ? prof->fields["bitmapBase"].toString() : std::string();
+        const bool shllBase = paneBase.find("gui/shll") == 0;
+        const bool shellSkin = cn != "ShellDlgFrame" && (shllBase || paneBase.find("gui/dlg") == 0);
+        const char* skinPre = shllBase ? "shll_" : "dlg_";
         if (prof) {
             auto fi = prof->fields.find("fillColor"); if (fi != prof->fields.end()) parseColor(fi->second.toString(), fc);
             // Don't use profile fontColor for panes — it's designed for the original game's lighter title bars
             paneTitleFont = getProfileFont(prof);
         }
-        if (ctl->text == "SETTINGS") {
-            if (auto* doneProfile = getProfile("ShellButtonProfile")) {
-                paneTitleFont = getProfileFont(doneProfile);
-                auto color = doneProfile->fields.find("fontColor");
-                if (color != doneProfile->fields.end()) parseColor(color->second.toString(), txc);
-            }
+        if (shellSkin) fc = ColorF{1, 1, 1, 1}; // the fill texture carries its own alpha
+        else {
+            if (fc.a < 1.0f) fc.a = 1.0f; // force opaque
+            // Opaque dark background behind everything
+            r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.12f, 0.12f, 0.15f, 1.0f});
         }
-        if (fc.a < 1.0f) fc.a = 1.0f; // force opaque
-        // Opaque dark background behind everything
-        r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.12f, 0.12f, 0.15f, 1.0f});
+        // The body (fill, glow, title bar) is as wide as the inner edge of the
+        // "U" frame; the frame's gradient strips sit outside it.
+        const float paneInset = shellSkin ? 16.0f : 0.0f;
         // Fill background with fieldfill texture (small tile on top)
         const std::vector<BmpCell>* fillCells = nullptr;
-        Texture* fillTex = getShellTexWithCells(r, "dlg_fieldfill.png", fillCells);
+        Texture* fillTex = getShellTexWithCells(r, (std::string(skinPre) + "fieldfill.png").c_str(), fillCells);
         if (fillTex && fillTex->loaded) {
             auto& src = fillCells && fillCells->size() >= 1 ? (*fillCells)[0] : BmpCell{0,0,fillTex->width,fillTex->height};
             GLint oldS, oldT; glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &oldS); glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &oldT);
@@ -3726,17 +3881,41 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 ss->setUniform("uUseTexture",int32_t(1)); ss->setUniform("uTexture",int32_t(0));
                 glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, fillTex->id);
                 struct SV{float x,y,z;float u,v;float r,g,b,a;};
-                SV v[4]={{x,y,0,0,0,fc.r,fc.g,fc.b,fc.a},{x+ctl->extentX,y,0,ctl->extentX/src.w,0,fc.r,fc.g,fc.b,fc.a},{x,y+ctl->extentY,0,0,ctl->extentY/src.h,fc.r,fc.g,fc.b,fc.a},{x+ctl->extentX,y+ctl->extentY,0,ctl->extentX/src.w,ctl->extentY/src.h,fc.r,fc.g,fc.b,fc.a}};
+                const float fx=x+paneInset, fw=ctl->extentX-paneInset*2;
+                SV v[4]={{fx,y,0,0,0,fc.r,fc.g,fc.b,fc.a},{fx+fw,y,0,fw/src.w,0,fc.r,fc.g,fc.b,fc.a},{fx,y+ctl->extentY,0,0,ctl->extentY/src.h,fc.r,fc.g,fc.b,fc.a},{fx+fw,y+ctl->extentY,0,fw/src.w,ctl->extentY/src.h,fc.r,fc.g,fc.b,fc.a}};
                 uint32_t ids[]={0,1,2,1,3,2};
                 drawQuadBatch(v, sizeof(v), ids, sizeof(ids));
             }
             glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,oldS); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,oldT);
-        } else r.drawRectFill({x,y,0},{x+ctl->extentX,y+ctl->extentY,0},fc);
+        } else r.drawRectFill({x+paneInset,y,0},{x+ctl->extentX-paneInset,y+ctl->extentY,0},fc);
+        if (shellSkin) {
+            const float pw = ctl->extentX, ph = ctl->extentY;
+            // Top glow: the field gradient under the title bar, fading to the
+            // fill colour by its last row.
+            if (Texture* grade = getShellTex(r, (std::string(skinPre) + "fieldgrade.png").c_str())) {
+                const float srcH = (float)grade->height;
+                float gh = std::min(srcH, ph);
+                r.drawTexturedRectUV({x + paneInset, y, 0}, {x + pw - paneInset, y + gh, 0}, grade->id,
+                                     0, 0, 1, gh / srcH);
+            }
+            // Side strips: 16x238 gradient with the rounded bottom corner,
+            // anchored to the bottom; the right strip is the left mirrored.
+            if (Texture* end = getShellTex(r, (std::string(skinPre) + "frame_end.png").c_str())) {
+                float eh = std::min((float)end->height, ph);
+                float v0 = 1.0f - eh / (float)end->height;
+                float ew = (float)end->width;
+                r.drawTexturedRectUV({x, y + ph - eh, 0}, {x + ew, y + ph, 0}, end->id, 0, v0, 1, 1);
+                r.drawTexturedRectUV({x + pw - ew, y + ph - eh, 0}, {x + pw, y + ph, 0}, end->id, 1, v0, 0, 1);
+                // Solid bottom band between the corners
+                if (Texture* edge = getShellTex(r, (std::string(skinPre) + "frame_edge.png").c_str()))
+                    r.drawTexturedRect({x + ew, y + ph - (float)edge->height, 0}, {x + pw - ew, y + ph, 0}, edge->id);
+            }
+        }
         // Load textures for frame edges and title tab
         const std::vector<BmpCell>* edgeCells = nullptr;
-        Texture* edgeTex = getShellTexWithCells(r, "dlg_frame_edge.png", edgeCells);
+        Texture* edgeTex = getShellTexWithCells(r, (std::string(skinPre) + "frame_edge.png").c_str(), edgeCells);
         const std::vector<BmpCell>* tabCells = nullptr;
-        Texture* tabTex = getShellTexWithCells(r, "dlg_titletab.png", tabCells);
+        Texture* tabTex = getShellTexWithCells(r, (std::string(skinPre) + "titletab.png").c_str(), tabCells);
         bool hasTitle = !ctl->text.empty() && tabTex && tabTex->loaded;
         // Frame edges using dlg_frame_edge (only for ShellDlgFrame, not content panes)
         if (cn == "ShellDlgFrame" && edgeTex && edgeTex->loaded) {
@@ -3765,6 +3944,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             doEdge(x,y,ec.w,ctl->extentY,ec,false,true); // left
             doEdge(x+ctl->extentX-ec.w,y,ec.w,ctl->extentY,ec,false,true); // right
         }
+        const float tbx = x + paneInset, tbw = ctl->extentX - paneInset * 2;
         // Title tab (3-strip or full stretch)
         if (!ctl->text.empty() && tabTex && tabTex->loaded && tabCells && tabCells->size() >= 3) {
             int st = 0;
@@ -3775,7 +3955,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 ss3->bind();ss3->setUniform("uProjection",r.projection);ss3->setUniform("uView",r.view);
                 ss3->setUniform("uUseTexture",int32_t(1));ss3->setUniform("uTexture",int32_t(0));
                 glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,tabTex->id);
-                struct SV{float x,y,z;float u,v;float r,g,b,a;};
+                struct SV{float tbx,y,z;float u,v;float r,g,b,a;};
                 float ty=y-th*0.5f, bh=th;
                 uint32_t ids[]={0,1,2,1,3,2};
                 auto dq=[&](float qx,float qy,float qw,float qh,const BmpCell& s,bool tx){
@@ -3794,19 +3974,19 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         drawQuadBatch(v, sizeof(v), ids, sizeof(ids));
                     }
                 };
-                dq(x+4,ty,lw,bh,cL,false); dq(x+4+lw,ty,midW,bh,cM,true); dq(x+4+lw+midW,ty,rw,bh,cR,false);
+                dq(tbx+4,ty,lw,bh,cL,false); dq(tbx+4+lw,ty,midW,bh,cM,true); dq(tbx+4+lw+midW,ty,rw,bh,cR,false);
                 if (paneTitleFont) {
                     float toX, toY;
-                    float tx = x+4+lw+4;
+                    float tx = tbx+4+lw+4;
                     if (getTextOffset(prof, toX, toY)) { tx += toX; }
-                    bool shellPane = prof && prof->fields.count("bitmapBase") &&
-                                     prof->fields["bitmapBase"].toString().find("gui/shll") == 0;                    if (shellPane) {
+                    const bool shellPane = shellSkin;
+                    if (shellPane) {
                         // Shell panes (ShellPaneProfile): black title text
                         // centered in the pane width, sitting just below the
                         // bright band — matches the reference screenshot.
                         ColorF black{0.02f, 0.02f, 0.02f, 1};
                         float tw = paneTitleFont->measure(ctl->text.c_str()).x;
-                        paneTitleFont->render(ctl->text.c_str(), x + (ctl->extentX - tw) * 0.5f,
+                        paneTitleFont->render(ctl->text.c_str(), tbx + (tbw - tw) * 0.5f,
                                      y + 7.5f, black, 1.0f);
                     } else {
                         const float titleY = ty + (bh - (float)paneTitleFont->charHeight) * 0.5f;
@@ -3820,31 +4000,30 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 auto& cL = (*tabCells)[0]; // left cap cell
                 auto& cF = (*tabCells)[1]; // fill cell
                 float th = (float)cL.h; // use cell height (28), not full texture height (58)
-                float lw = (float)cL.w, midW = ctl->extentX - lw * 2;
+                float lw = (float)cL.w, midW = tbw - lw * 2;
                 if (midW < 0) midW = 0;
                 // Left cap at native cell size
-                r.drawTexturedRectUV({x, y, 0}, {x + lw, y + th, 0}, tabTex->id,
+                r.drawTexturedRectUV({tbx, y, 0}, {tbx + lw, y + th, 0}, tabTex->id,
                     (float)cL.x/tabTex->width, (float)cL.y/tabTex->height,
                     (float)(cL.x+cL.w)/tabTex->width, (float)(cL.y+cL.h)/tabTex->height);
                 // Right cap (left cap flipped horizontally)
-                r.drawTexturedRectUV({x + ctl->extentX - lw, y, 0}, {x + ctl->extentX, y + th, 0}, tabTex->id,
+                r.drawTexturedRectUV({tbx + tbw - lw, y, 0}, {tbx + tbw, y + th, 0}, tabTex->id,
                     (float)(cL.x+cL.w)/tabTex->width, (float)cL.y/tabTex->height,
                     (float)cL.x/tabTex->width, (float)(cL.y+cL.h)/tabTex->height);
                 // Middle fill stretched to cell height
-                r.drawTexturedRectUV({x + lw, y, 0}, {x + lw + midW, y + th, 0}, tabTex->id,
+                r.drawTexturedRectUV({tbx + lw, y, 0}, {tbx + lw + midW, y + th, 0}, tabTex->id,
                     (float)cF.x/tabTex->width, (float)cF.y/tabTex->height,
                     (float)(cF.x+cF.w)/tabTex->width, (float)(cF.y+cF.h)/tabTex->height);
                 if (paneTitleFont) {
-                    bool shellPane2 = prof && prof->fields.count("bitmapBase") &&
-                                      prof->fields["bitmapBase"].toString().find("gui/shll") == 0;
+                    const bool shellPane2 = shellSkin;
                     if (shellPane2) {
                         // Shell panes: black title centered below the band
                         ColorF black{0.02f, 0.02f, 0.02f, 1};
                         float tw = paneTitleFont->measure(ctl->text.c_str()).x;
-                        paneTitleFont->render(ctl->text.c_str(), x + (ctl->extentX - tw) * 0.5f,
+                        paneTitleFont->render(ctl->text.c_str(), tbx + (tbw - tw) * 0.5f,
                                      y + 7.5f, black, 1.0f);
                     } else {
-                        float tx = x + lw + 4;
+                        float tx = tbx + lw + 4;
                         float titleY = y + (th - (float)paneTitleFont->charHeight) * 0.5f;
                         float toX, toY;
                         if (getTextOffset(prof, toX, toY)) { tx += toX; titleY += toY; }
@@ -3853,24 +4032,24 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 }
             } else if (tabTex && tabTex->loaded) {
                 float th = (float)tabTex->height;
-                r.drawTexturedRect({x, y, 0}, {x + ctl->extentX, y + th, 0}, tabTex->id);
+                r.drawTexturedRect({tbx, y, 0}, {tbx + tbw, y + th, 0}, tabTex->id);
                 if (font) {
                     font = getProfileFont(prof);
-                    bool shellPane3 = prof && prof->fields.count("bitmapBase") &&
-                                      prof->fields["bitmapBase"].toString().find("gui/shll") == 0;                    if (shellPane3) {
+                    const bool shellPane3 = shellSkin;
+                    if (shellPane3) {
                         ColorF black{0.02f, 0.02f, 0.02f, 1};
                         float tw = font->measure(ctl->text.c_str()).x;
-                        font->render(ctl->text.c_str(), x + (ctl->extentX - tw) * 0.5f,
+                        font->render(ctl->text.c_str(), tbx + (tbw - tw) * 0.5f,
                                      y + 7.5f, black, 1.0f);
                     } else {
-                        float tx = x + 8, ty = y + 2;
+                        float tx = tbx + 8, ty = y + 2;
                         float toX, toY;
                         if (getTextOffset(prof, toX, toY)) { tx += toX; ty += toY; }
                         font->render(ctl->text.c_str(), tx, ty, txc, 1.0f);
                     }
                 }
             } else if (font) {
-                font->render(ctl->text.c_str(), x + 6, y + 4, txc, 1.5f);
+                font->render(ctl->text.c_str(), tbx + 6, y + 4, txc, 1.5f);
             }
         }
     } else if (cn == "ShellTabButton" || cn == "GuiTabPageCtrl") {
@@ -3957,31 +4136,26 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             // the other stock shell buttons. Use the engine's native cell
             // detection and state ordering rather than hand-slicing a PNG.
             {
-                float tw = ctl->extentX + (isSelected ? 6.f : 0.f);
+                float tw = ctl->extentX;
                 float th = ctl->extentY;
-                Texture* shellTex = nullptr;
-                const std::vector<T2Cell>* shellCells = t2SkinArray(r, "shll_button.png", shellTex);
-                if (shellTex && shellTex->loaded && shellCells && shellCells->size() >= 9) {
-                    constexpr int states = 3;
-                    // A selected tab is highlighted, not pressed. The pressed
-                    // column has the inward "n" shape used only while clicking;
-                    // the rollover column is the stock active-tab "c" bracket.
-                    const int state = (isSelected || ctl->hovered) ? 1 : 0;
-                    const T2Cell& left = (*shellCells)[state];
-                    const T2Cell& middle = (*shellCells)[states + state];
-                    const T2Cell& right = (*shellCells)[2 * states + state];
-                    const float scale = left.h > 0 ? th / (float)left.h : 1.0f;
-                    const float leftW = left.w * scale;
-                    const float rightW = right.w * scale;
-                    const float middleW = std::max(0.0f, tw - leftW - rightW);
-                    const float drawnH = left.h * scale;
-                    const float drawnY = y + (th - drawnH) * 0.5f;
-                    drawTexRegion(r, shellTex, left.x, left.y, left.w, left.h,
-                                  x, drawnY, leftW, drawnH);
-                    drawTexRegion(r, shellTex, middle.x, middle.y, middle.w, middle.h,
-                                  x + leftW, drawnY, middleW, drawnH);
-                    drawTexRegion(r, shellTex, right.x, right.y, right.w, right.h,
-                                  x + leftW + middleW, drawnY, rightW, drawnH);
+                // shll_tabbutton (102x123): 3 pieces (left cap, middle, right
+                // cap) as rows by 3 states (normal, hot, selected) as columns,
+                // 34x41 cells. The right cap carries the bar that joins the tab
+                // to the pane's C frame: a dark tail normally, bright when hot
+                // or selected.
+                Texture* tabArt = t2Bitmap(r, "gui/shll_tabbutton");
+                if (tabArt && tabArt->loaded && tabArt->width == 102 && tabArt->height == 123) {
+                    const int state = (isSelected || ctl->hovered) ? 1 : 0; // the bright bar; column 2 is the pressed art
+                    // Rows are separate arrays: the left cap and middle cells
+                    // are 18 wide, the right cap (the bar) 34 wide; all 41 tall.
+                    constexpr float capW = 18.0f, barW = 34.0f, chh = 41.0f;
+                    const float drawnY = y + (th - chh) * 0.5f;
+                    const float midW = std::max(0.0f, tw - capW - barW);
+                    // Sample half a texel inside each cell so the linear filter
+                    // does not pull in the neighbouring state's glow column.
+                    drawTexRegion(r, tabArt, state * capW, 0, capW - 0.5f, chh, x, drawnY, capW, chh);
+                    drawTexRegion(r, tabArt, state * capW + 0.5f, chh, capW - 1.0f, chh, x + capW, drawnY, midW, chh);
+                    drawTexRegion(r, tabArt, state * barW + 0.5f, chh * 2, barW - 1.0f, chh, x + tw - barW, drawnY, barW, chh);
                 } else {
                     r.drawRectFill({x, y, 0}, {x + tw, y + th, 0},
                                    isSelected ? ColorF{0.2f, 0.7f, 0.65f, 1}
@@ -3990,13 +4164,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
             if (tabFont && !ctl->text.empty()) {
                 const float textWidth = tabFont->measure(ctl->text.c_str()).x;
-                const float availableTextWidth = std::max(0.0f, ctl->extentX - 8.0f);
+                const float availableTextWidth = std::max(0.0f, ctl->extentX - 34.0f - 8.0f);
                 const float textScale = textWidth > availableTextWidth && textWidth > 0.0f
                     ? availableTextWidth / textWidth : 1.0f;
                 const float drawnTextWidth = textWidth * textScale;
                 float tx2 = x + textOfsX;
                 if (cn == "ShellTabButton" || justify == "center")
-                    tx2 = x + (ctl->extentX - drawnTextWidth) * 0.5f;
+                    tx2 = x + (ctl->extentX - 34.0f - drawnTextWidth) * 0.5f + 5.0f; // centred on the art, left of the bar
                 else if (justify == "right")
                     tx2 = x + ctl->extentX - drawnTextWidth - textOfsX;
                 float ty2 = y + (ctl->extentY - (float)tabFont->charHeight * textScale) * 0.5f + textOfsY;
@@ -4022,33 +4196,38 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         }
         // Closed popup: T2 renders a slim pulldown button vertically centered
         // in the control extent, with horizontally centered value text.
+        // The retail art carries ~8px of glow margin per side, so the visible
+        // button sits inset from the control's extent (labels abut it).
+        const float inset = std::min(8.0f, ctl->extentX * 0.25f);
+        const float bx = x + inset, bw = ctl->extentX - inset * 2.0f;
         float slimH = 20.0f;
         float slimY = y + (ctl->extentY - slimH) * 0.5f;
-        if (!drawShellNinePatch(r, "shll_pulldown", x, slimY, ctl->extentX, slimH)) {
+        if (!drawShellNinePatch(r, "shll_pulldown", bx, slimY, bw, slimH)) {
             Texture* bgTex = getShellTex(r, "shll_entryfield.png");
             if (bgTex && bgTex->loaded)
-                r.drawTexturedRect({x, slimY, 0}, {x + ctl->extentX, slimY + slimH, 0}, bgTex->id);
+                r.drawTexturedRect({bx, slimY, 0}, {bx + bw, slimY + slimH, 0}, bgTex->id);
             else
-                r.drawRectFill({x, slimY, 0}, {x + ctl->extentX, slimY + slimH, 0}, fc);
+                r.drawRectFill({bx, slimY, 0}, {bx + bw, slimY + slimH, 0}, fc);
         }
         // Dropdown arrow indicator (triangle pointing down)
-        float arrX = x + ctl->extentX - 16;
+        float arrX = bx + bw - 16;
         float arrY = slimY + (slimH - 8) * 0.5f;
         r.drawRectFill({arrX, arrY, 0}, {arrX + 11, arrY + 8, 0}, {0.25f, 0.5f, 0.5f, 1});
         r.drawRectFill({arrX + 2, arrY + 2, 0}, {arrX + 9, arrY + 3, 0}, {0.08f, 0.28f, 0.28f, 1});
         r.drawRectFill({arrX + 3, arrY + 4, 0}, {arrX + 8, arrY + 5, 0}, {0.08f, 0.28f, 0.28f, 1});
         r.drawRectFill({arrX + 4, arrY + 6, 0}, {arrX + 7, arrY + 7, 0}, {0.08f, 0.28f, 0.28f, 1});
-        if (font && !ctl->text.empty()) {
+        Font* popFont = prof ? getProfileFont(prof) : font;
+        if (popFont && !ctl->text.empty()) {
             // Horizontally centered; truncate with "..." when too wide for the arrow area
             std::string txt = ctl->text;
-            float maxW = ctl->extentX - 24.0f;
-            if (font->measure(txt.c_str()).x > maxW) {
-                while (txt.size() > 1 && font->measure((txt + "...").c_str()).x > maxW)
+            float maxW = bw - 24.0f;
+            if (popFont->measure(txt.c_str()).x > maxW) {
+                while (txt.size() > 1 && popFont->measure((txt + "...").c_str()).x > maxW)
                     txt.pop_back();
                 txt += "...";
             }
-            float tx = x + 8.0f + (maxW - font->measure(txt.c_str()).x) * 0.5f;
-            font->render(txt.c_str(), tx, slimY + (slimH - (float)font->charHeight) * 0.5f, txc, 1.0f, true);
+            float tx = bx + 8.0f + (maxW - popFont->measure(txt.c_str()).x) * 0.5f;
+            popFont->render(txt.c_str(), tx, slimY + (slimH - (float)popFont->charHeight) * 0.5f, txc, 1.0f, true);
         }
         // Dropdown list when open — drawn in the top-most post pass so later
         // siblings/overlays don't paint over it.
@@ -4173,7 +4352,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             float botH = vField.cell(2, 0) ? (float)vField.cell(2, 0)->h : 4.0f;
 
             // Up arrow flush at the top, then the 3-piece track.
-            if (vBtn.tex) drawT2Cell(r, vBtn, 0, 0, btnX, y, btnS, btnS);
+            if (vBtn.tex) drawT2Cell(r, vBtn, 0, maxScroll > 0 ? 0 : 3, btnX, y, btnS, btnS);
             drawT2Cell(r, vField, 0, 0, trackX, y + g + arrowLen, thickness, topH);
             float midY = y + g + arrowLen + topH;
             float midH = downArrowY - arrowLen - topH - botH;
@@ -4218,7 +4397,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
 
             // Down arrow last so it covers the track's bottom edge.
-            if (vBtn.tex) drawT2Cell(r, vBtn, 1, 0, btnX, y + downArrowY - g, btnS, btnS);
+            if (vBtn.tex) drawT2Cell(r, vBtn, 1, maxScroll > 0 ? 0 : 3, btnX, y + downArrowY - g, btnS, btnS);
         }
         // Horizontal scrollbar: left/right arrows + 3-piece track + 3-piece thumb.
         if (hasH) {
@@ -4236,7 +4415,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             float btnY = y + trackY - g;
 
             // Left arrow flush at the left, then the 3-piece track.
-            if (hBtn.tex) drawT2Cell(r, hBtn, 0, 0, x, btnY, btnS, btnS);
+            if (hBtn.tex) drawT2Cell(r, hBtn, 0, maxScrollX > 0 ? 0 : std::min(3, hBtn.states - 1), x, btnY, btnS, btnS);
             drawT2Cell(r, hField, 0, 0, x + trackL, y + trackY, leftW, thickness);
             float midX = x + trackL + leftW;
             float midW = rightArrowX - arrowLen - leftW - rightW;
@@ -4269,7 +4448,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
 
             // Right arrow last, then the scale corner (T2 scale.png) joining the
             // two bars at the bottom-right.
-            if (hBtn.tex) drawT2Cell(r, hBtn, 1, 0, x + rightArrowX - g, btnY, btnS, btnS);
+            if (hBtn.tex) drawT2Cell(r, hBtn, 1, maxScrollX > 0 ? 0 : std::min(3, hBtn.states - 1), x + rightArrowX - g, btnY, btnS, btnS);
             if (hasV && scale.tex) {
                 const T2Cell* cc = scale.cell(0, 3);
                 if (cc) drawT2Cell(r, scale, 0, 3, x + rightArrowX + arrowLen - g, btnY, (float)cc->w, (float)cc->h);
@@ -4277,10 +4456,14 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         }
         return; // Don't do default child rendering below
     } else if (cn == "GuiServerBrowser") {
-        // Server browser: table with column headers and rows
+        // Server browser: a column header and one row per server. With the stock browser's header bitmap this
+        // is the retail look: rows straight on the pane (no fill), the profile's font and colours, and the
+        // shll_bar art behind the hovered and selected rows.
+        const std::string headerBitmap = GuiShared::field(*ctl, "headerBitmap");
+        const bool retail = !headerBitmap.empty() && !ctl->listColumns.empty();
         ColorF bg{0.15f,0.15f,0.2f,1}, headerBg{0.25f,0.25f,0.35f,1}, altRow{0.18f,0.18f,0.24f,1};
         ColorF selBg{0.3f,0.4f,0.6f,1}, tc{0.9f,0.9f,1,1}, headerTc{1,1,1,1};
-        r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, bg);
+        if (!retail) r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, bg);
         float rowH = 18;
         float headerH = 20;
         float availW = ctl->extentX;
@@ -4288,6 +4471,16 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         if (Engine::instance().timer().now() - ctl->sbLastQueryTime > 0.5) {
             ctl->sbLastQueryTime = Engine::instance().timer().now();
             ctl->sbServers = Engine::instance().network().getServerList();
+            // The favorites the stock prefs hold: $pref::ServerBrowser::Favorite[i] = name TAB address.
+            ctl->sbFavorites.clear();
+            if (auto* ts = Engine::instance().script().ts()) {
+                const int count = std::clamp(ts->getGlobal("$pref::ServerBrowser::FavoriteCount").toInt(), 0, 512);
+                for (int fi = 0; fi < count; ++fi) {
+                    const std::string entry = ts->getGlobal("$pref::ServerBrowser::Favorite[" + std::to_string(fi) + "]").toString();
+                    const size_t tab = entry.find('\t');
+                    if (tab != std::string::npos) ctl->sbFavorites.insert(entry.substr(tab + 1));
+                }
+            }
         }
         // If no columns defined, set up defaults
         if (ctl->sbColumns.empty()) {
@@ -4299,14 +4492,46 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 {"Players",  availW * 0.15f, true}
             };
         }
-        // Header row: the ShellFancyArray header art when the browser names
-        // its headerBitmap (GameGui.gui's GMJ_Browser does), rows of its
-        // rowHeight below it.
-        const std::string headerBitmap = GuiShared::field(*ctl, "headerBitmap");
-        if (!headerBitmap.empty() && !ctl->listColumns.empty()) {
+        // The profile's font and its colours: normal, rollover, selected; the mod colours (4-6) and the
+        // colours of a server on a different build (7-9).
+        auto* prof = getProfile(ctl->profileName);
+        Font* rowFont = retail && prof ? getProfileFont(prof) : nullptr;
+        if (!rowFont) rowFont = font;
+        ColorF pc[10];
+        for (auto& c : pc) c = {1, 1, 1, 1};
+        if (prof) profileFontColors(prof, pc);
+        if (retail) {
             headerH = drawFancyArrayHeader(r, *ctl, headerBitmap, x, y);
             const std::string rowHeight = GuiShared::field(*ctl, "rowHeight");
             if (!rowHeight.empty() && atof(rowHeight.c_str()) > 0) rowH = (float)atof(rowHeight.c_str());
+            // The sort arrow sits at the right of the sorted column's tab.
+            if (ctl->sbSortCol >= 0 && ctl->sbSortCol < (int)ctl->listColumns.size()) {
+                const std::string arrowBitmap = GuiShared::field(*ctl, "sortArrowBitmap");
+                Texture* arrow = t2Bitmap(r, arrowBitmap.empty() ? "gui/shll_sortarrow" : arrowBitmap);
+                if (arrow && arrow->loaded) {
+                    float ax = x;
+                    for (int ci = 0; ci < ctl->sbSortCol; ++ci) ax += ctl->sbColumns[(size_t)ci].width;
+                    const float aw = (float)arrow->width, ah = (float)arrow->height;
+                    const float left = ax + ctl->sbColumns[(size_t)ctl->sbSortCol].width - aw - 6;
+                    const float top = y + (headerH - ah) * 0.5f + 1;
+                    // Increasing points up; decreasing is the same art flipped.
+                    if (ctl->sbSortInc) r.drawTexturedRectUV({left, top, 0}, {left + aw, top + ah, 0}, arrow->id, 0, 0, 1, 1);
+                    else r.drawTexturedRectUV({left, top, 0}, {left + aw, top + ah, 0}, arrow->id, 0, 1, 1, 0);
+                }
+            }
+            // Dragging a column: mark where it will land, and show its label at the pointer.
+            if (ctl->sbDragActive && ctl->sbDropCol >= 0) {
+                float edge = x;
+                for (int ci = 0; ci < ctl->sbDropCol; ++ci) edge += ctl->sbColumns[(size_t)ci].width;
+                if (ctl->sbDropCol > ctl->sbPressCol) edge += ctl->sbColumns[(size_t)ctl->sbDropCol].width;
+                r.drawRectFill({edge - 1, y, 0}, {edge + 1, y + headerH, 0}, {pc[1].r, pc[1].g, pc[1].b, 1});
+                if (ctl->sbPressCol < (int)ctl->sbColumns.size()) {
+                    int dmx = 0, dmy = 0;
+                    gr->mapMouse(Engine::instance().platform().input().mouseX, Engine::instance().platform().input().mouseY, dmx, dmy);
+                    const std::string label = ctl->sbColumns[(size_t)ctl->sbPressCol].name;
+                    if (font) font->render(label.c_str(), (float)dmx - 10, y + 1, {pc[1].r, pc[1].g, pc[1].b, 0.9f}, 1.0f);
+                }
+            }
         } else {
             float hx = x;
             for (size_t ci = 0; ci < ctl->sbColumns.size(); ci++) {
@@ -4327,57 +4552,184 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         auto& servers = ctl->sbServers;
         // Sort
         if (ctl->sbSortCol >= 0) {
-            std::sort(servers.begin(), servers.end(), [&](const auto& a, const auto& b) {
-                auto cmp = [](const std::string& sa, const std::string& sb) -> bool {
-                    // Try numeric comparison first
-                    char* ea, *eb;
-                    double da = strtod(sa.c_str(), &ea);
-                    double db = strtod(sb.c_str(), &eb);
-                    if (*ea == 0 && *eb == 0) return da < db;
-                    return sa < sb;
-                };
-                bool less = false;
-                const std::string key = ctl->sbColumns[ctl->sbSortCol].name;
-                if (key == "Name") less = cmp(a.name, b.name);
-                else if (key == "Map") less = cmp(a.map, b.map);
-                else if (key == "Type" || key == "GameType") less = cmp(a.gameType, b.gameType);
-                else if (key == "Ping") less = a.ping < b.ping;
-                else if (key == "Players") less = (a.numPlayers + a.maxPlayers * 1000) < (b.numPlayers + b.maxPlayers * 1000);
-                else if (key == "Bots") less = a.numBots < b.numBots;
-                else if (key == "Address") less = a.addr.toString() < b.addr.toString();
-                else if (key == "Password") less = a.password < b.password;
-                else if (key == "Tournament") less = a.tournament < b.tournament;
-                else less = a.name < b.name;
-                return ctl->sbSortInc ? less : !less;
+            // A strict ordering: the direction swaps the operands (not the result), and servers that tie on the
+            // column fall back to their address, so equal rows never trade places from one frame to the next.
+            const std::string sortKey = serverBrowserColumnKey(*ctl, (size_t)ctl->sbSortCol);
+            auto cmp = [](const std::string& sa, const std::string& sb) -> bool {
+                // Try numeric comparison first
+                char* ea, *eb;
+                double da = strtod(sa.c_str(), &ea);
+                double db = strtod(sb.c_str(), &eb);
+                if (*ea == 0 && *eb == 0 && !sa.empty() && !sb.empty()) return da < db;
+                return sa < sb;
+            };
+            auto columnLess = [&](const NetworkManager::ServerInfo& a, const NetworkManager::ServerInfo& b) {
+                const std::string& key = sortKey;
+                if (key == "Name") return cmp(a.name, b.name);
+                if (key == "Map") return cmp(a.map, b.map);
+                if (key == "Type" || key == "GameType") return cmp(a.gameType, b.gameType);
+                if (key == "Ping") return a.ping < b.ping;
+                if (key == "Players" || key == "PlayersBots")
+                    return a.numPlayers != b.numPlayers ? a.numPlayers < b.numPlayers : a.maxPlayers < b.maxPlayers;
+                if (key == "Rules") return cmp(a.mod, b.mod);
+                if (key == "Version") return a.build < b.build;
+                if (key == "Visibility") return a.highVisibility() < b.highVisibility();
+                if (key == "Status") return a.status < b.status;
+                if (key == "Cpu") return a.cpuMhz < b.cpuMhz;
+                if (key == "Favorite") return ctl->sbFavorites.count(a.addr.toString()) > ctl->sbFavorites.count(b.addr.toString());
+                if (key == "Bots") return a.numBots < b.numBots;
+                if (key == "Address") return a.addr.toString() < b.addr.toString();
+                if (key == "Password") return a.password < b.password;
+                if (key == "Tournament") return a.tournament < b.tournament;
+                return cmp(a.name, b.name);
+            };
+            const bool inc = ctl->sbSortInc;
+            std::stable_sort(servers.begin(), servers.end(), [&](const auto& a, const auto& b) {
+                if (columnLess(a, b)) return inc;
+                if (columnLess(b, a)) return !inc;
+                return a.addr.toString() < b.addr.toString();
             });
         }
+        int hoverRow = -1;
+        {
+            int mmx = 0, mmy = 0;
+            gr->mapMouse(Engine::instance().platform().input().mouseX, Engine::instance().platform().input().mouseY, mmx, mmy);
+            if (mmx >= x && mmx < x + availW && mmy >= y + headerH && mmy < y + ctl->extentY && !ctl->sbDragActive)
+                hoverRow = (int)((mmy - (y + headerH)) / rowH);
+        }
+        Texture* barActive = retail ? r.loadTexture("textures/gui/shll_bar_act.png") : nullptr;
+        Texture* barRollover = retail ? r.loadTexture("textures/gui/shll_bar_rol.png") : nullptr;
         int scrollOff = (int)(ctl->scrollY / rowH);
         for (int i = scrollOff; i < (int)servers.size() && (i - scrollOff) < visRows; i++, ry += rowH) {
-            bool sel = (i == ctl->sbSelected);
-            r.drawRectFill({x, ry, 0}, {x + availW, ry + rowH, 0}, sel ? selBg : ((i & 1) ? altRow : bg));
+            const bool sel = (i == ctl->sbSelected);
+            const bool hover = retail && (i - scrollOff) == hoverRow;
+            if (!retail) {
+                r.drawRectFill({x, ry, 0}, {x + availW, ry + rowH, 0}, sel ? selBg : ((i & 1) ? altRow : bg));
+            } else if (sel || hover) {
+                Texture* bar = sel ? barActive : barRollover;
+                const float barH = bar && bar->loaded ? std::min((float)bar->height, rowH) : rowH;
+                const float by = ry + (rowH - barH) * 0.5f;
+                if (bar && bar->loaded) r.drawTexturedRect({x, by, 0}, {x + availW, by + barH, 0}, bar->id);
+                else r.drawRectFill({x, ry, 0}, {x + availW, ry + rowH, 0}, sel ? ColorF{0.1f, 0.5f, 0.4f, 1} : ColorF{0.1f, 0.3f, 0.3f, 1});
+            }
+            // Text colour: the profile's normal / rollover / selected; a server on another build is greyed.
+            const bool otherBuild = retail && servers[i].build != T2Version::build();
+            const int shade = sel ? 2 : hover ? 1 : 0;  // normal, rollover, selected
+            ColorF rowColor = otherBuild ? pc[7 + shade] : (shade == 0 ? pc[0] : shade == 1 ? pc[1] : pc[3]);
+            if (!retail) rowColor = tc;
             float rx = x;
             char buf[256];
             for (size_t ci = 0; ci < ctl->sbColumns.size(); ci++) {
                 float cw = ctl->sbColumns[ci].width;
-                if (ci == ctl->sbColumns.size() - 1) cw = availW - (rx - x);
+                if (ci == ctl->sbColumns.size() - 1 && !retail) cw = availW - (rx - x);
                 std::string val;
-                const std::string& key = ctl->sbColumns[ci].name;
+                const std::string key = serverBrowserColumnKey(*ctl, ci);
                 if (key == "Name") val = servers[i].name;
                 else if (key == "Map") val = servers[i].map;
                 else if (key == "Type" || key == "GameType") val = servers[i].gameType;
                 else if (key == "Ping") { snprintf(buf, sizeof(buf), "%d", servers[i].ping); val = buf; }
                 else if (key == "Players") { snprintf(buf, sizeof(buf), "%d/%d", servers[i].numPlayers, servers[i].maxPlayers); val = buf; }
+                else if (key == "PlayersBots") {
+                    snprintf(buf, sizeof(buf), "%d/%d (%d)", servers[i].numPlayers, servers[i].maxPlayers, servers[i].numBots);
+                    val = buf;
+                }
+                else if (key == "Rules") val = servers[i].mod;
+                else if (key == "Version") { snprintf(buf, sizeof(buf), "%u", servers[i].build); val = buf; }
+                else if (key == "Visibility") val = servers[i].highVisibility() ? "DISTANCE" : "SPEED";
+                else if (key == "Cpu") { if (servers[i].cpuMhz) { snprintf(buf, sizeof(buf), "%u", (unsigned)servers[i].cpuMhz); val = buf; } }
+                else if (key == "Favorite") {
+                    if (ctl->sbFavorites.count(servers[i].addr.toString())) {
+                        Texture* star = r.loadTexture(((sel || hover) ? "textures/gui/shll_icon_favorite_hi.png" : "textures/gui/shll_icon_favorite.png"));
+                        if (star && star->loaded) {
+                            const float h = std::min((float)star->height, rowH - 1.0f);
+                            const float w = star->width * (h / star->height);
+                            r.drawTexturedRect({rx + 2, ry + (rowH - h) * 0.5f, 0}, {rx + 2 + w, ry + (rowH - h) * 0.5f + h, 0}, star->id);
+                        }
+                    }
+                }
+                else if (key == "Status") {
+                    // The status icons the server's flags show: dedicated, passworded, Linux (penguin), tournament.
+                    struct Icon { uint8_t bit; const char* texture; };
+                    float ix = rx + 2;
+                    for (const Icon& icon : {Icon{0x01, "dedicated"}, Icon{0x02, "passworded"}, Icon{0x04, "penguin"}, Icon{0x08, "tourney"}}) {
+                        if (!(servers[i].status & icon.bit)) continue;
+                        // The _hi art is the highlighted (rollover / selected) variant; the penguin has none.
+                        std::string name = std::string("textures/gui/shll_icon_") + icon.texture + ((sel || hover) ? "_hi.png" : ".png");
+                        Texture* tex = r.loadTexture(name.c_str());
+                        if (!tex || !tex->loaded) tex = r.loadTexture((std::string("textures/gui/shll_icon_") + icon.texture + ".png").c_str());
+                        if (!tex || !tex->loaded) continue;
+                        const float h = std::min((float)tex->height, rowH - 1.0f);
+                        const float w = tex->width * (h / tex->height);
+                        if (ix + w > rx + cw) break;
+                        r.drawTexturedRect({ix, ry + (rowH - h) * 0.5f, 0}, {ix + w, ry + (rowH - h) * 0.5f + h, 0}, tex->id);
+                        ix += w + 1;
+                    }
+                }
                 else if (key == "Bots") { snprintf(buf, sizeof(buf), "%d", servers[i].numBots); val = buf; }
                 else if (key == "Address") val = servers[i].addr.toString();
                 else if (key == "Password") val = servers[i].password ? "Yes" : "";
                 else if (key == "Tournament") val = servers[i].tournament ? "Yes" : "";
-                if (!val.empty() && font)
-                    font->render(val.c_str(), rx + 3, ry + 1, tc, 1.0f);
+                if (!val.empty() && rowFont) {
+                    // A value wider than its column is cut at the column's edge, not drawn over the next.
+                    while (!val.empty() && rowFont->measure(val.c_str(), 1.0f).x > cw - 6) val.pop_back();
+                    ColorF color = rowColor;
+                    // The rules-set column shows the mod in the profile's mod colours.
+                    if (retail && key == "Rules" && !otherBuild) color = shade == 0 ? pc[4] : shade == 1 ? pc[5] : pc[6];
+                    rowFont->render(val.c_str(), rx + 3, ry + (rowH - rowFont->charHeight) * 0.5f, color, 1.0f);
+                }
                 rx += cw;
             }
         }
         // Content height for scroll container
         ctl->contentH = headerH + servers.size() * rowH;
+    } else if (cn == "ShellWindowCtrl") {
+        // A shell window (the server info window): a translucent body with a teal border, a title tab
+        // along the top with its text, and the close button at the tab's right end.
+        auto* prof = getProfile(ctl->profileName);
+        ColorF border{3 / 255.f, 124 / 255.f, 134 / 255.f, 1};
+        ColorF titleColor{5 / 255.f, 5 / 255.f, 5 / 255.f, 1};
+        if (prof) {
+            auto bi = prof->fields.find("borderColor");
+            if (bi != prof->fields.end()) parseColor(bi->second.toString(), border);
+            auto fi = prof->fields.find("fontColor");
+            if (fi != prof->fields.end()) parseColor(fi->second.toString(), titleColor);
+        }
+        constexpr float kTitleH = 29.0f, kCloseW = 35.0f;
+        const float bw = std::max(1.0f, (float)atof(GuiShared::field(*ctl, "borderWidth", "2").c_str()));
+        r.drawRectFill({x, y + kTitleH, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.01f, 0.07f, 0.08f, 0.88f});
+        r.drawRectFill({x, y + kTitleH, 0}, {x + bw, y + ctl->extentY, 0}, border);
+        r.drawRectFill({x + ctl->extentX - bw, y + kTitleH, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, border);
+        r.drawRectFill({x, y + ctl->extentY - bw, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, border);
+        Texture* tab = r.loadTexture("textures/gui/window_titletab.png");
+        if (tab && tab->loaded) {
+            // The tab art is 10 wide: its first columns hold the rounded corner, the last are plain and stretch.
+            const float half = tab->height * 0.5f;
+            r.drawTexturedRectUV({x, y, 0}, {x + 10, y + kTitleH, 0}, tab->id, 0, 0, 1, half / tab->height);
+            r.drawTexturedRectUV({x + 10, y, 0}, {x + ctl->extentX, y + kTitleH, 0}, tab->id, 0.8f, 0, 1, half / tab->height);
+        } else {
+            r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + kTitleH, 0}, border);
+        }
+        Font* titleFont = prof ? getProfileFont(prof) : nullptr;
+        if (!titleFont) titleFont = font;
+        if (titleFont && !ctl->text.empty())
+            titleFont->render(ctl->text.c_str(), x + 14, y + (kTitleH - titleFont->charHeight) * 0.5f, titleColor, 1.0f);
+        if (GuiShared::field(*ctl, "resizeWidth") == "1" || GuiShared::field(*ctl, "resizeHeight") == "1") {
+            Texture* corner = r.loadTexture("textures/gui/window_corner.png");
+            if (corner && corner->loaded)
+                r.drawTexturedRect({x + ctl->extentX - corner->width, y + ctl->extentY - corner->height, 0},
+                                   {x + ctl->extentX, y + ctl->extentY, 0}, corner->id);
+        }
+        if (GuiShared::field(*ctl, "canClose") == "1") {
+            Texture* close = r.loadTexture("textures/gui/window_close.png");
+            if (close && close->loaded) {
+                int cmx = 0, cmy = 0;
+                gr->mapMouse(Engine::instance().platform().input().mouseX, Engine::instance().platform().input().mouseY, cmx, cmy);
+                const float cx = x + ctl->extentX - kCloseW;
+                const bool over = cmx >= cx && cmx < x + ctl->extentX && cmy >= y && cmy < y + kTitleH;
+                const float cell = over ? 1.0f : 0.0f;  // normal, highlighted (a pressed cell follows)
+                r.drawTexturedRectUV({cx, y, 0}, {cx + kCloseW, y + kTitleH, 0}, close->id, cell / 3.0f, 0, (cell + 1.0f) / 3.0f, 1);
+            }
+        }
     } else if (cn == "GuiScrollContentCtrl") {
         // GuiControl::onRender: only an opaque profile fills the background.
         auto* prof = getProfile(ctl->profileName);
@@ -4432,15 +4784,17 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         if (horizontal && horizontal->loaded) {
             drawTexRegion(r, horizontal, 0, 0, horizontal->width, horizontal->height,
                           x, y, ctl->extentX, edge);
-            drawTexRegion(r, horizontal, 0, 0, horizontal->width, horizontal->height,
-                          x, y + ctl->extentY - edge, ctl->extentX, edge);
+            // The bottom bar is the top bar flipped vertically (its rounded
+            // end curves the other way).
+            r.drawTexturedRectUV({x, y + ctl->extentY - edge, 0}, {x + ctl->extentX, y + ctl->extentY, 0},
+                                 horizontal->id, 0.0f, 1.0f, 1.0f, 0.0f);
         }
-        if (horizontal && horizontal->loaded) {
-            const float sampleX = 0.5f;
-            const float sampleY = (float)horizontal->height * 0.5f;
-            drawTexRegion(r, horizontal, sampleX, sampleY, 1, 1,
-                          x, y, edge, ctl->extentY);
-        }
+        // The column joining the two bars is the solid shll_tabframegradedge
+        // tile, between the bars so their rounded outer corners stay open.
+        Texture* column = r.loadTexture("textures/gui/shll_tabframegradedge.png");
+        if (column && column->loaded)
+            drawTexRegion(r, column, 0, 0, column->width, column->height,
+                          x, y + edge, edge, std::max(0.0f, ctl->extentY - edge * 2));
         }
     } else if (cn == "ShellTabGroupCtrl" || cn == "GuiTabBookCtrl") {
         // Tab group: draw tab buttons along the top, then children below
@@ -4491,14 +4845,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             bool sel = (ti == ctl->selectedTab);
             bool hv = ctl->hovered && (ti == ctl->hoveredTab);
             Texture* tabBaseTex = tabTexFor(ctl->tabs[ti].set);
+            Texture* tabBaseTexForText = tabBaseTex;
             float tw = maxTabW;
-            if (tabBaseTex) {
-                int th = (int)tabBaseTex->height, tbw = (int)tabBaseTex->width;
-                bool bandGrid = (tbw % 3 == 0) && th >= 96 && (th % 32 == 0);
-                // Launch toolbar (lnch_Tab): compact text-sized buttons
-                if (!bandGrid && tbw == 54 && th % 3 == 0)
-                    tw = std::min(maxTabW, std::max(44.f, textW + 26.f));
-            }
             if (tabBaseTex) {
                 // Authentic T2 skin slicing, decoded from the game's own
                 // textures.vl2 art (pixel-scanned):
@@ -4521,64 +4869,57 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 //     column/band layout doesn't slice cleanly.
                 float texW = (float)tabBaseTex->width, texH = (float)tabBaseTex->height;
                 int texHi = (int)texH;
-                int st = sel ? 2 : (hv ? 1 : 0);
+                // Columns: 0 normal, 1 selected (pressed in: dark inner top,
+                // light lower edge, halo), 2 rollover (raised bevel and halo).
+                int st = sel ? 1 : (hv ? 2 : 0);
                 bool bandLayout = ((int)texW % 3 == 0) && texHi >= 96 && (texHi % 32 == 0);
                 if (bandLayout) {
                     float cellW = texW / 3.f;  // 18px state-column pitch
                     float cellH = 32.f;        // piece-band pitch
-                    // Piece bands live in the first 96px block; pick the
-                    // state COLUMN for normal/hover/selected.
-                    // Left cap (band 0) — natural width incl. transparent lead-in
-                    drawTexRegion(r, tabBaseTex, st * cellW, 0, cellW, cellH, tabX, y, cellW, tabH);
-                    // Mid band (band 1) — stretch across the remaining width
-                    float midDstW = tw - cellW * 2;
+                    // The art carries a transparent halo margin; glowOffset
+                    // widens the drawn tab by that much on each side so the
+                    // visible button fills its slot. Cells draw at natural
+                    // height, bottom-aligned to the tab bar, and sample half a
+                    // texel inside so neighbouring state columns do not bleed.
+                    float glow = 7.f;
+                    const std::string glowField = GuiShared::field(*ctl, "glowOffset");
+                    if (!glowField.empty()) glow = (float)std::atof(glowField.c_str());
+                    const float x0 = tabX - glow, totalW = tw + glow * 2.0f;
+                    const float dstY = y + tabH - cellH;
+                    constexpr float eps = 0.5f;
+                    drawTexRegion(r, tabBaseTex, st * cellW, 0, cellW - eps, cellH, x0, dstY, cellW, cellH);
+                    const float midDstW = totalW - cellW * 2;
                     if (midDstW > 0)
-                        drawTexRegion(r, tabBaseTex, st * cellW, cellH, cellW, cellH,
-                                      tabX + cellW, y, midDstW, tabH);
-                    // Right cap (band 2)
-                    drawTexRegion(r, tabBaseTex, st * cellW, cellH * 2, cellW, cellH,
-                                  tabX + tw - cellW, y, cellW, tabH);
+                        drawTexRegion(r, tabBaseTex, st * cellW + eps, cellH, cellW - eps * 2, cellH,
+                                      x0 + cellW, dstY, midDstW, cellH);
+                    drawTexRegion(r, tabBaseTex, st * cellW + eps, cellH * 2, cellW - eps, cellH,
+                                  x0 + totalW - cellW, dstY, cellW, cellH);
                 } else if (texHi % 3 == 0) {
-                    // lnch_Tab family — authentic look decoded from ref.png:
-                    // teal bevel frame (top border, bright inner line, dark
-                    // seam, bottom double border) around a bright-to-dark
-                    // vertical gradient body; ONE state dot near the right
-                    // edge on EVERY button — pale cyan when hot/selected,
-                    // gray when idle. Label centered.
-                    auto fill = [&](float fx, float fy, float fw, float fh, const ColorF& c) {
-                        r.drawRectFill({fx, fy, 0}, {fx + fw, fy + fh, 0}, c);
-                    };
-                    ColorF cTop{92 / 255.f, 159 / 255.f, 168 / 255.f, 1};
-                    ColorF cIn{1 / 255.f, 105 / 255.f, 119 / 255.f, 1};
-                    ColorF cSeam{3 / 255.f, 54 / 255.f, 61 / 255.f, 1};
-                    ColorF cBotA{1 / 255.f, 102 / 255.f, 115 / 255.f, 1};
-                    ColorF cBotB{1 / 255.f, 85 / 255.f, 97 / 255.f, 1};
-                    fill(tabX, y, tw, 1.f, cTop);
-                    fill(tabX, y + 1, tw, 2.f, cIn);
-                    fill(tabX, y + 3, tw, 1.f, cSeam);
-                    int gh = tabH - 7;
-                    for (int i = 0; i < gh; i++) {
-                        float t = gh > 1 ? (float)i / (float)(gh - 1) : 0.f;
-                        float g = 88.f + (41.f - 88.f) * t;
-                        fill(tabX, y + 4 + i, tw, 1.f, ColorF{2 / 255.f, g / 255.f, (g + 11.f) / 255.f, 1});
+                    // lnch_Tab family: a createBitmapArray skin — three PIECES
+                    // (left cap, stretchable middle, right cap carrying the
+                    // state dot) by three STATES (normal / hot / selected).
+                    std::string skin = tabBmpBase;
+                    auto sit = ctl->tabSets.find(ctl->tabs[ti].set);
+                    if (sit != ctl->tabSets.end() && !sit->second.empty()) skin = sit->second;
+                    if (strncasecmp(skin.c_str(), "gui/", 4) == 0) skin = skin.substr(4);
+                    ScrollTex skinTex = getScrollTex(r, skin.c_str());
+                    if (skinTex.pieces >= 3) {
+                        const T2Cell* capL = skinTex.cell(0, st);
+                        const float capW = capL ? (float)capL->w : 16.f;
+                        drawT2Cell(r, skinTex, 0, st, tabX, y, capW, tabH);
+                        drawT2Cell(r, skinTex, 1, st, tabX + capW, y, tw - capW * 2, tabH);
+                        drawT2Cell(r, skinTex, 2, st, tabX + tw - capW, y, capW, tabH);
                     }
-                    fill(tabX, y + tabH - 3, tw, 1.f, cBotA);
-                    fill(tabX, y + tabH - 2, tw, 2.f, cBotB);
-                    auto disc = [&](float cx, float cy, float rad, const ColorF& c) {
-                        for (int dy = -(int)rad; dy <= (int)rad; dy++) {
-                            float hw = std::sqrt(rad * rad - (float)(dy * dy));
-                            fill(cx - hw, cy + (float)dy, hw * 2.f, 1.f, c);
-                        }
-                    };
-                    float dcx = tabX + tw - 12.f, dcy = y + 12.f;
-                    disc(dcx, dcy, 4.5f, {10 / 255.f, 25 / 255.f, 27 / 255.f, 1});
-                    disc(dcx, dcy, 3.f, (sel || hv) ? ColorF{196 / 255.f, 231 / 255.f, 255 / 255.f, 1}
-                                                    : ColorF{92 / 255.f, 92 / 255.f, 92 / 255.f, 1});
                 }
             }
             // Tab text — profile color per state (SEL bright, HL on hover)
             if (tabFont && !ctl->tabs[ti].text.empty()) {
-                float ty = y + (tabH - (float)tabFont->charHeight) * 0.5f;
+                // Band-skin tabs draw 32px tall, bottom-aligned; their visible
+                // button spans rows 9..32 of the cell.
+                const bool bandTab = tabBaseTexForText && ((int)tabBaseTexForText->width % 3 == 0) &&
+                                     tabBaseTexForText->height >= 96 && (tabBaseTexForText->height % 32 == 0);
+                const float centerY = bandTab ? y + tabH - 32.0f + 20.5f : y + tabH * 0.5f;
+                float ty = std::floor(centerY - (float)tabFont->charHeight * 0.5f);
                 const ColorF& tc = sel ? tabTcSEL : (hv ? tabTcHL : tabTc);
                 tabFont->render(ctl->tabs[ti].text.c_str(), tabX + (tw - textW) * 0.5f, ty, tc, 1.0f, true);
             }
@@ -4640,33 +4981,60 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 sscanf(fillText.c_str(), "%f %f %f %f", &fillColor.r, &fillColor.g, &fillColor.b, &fillColor.a);
             const std::string opacityText = fieldText("opacity");
             if (!opacityText.empty()) fillColor.a *= (float)atof(opacityText.c_str());
-            float rx = 0, ry = 0, rw = ctl->extentX, rh = ctl->extentY;
+            int rx = 0, ry = 0, rw = (int)ctl->extentX, rh = (int)ctl->extentY;
             const std::string region = fieldText("subRegion");
-            if (!region.empty()) sscanf(region.c_str(), "%f %f %f %f", &rx, &ry, &rw, &rh);
-            rw = std::max(0.0f, std::min(rw, ctl->extentX - rx));
-            rh = std::max(0.0f, std::min(rh, ctl->extentY - ry));
+            if (!region.empty()) sscanf(region.c_str(), "%d %d %d %d", &rx, &ry, &rw, &rh);
             float fill = ctl->hudValueSet ? ctl->hudValue : 0.0f;
             auto& game = Engine::instance().game();
             const bool remote = game.isDemoPlaying() || game.isLiveClient();
-            if (remote && (cn == "HudDamage" || cn == "HudEnergy")) {
-                const GhostEntry* ghost = nullptr;
-                if (game.isDemoPlaying()) {
-                    if (auto* parser = game.getDemoParser())
-                        ghost = parser->getGhostTracker().getGhost(game.getControlGhostIndex());
-                } else {
-                    ghost = game.getLiveGhost(game.getControlGhostIndex());
+            if (remote) {
+                auto ghostAt = [&](int index) -> const GhostEntry* {
+                    if (index < 0) return nullptr;
+                    if (game.isDemoPlaying()) {
+                        auto* parser = game.getDemoParser();
+                        return parser ? parser->getGhostTracker().getGhost(index) : nullptr;
+                    }
+                    return game.getLiveGhost(index);
+                };
+                int index = game.getControlGhostIndex();
+                const GhostEntry* ghost = ghostAt(index);
+                // An observer Camera following someone: the bars show the
+                // player it orbits.
+                if ((!ghost || ghost->className == "Camera") && game.getObservedGhostIndex() >= 0) {
+                    index = game.getObservedGhostIndex();
+                    ghost = ghostAt(index);
                 }
                 if (ghost && fieldTrue("displayMounted") && ghost->mountObject >= 0) {
-                    if (game.isDemoPlaying()) {
-                        if (auto* parser = game.getDemoParser())
-                            ghost = parser->getGhostTracker().getGhost(ghost->mountObject);
-                    } else {
-                        ghost = game.getLiveGhost(ghost->mountObject);
+                    index = ghost->mountObject;
+                    ghost = ghostAt(index);
+                }
+                if (ghost && ghost->className != "Camera") {
+                    if (cn == "HudDamage") {
+                        fill = HudParity::resourceFraction(ghost->health, ghost->maxHealth);
+                    } else if (cn == "HudEnergy") {
+                        fill = HudParity::resourceFraction(ghost->energy);
+                    } else if (cn == "HudCapacitor") {
+                        // A turret's capacitor; anything else its energy, as
+                        // Torch's own player shows.
+                        fill = ghost->capacitor >= 0.0f ? ghost->capacitor
+                                                        : HudParity::resourceFraction(ghost->energy);
+                    } else if (cn == "HudHeat") {
+                        // Heat is not networked; the client follows each
+                        // shape's jets (the control player's from prediction).
+                        struct HeatTrack { float heat = 0.0f; double time = -1.0; };
+                        static std::unordered_map<int, HeatTrack> heatTracks;
+                        const double now = Engine::instance().timer().now();
+                        HeatTrack& track = heatTracks[index];
+                        const bool jetting = ghost->jetting || ghost->vehicleJetting ||
+                            (index == game.getControlGhostIndex() && ghost->prediction.jetting);
+                        if (track.time >= 0.0 && now >= track.time)
+                            track.heat = EyeCandy::stepHeat(track.heat, jetting,
+                                                            (float)std::min(now - track.time, 0.25));
+                        track.time = now;
+                        fill = track.heat;
+                        if (heatTracks.size() > 512) heatTracks.clear();
                     }
                 }
-                if (ghost)
-                    fill = cn == "HudDamage" ? HudParity::resourceFraction(ghost->health, ghost->maxHealth)
-                                             : HudParity::resourceFraction(ghost->energy);
             } else if (!remote && game.state() == Game::Playing) {
                 if (cn == "HudDamage")
                     fill = HudParity::resourceFraction(game.player().health(), game.player().maxHealth());
@@ -4677,14 +5045,24 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
             if (fill > 1.0f) fill /= 100.0f;
             fill = std::clamp(fill, 0.0f, 1.0f);
-            if (fillColor.a > 0.0f && rw > 0.0f && rh > 0.0f) {
-                if (fieldTrue("verticalFill")) {
-                    const float filled = rh * fill;
-                    r.drawRectFill({x + rx, y + ry + rh - filled, 0}, {x + rx + rw, y + ry + rh, 0}, fillColor);
-                } else {
-                    r.drawRectFill({x + rx, y + ry, 0}, {x + rx + rw * fill, y + ry + rh, 0}, fillColor);
-                }
-            }
+            // The t2launch hook (l33thax on Windows) keeps the fill a bar draws
+            // in its value field, so a scripted HUD reads it with getValue()
+            // or .value; inverted bars still store the real value.
+            ctl->hudValue = fill;
+            ctl->hudValueSet = true;
+            char valueText[32];
+            snprintf(valueText, sizeof(valueText), "%g", fill);
+            ctl->fields["value"] = valueText;
+            if (auto* object = ctl->scriptObject()) object->fields["value"] = VMValue(valueText);
+            // The fill is laid out in the subRegion and clipped to the extent.
+            const EyeCandy::BarRect bar = EyeCandy::barFillRect(
+                (int32_t)x + rx, (int32_t)y + ry, rw, rh, fill, fieldTrue("verticalFill"),
+                fieldTrue("flipVertical"), fieldTrue("flipHorizontal"));
+            const float left = std::max((float)bar.x, x), top = std::max((float)bar.y, y);
+            const float right = std::min((float)(bar.x + bar.width), x + ctl->extentX);
+            const float bottom = std::min((float)(bar.y + bar.height), y + ctl->extentY);
+            if (fillColor.a > 0.0f && right > left && bottom > top)
+                r.drawRectFill({left, top, 0}, {right, bottom, 0}, fillColor);
         } else if (cn == "HudCompass") {
             // Compass: rotate cardinal labels with the active camera heading.
             float cx = x + ctl->extentX * 0.5f, cy = y + ctl->extentY * 0.5f;
@@ -4911,6 +5289,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                                {0.3f, 0.8f, 0.7f, 0.45f});
             }
         } else if (cn == "HudNavDisplay") {
+            // GuiHudNavProfile names no font, so the markers' text takes the engine default profile's:
+            // the fixed-width Lucida Console.
+            if (!(prof && prof->fields.count("fontType")))
+                if (Font* mono = r.getFont("Lucida Console", 12)) hf = mono;
             // Project live/demo player ghosts into the HUD's 2D viewport. The
             // stock script owns marker visibility and labels; this renderer
             // supplies the world-space friend/foe indicator and health bar.
@@ -4955,6 +5337,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     return ctl->navMarkerVisible[missionWaypoint?GuiControl::NavMissionWaypoint:
                                                                GuiControl::NavTarget];
                 };
+                 struct PlayerMark { float x = 0, y = 0, half = 8, screenDist = 1e9f, health = 1;
+                                     ColorF color; Texture* tex = nullptr; std::string name; };
+                 std::vector<PlayerMark> playerMarks;
                  auto drawMarker = [&](const GhostEntry* ghost) {
                      if (!ghost) return;
                       if (!Engine::instance().game().isDemoPlaying() &&
@@ -4987,6 +5372,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                      int listenerGroup = Engine::instance().game().player().team();
                      if (Engine::instance().game().activeConnection())
                          listenerGroup = Engine::instance().game().activeConnection()->observerSnapshot().playerSensorGroup;
+                     else if (const auto* parser = Engine::instance().game().getDemoParser())
+                         listenerGroup = parser->clientSensorGroup();
                      const bool friendUnit = Engine::instance().game().isTargetFriendly(
                          listenerGroup, ghost->sensorGroup);
                     ColorF color = friendUnit ? ColorF{0.2f, 1.0f, 0.3f, 0.95f}
@@ -4996,7 +5383,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                      if (Engine::instance().game().isDemoPlaying()) {
                          if (const auto* parser = Engine::instance().game().getDemoParser()) {
                              const auto it = parser->getSensorGroupColors().find(
-                                 {ghost->sensorGroup, targetMask});
+                                 {listenerGroup, targetMask});
                              if (it != parser->getSensorGroupColors().end()) {
                                  const uint32_t packed = it->second;
                                  color = {(packed & 0xff) / 255.0f,
@@ -5008,38 +5395,87 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                      } else if (const auto snapshot = Engine::instance().game().activeConnection()
                                     ? Engine::instance().game().activeConnection()->observerSnapshot()
                                     : Connection::ObserverSnapshot{};
-                                snapshot.sensorGroupColors.count({ghost->sensorGroup, targetMask})) {
-                         const uint32_t packed = snapshot.sensorGroupColors.at({ghost->sensorGroup, targetMask});
+                                snapshot.sensorGroupColors.count({listenerGroup, targetMask})) {
+                         const uint32_t packed = snapshot.sensorGroupColors.at({listenerGroup, targetMask});
                          color = {(packed & 0xff) / 255.0f,
                                   ((packed >> 8) & 0xff) / 255.0f,
                                   ((packed >> 16) & 0xff) / 255.0f,
                                   ((packed >> 24) & 0xff) / 255.0f};
                      }
-                    const bool vehicle = ghost->className.find("Vehicle") != std::string::npos;
-                    auto colorIt = ctl->fields.find(vehicle ? "vehicleBeaconColor" :
-                                                    (friendUnit ? "friendBeaconColor" : "enemyBeaconColor"));
-                    if (colorIt != ctl->fields.end()) parseColor(colorIt->second, color);
-                    r.drawRectFill({markerX - 3, markerY - 3, 0},
-                                   {markerX + 3, markerY + 3, 0}, color);
-                    const float health = std::clamp(ghost->health /
-                        std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
-                    r.drawRectFill({markerX - 16, markerY - 11, 0},
-                                   {markerX + 16, markerY - 8, 0},
-                                   {0.05f, 0.05f, 0.05f, 0.8f});
-                    r.drawRectFill({markerX - 16, markerY - 11, 0},
-                                   {markerX - 16 + 32 * health, markerY - 8, 0}, color);
+                    // The *BeaconColor fields tint deployed beacons only; every
+                    // other marker takes its sensor group's colour.
+                    if (ghost->className.find("Beacon") != std::string::npos) {
+                        auto colorIt = ctl->fields.find(friendUnit ? "friendBeaconColor" : "enemyBeaconColor");
+                        if (colorIt != ctl->fields.end()) parseColor(colorIt->second, color);
+                    }
+                    // Marker images scale from 1 down to minMarkerScale over
+                    // markerScaleDistance; players use the allied/enemy triangle.
+                    const float dx = world.x - cameraPos.x, dy = world.y - cameraPos.y,
+                                dz = world.z - cameraPos.z;
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    float minScale = 0.5f, scaleDist = 1000.0f;
+                    if (auto f = ctl->fields.find("minMarkerScale"); f != ctl->fields.end()) minScale = (float)std::atof(f->second.c_str());
+                    if (auto f = ctl->fields.find("markerScaleDistance"); f != ctl->fields.end()) scaleDist = std::max(1.0f, (float)std::atof(f->second.c_str()));
+                    const float markScale = 1.0f - (1.0f - minScale) * std::clamp(dist / scaleDist, 0.0f, 1.0f);
+                    const bool isPlayer = ghost->className.find("Player") != std::string::npos;
+                    const char* imagePath = isPlayer ? (friendUnit ? "textures/gui/hud_alliedtriangle.png"
+                                                                    : "textures/gui/hud_enemytriangle.png")
+                                          : ghost->isFlag ? "textures/commander/MiniIcons/com_flag_grey.png"
+                                                          : "textures/small_circle.png";
+                    Texture* markTex = r.loadTexture(imagePath);
+                    const float half = 8.0f * markScale;
+                    auto drawImage = [&](float ix, float iy) {
+                        if (markTex && markTex->loaded)
+                            r.drawTexturedRectUV({ix - half, iy - half, 0}, {ix + half, iy + half, 0},
+                                                 markTex->id, 0, 0, 1, 1, &color);
+                        else
+                            r.drawRectFill({ix - 3, iy - 3, 0}, {ix + 3, iy + 3, 0}, color);
+                    };
+                    if (isPlayer) {
+                        // Players are drawn after the pass: the one under the
+                        // reticle gets the name/health block, the rest an arrow.
+                        const float ddx = mx - (x + ctl->extentX * 0.5f), ddy = my - (y + ctl->extentY * 0.5f);
+                        PlayerMark pm;
+                        pm.x = markerX; pm.y = markerY; pm.half = half; pm.color = color; pm.tex = markTex;
+                        pm.name = TargetNames::isShown(ghost->playerName) ? ghost->playerName : std::string();
+                        pm.health = std::clamp(ghost->health / std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
+                        pm.screenDist = edgeMarker ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
+                        playerMarks.push_back(pm);
+                        return;
+                    }
+                    drawImage(markerX, markerY);
                     auto textIt = ctl->fields.find("renderMarkerText");
                     const bool renderText = textIt == ctl->fields.end() ||
                         (textIt->second != "0" && textIt->second != "false");
                      // Target text only; shape and class names are not engine
                      // labels (a beacon read "BeaconObject").
                      // A beacon reads its type's name (setBeaconNames).
-                     const std::string label = ghost->isFlag ? "Flag" :
+                     const std::string label = ghost->isFlag ?
+                         (TargetNames::gameName(ghost->playerName, ghost->targetType).empty() ? std::string("Flag") :
+                          TargetNames::gameName(ghost->playerName, ghost->targetType)) :
                          ghost->className == "BeaconObject" ? beaconName(ghost->beaconType < 0 ? 0 : ghost->beaconType) :
                          (TargetNames::isShown(ghost->playerName) ? ghost->playerName :
                           TargetNames::isShown(ghost->targetType) ? ghost->targetType : std::string());
-                    if (renderText && hf && !label.empty())
-                        hf->render(label.c_str(), markerX + 7, markerY - 6, color, 0.8f);
+                    // Marker text takes the navHud profile's text colour, not the sensor group's.
+                    ColorF markCols[10];
+                    profileFontColors(getProfile(ctl->profileName), markCols);
+                    ColorF markText = markCols[0];
+                    if (markText.r + markText.g + markText.b <= 0.0f) markText = {1, 1, 1, 1};
+                    if (renderText && hf) {
+                        // Targets read their text centred below the image; flags
+                        // and marker beacons (setBeaconNames type 1) also read
+                        // their distance above it.
+                        if (ghost->isFlag || (ghost->className == "BeaconObject" && ghost->beaconType == 1)) {
+                            char meters[24];
+                            snprintf(meters, sizeof(meters), "%dm", (int)std::lround(dist));
+                            const Point2F mw = hf->measure(meters, 1.0f);
+                            hf->render(meters, markerX - mw.x * 0.5f, markerY - half - mw.y - 1, markText, 1.0f);
+                        }
+                        if (!label.empty()) {
+                            const Point2F lw = hf->measure(label.c_str(), 1.0f);
+                            hf->render(label.c_str(), markerX - lw.x * 0.5f, markerY + half + 1, markText, 1.0f);
+                        }
+                    }
                 };
                 // The kept potential task stays alive while it is in the
                 // HUD target list; once it leaves the list it is dropped.
@@ -5064,6 +5500,51 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         const auto* ghost = Engine::instance().game().getLiveGhost(index);
                         if (ghost && index != control && isNavMarker(ghost)&&ghostMarkerVisible(ghost))
                             drawMarker(ghost);
+                    }
+                }
+                {
+                    // The player nearest the reticle within acquireScreenRadius is
+                    // "acquired": its name sits at the control's centre plus
+                    // infoOffset with a damageRectSize health bar under it.
+                    // Every player, acquired or not, keeps its allied/enemy arrow.
+                    auto pair = [&](const char* key, float dx, float dy) {
+                        auto f = ctl->fields.find(key);
+                        if (f != ctl->fields.end()) std::sscanf(f->second.c_str(), "%f %f", &dx, &dy);
+                        return Point2F{dx, dy};
+                    };
+                    const Point2F infoOff = pair("infoOffset", 24, 24);
+                    const Point2F rectSize = pair("damageRectSize", 50, 12);
+                    float radius = 75;
+                    if (auto f = ctl->fields.find("acquireScreenRadius"); f != ctl->fields.end())
+                        radius = (float)std::atof(f->second.c_str());
+                    int best = -1;
+                    for (size_t i = 0; i < playerMarks.size(); ++i)
+                        if (playerMarks[i].screenDist <= radius &&
+                            (best < 0 || playerMarks[i].screenDist < playerMarks[best].screenDist)) best = (int)i;
+                    for (size_t i = 0; i < playerMarks.size(); ++i) {
+                        const PlayerMark& pm = playerMarks[i];
+                        // The allied/enemy triangle art is already green/red.
+                        if (pm.tex && pm.tex->loaded)
+                            r.drawTexturedRectUV({pm.x - pm.half, pm.y - pm.half, 0}, {pm.x + pm.half, pm.y + pm.half, 0},
+                                                 pm.tex->id, 0, 0, 1, 1);
+                        if ((int)i != best) continue;
+                        const float ix = x + ctl->extentX * 0.5f + infoOff.x;
+                        const float iy = y + ctl->extentY * 0.5f + infoOff.y;
+                        float textH = 0;
+                        if (hf && !pm.name.empty()) {
+                            // Names read in the navHud profile's text colours (fontColors[6] is
+                            // the player name colour), not the sensor group's.
+                            ColorF nameColors[10];
+                            profileFontColors(getProfile(ctl->profileName), nameColors);
+                            if (nameColors[0].r + nameColors[0].g + nameColors[0].b <= 0.0f) nameColors[0] = {1, 1, 1, 1};
+                            if (nameColors[6].r + nameColors[6].g + nameColors[6].b > 0.0f) nameColors[0] = nameColors[6];
+                            textH = hf->measure(pm.name.c_str(), 1.0f).y;
+                            drawTextN(hf, pm.name, ix, iy, nameColors);
+                        }
+                        const float by = iy + textH + 1;
+                        r.drawRectFill({ix, by, 0}, {ix + rectSize.x, by + rectSize.y, 0}, {0.0f, 0.0f, 0.0f, 0.6f});
+                        r.drawRectFill({ix + 1, by + 1, 0}, {ix + 1 + (rectSize.x - 2) * pm.health, by + rectSize.y - 1, 0},
+                                       {pm.color.r * 0.7f, pm.color.g * 0.7f, pm.color.b * 0.7f, 0.9f});
                     }
                 }
                 // Client tasks and waypoints live in HUDTargetList rather
@@ -5099,7 +5580,14 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const float my=y+ctl->extentY*(0.5f-(cy/cw)*0.5f);
                     const float markerX=std::clamp(mx,x+5.0f,x+ctl->extentX-5.0f);
                     const float markerY=std::clamp(my,y+5.0f,y+ctl->extentY-5.0f);
-                    r.drawRectFill({markerX-4,markerY-4,0},{markerX+4,markerY+4,0},color);
+                    static const char* const kMarkerImages[GuiControl::NumNavMarkerTypes]={
+                        "textures/small_triangle.png","textures/small_square.png",
+                        "textures/small_diamond.png","textures/small_cross.png","textures/small_circle.png"};
+                    Texture* markTex=r.loadTexture(kMarkerImages[markerType]);
+                    if (markTex&&markTex->loaded)
+                        r.drawTexturedRectUV({markerX-8,markerY-8,0},{markerX+8,markerY+8,0},markTex->id,0,0,1,1,&color);
+                    else
+                        r.drawRectFill({markerX-4,markerY-4,0},{markerX+4,markerY+4,0},color);
                     auto textIt=ctl->fields.find("renderMarkerText");
                     const bool renderText=textIt==ctl->fields.end()||
                         (textIt->second!="0"&&textIt->second!="false");
@@ -5170,8 +5658,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
         }
     } else if (cn == "GuiPlayerView") {
-        // Dark background
-        r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.08f, 0.08f, 0.12f, 1});
+        // Retail leaves the shell background showing through, slightly darkened
+        r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.0f, 0.0f, 0.0f, 0.2f});
         // If model is set, render it
         if (!ctl->modelShape.empty()) {
             // Load shape on demand (cached)
@@ -5274,10 +5762,24 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         if (wp.z > mx.z) mx.z = wp.z;
                     }
                 }
-                Point3F center{(mn.x+mx.x)*0.5f, (mn.y+mx.y)*0.5f, (mn.z+mx.z)*0.5f};
-                float dx = mx.x-mn.x, dy = mx.y-mn.y, dz = mx.z-mn.z;
-                float radius = 0.5f * std::sqrt(dx*dx+dy*dy+dz*dz);
-                float fitScale = (radius > 1e-3f) ? (1.0f / radius) : 1.0f;
+                // A standing player: the longest bounds axis is its height. It
+                // turns about its own centre line (the shape origin is at the
+                // feet's centre), not the bounds' centre, so the warrior does
+                // not swing off-centre as it spins.
+                const float ext[3] = {mx.x - mn.x, mx.y - mn.y, mx.z - mn.z};
+                int up = 0;
+                if (ext[1] > ext[up]) up = 1;
+                if (ext[2] > ext[up]) up = 2;
+                const float lo[3] = {mn.x, mn.y, mn.z};
+                Point3F centerV{0, 0, 0};
+                float* c3[3] = {&centerV.x, &centerV.y, &centerV.z};
+                *c3[up] = lo[up] + ext[up] * 0.5f;
+                Point3F center = centerV;
+                // Retail's camera shows the warrior from just below the top of
+                // the head to just above the ankles: about 88% of its height
+                // fills the view.
+                const float visibleHalf = 2.3f * std::tan(0.5f * Math::DEG2RAD(Math::horizontalFovToVertical(90.0f, previewAspect)));
+                float fitScale = (ext[up] > 1e-3f) ? (2.0f * visibleHalf) / (0.88f * ext[up]) : 1.0f;
                 fitScale *= ctl->modelZoom;
 
                 // Orbit transform
@@ -5414,9 +5916,65 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         }
     }
 
-    // Render children (propagate scroll offset)
+    // Render children (propagate scroll offset). GuiControl::renderChildControls
+    // clips each child to its parent; only a child reaching outside needs it
+    // (a scrolling strip in a window, like the beta horizontal compass).
+    bool overflow = false;
+    for (const auto* child : ctl->children)
+        if (child && child->visible &&
+            (child->posX < 0 || child->posY < 0 || child->posX + child->extentX > ctl->extentX ||
+             child->posY + child->extentY > ctl->extentY)) { overflow = true; break; }
+    if (overflow && cn != "GuiCanvas" && ctl != canvas) {
+        ClipRect box{x, y, ctl->extentX, ctl->extentY};
+        if (clip) {
+            const float right = std::min(box.x + box.w, clip->x + clip->w);
+            const float bottom = std::min(box.y + box.h, clip->y + clip->h);
+            box.x = std::max(box.x, clip->x);
+            box.y = std::max(box.y, clip->y);
+            box.w = right - box.x;
+            box.h = bottom - box.y;
+        }
+        if (box.w <= 0.0f || box.h <= 0.0f) return;
+        r.flushSpriteBatch();
+        const GuiScissorState saved;
+        int sx, sy, sw, sh;
+        guiLogicalToScissor(s_renderViewport, s_renderDrawableHeight, box.x, box.y, box.w, box.h, sx, sy, sw, sh);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(sx, sy, sw, sh);
+        for (auto* child : ctl->children)
+            renderControlRec(gr, child, canvas, scrollOfsX, scrollOfsY, &box);
+        r.flushSpriteBatch();
+        saved.restore();
+        return;
+    }
     for (auto* child : ctl->children)
         renderControlRec(gr, child, canvas, scrollOfsX, scrollOfsY, clip);
+}
+
+// GuiControlProfile soundButtonDown / soundButtonOver name an AudioProfile
+// that plays when the control is pressed or the pointer enters it.
+static bool hasProfileSound(const GuiControl* ctl, const char* field) {
+    if (!ctl) return false;
+    ScriptObject* prof = getProfile(ctl->profileName);
+    if (!prof) return false;
+    auto it = prof->fields.find(field);
+    return it != prof->fields.end() && !it->second.toString().empty();
+}
+
+// Frontmost control under the pointer whose profile has a rollover sound,
+// and the one that last played it: the sound fires only when this changes.
+static const GuiControl* s_hoverSoundCandidate = nullptr;
+static const GuiControl* s_hoverSoundPlayed = nullptr;
+
+static void playProfileSound(const GuiControl* ctl, const char* field) {
+    if (!ctl) return;
+    ScriptObject* prof = getProfile(ctl->profileName);
+    if (!prof) return;
+    auto it = prof->fields.find(field);
+    if (it == prof->fields.end()) return;
+    const std::string sound = it->second.toString();
+    if (sound.empty()) return;
+    Console::instance().execute(("alxPlay(" + sound + ",0,0,0);").c_str());
 }
 
 void GuiRenderer::update(float dt) {
@@ -5434,6 +5992,7 @@ void GuiRenderer::update(float dt) {
         ctl->hovered = false;
         ctl->hoveredTab = -1;
         ctl->hoveredItem = -1;
+        if (!ctl->menuOpen) ctl->soundHoverItem = -1;
         for (auto* c : ctl->children) clearHover(c);
     };
     for (auto* d : dialogStack) clearHover(d);
@@ -5443,12 +6002,14 @@ void GuiRenderer::update(float dt) {
     auto& plat = Engine::instance().platform();
     int mx = 0, my = 0;
     mapMouse(plat.input().mouseX, plat.input().mouseY, mx, my);
+    s_hoverSoundCandidate = nullptr;
     std::function<void(GuiControl*)> applyHover = [&](GuiControl* ctl) {
         if (!ctl) return;
         float ax = ctl->posX, ay = ctl->posY;
         for (auto* p = ctl->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
         if (mx >= ax && my >= ay && mx < ax + ctl->extentX && my < ay + ctl->extentY) {
             ctl->hovered = true;
+            if (ctl->visible && hasProfileSound(ctl, "soundButtonOver")) s_hoverSoundCandidate = ctl;
             if (auto* ts = Engine::instance().script().ts()) {
                 const std::string callback = ctl->name +
                     (ctl->previousHovered ? "::onMouseMove" : "::onMouseEnter");
@@ -5479,12 +6040,15 @@ void GuiRenderer::update(float dt) {
                 }
             }
             if (ctl->className == "ShellLaunchMenu" && ctl->menuOpen && !ctl->menuItems.empty()) {
-                float popX = ax;
-                float popY = ay - (float)ctl->menuItems.size() * 20.0f - 4;
-                float popW = 180, lineH = 20;
-                if (mx >= popX && mx < popX + popW && my >= popY && my < popY + lineH * (float)ctl->menuItems.size()) {
-                    ctl->hoveredItem = (int)((my - popY) / lineH);
+                float popX, popY, popW, popH, lineH;
+                launchPopupGeometry(ctl, ax, ay, popX, popY, popW, popH, lineH);
+                if (mx >= popX && mx < popX + popW && my >= popY + 1.0f && my < popY + 1.0f + lineH * (float)ctl->menuItems.size()) {
+                    ctl->hoveredItem = (int)((my - popY - 1.0f) / lineH);
                 }
+            }
+            if (ctl->className == "ShellLaunchMenu" && ctl->menuOpen) {
+                if (ctl->hoveredItem >= 0 && ctl->hoveredItem != ctl->soundHoverItem) playProfileSound(ctl, "soundButtonOver");
+                ctl->soundHoverItem = ctl->hoveredItem;
             }
             if (ctl->className == "GuiPopUpMenuCtrl" && ctl->menuOpen && !ctl->menuItems.empty()) {
                 float popX = ax;
@@ -5494,6 +6058,10 @@ void GuiRenderer::update(float dt) {
                     ctl->hoveredItem = (int)((my - popY) / lineH);
                 }
             }
+            if (ctl->className == "GuiPopUpMenuCtrl" && ctl->menuOpen) {
+                if (ctl->hoveredItem >= 0 && ctl->hoveredItem != ctl->soundHoverItem) playProfileSound(ctl, "soundButtonOver");
+                ctl->soundHoverItem = ctl->hoveredItem;
+            }
             // Stop hover walk at children: parent hover stays true, children can have own hover
         }
         for (auto* c : ctl->children) applyHover(c);
@@ -5502,6 +6070,10 @@ void GuiRenderer::update(float dt) {
     if (canvas) {
         for (auto it = dialogStack.rbegin(); it != dialogStack.rend(); ++it)
             applyHover(*it);
+    }
+    if (s_hoverSoundCandidate != s_hoverSoundPlayed) {
+        if (s_hoverSoundCandidate) playProfileSound(s_hoverSoundCandidate, "soundButtonOver");
+        s_hoverSoundPlayed = s_hoverSoundCandidate;
     }
     std::function<void(GuiControl*)> dispatchMouseLeave = [&](GuiControl* ctl) {
         if (!ctl) return;
@@ -5739,9 +6311,11 @@ static std::string scrollBarHit(GuiControl* ctl, float ax, float ay, int mx, int
         float thumbPos = trackTop + sPath * (trackLen - thumbH);
         if (thumbPos < trackTop) thumbPos = trackTop;
         if (thumbPos + thumbH > downArrowY) thumbPos = downArrowY - thumbH;
-        if (my >= y + g && my < y + g + (btnS - 2.0f * g)) return "vup";
-        if (my >= y + downArrowY - (btnS - 2.0f * g) && my < y + downArrowY) return "vdown";
+        // The arrows and track share one column at the right edge; a click elsewhere in the top or
+        // bottom rows belongs to the content (a list row), not to a scroll arrow.
         if (mx >= btnX && mx < btnX + (btnS > thickness ? btnS : thickness)) {
+            if (my >= y + g && my < y + g + (btnS - 2.0f * g)) return "vup";
+            if (my >= y + downArrowY - (btnS - 2.0f * g) && my < y + downArrowY) return "vdown";
             if (my >= y + thumbPos && my < y + thumbPos + thumbH) return "vthumb";
             if (my >= y + trackTop && my < y + downArrowY)
                 return my < y + thumbPos ? "vpageup" : "vpagedown";
@@ -5828,6 +6402,7 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         float lineH = 20;
         int idx = (int)((y - popY) / lineH);
         if (idx >= 0 && idx < (int)popupHit->menuItems.size() && !popupHit->menuItems[idx].isSeparator) {
+            playProfileSound(popupHit, "soundButtonDown");
             if (popupHit->replaceMenuTextOnSelect)
                 popupHit->text = popupHit->menuItems[idx].text;
             popupHit->selectedRow = idx;
@@ -5838,6 +6413,29 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         }
         popupHit->menuOpen = false;
         popupHit->hoveredItem = -1;
+        return true;
+    }
+    // Open LAUNCH popup item click. The popup floats outside the button's
+    // extent and over other controls, so it must win before any hit-test
+    // handler; selecting an entry closes the menu (as retail does).
+    if (GuiControl* lm = launchPopupAt(x, y)) {
+        float ax = lm->posX, ay = lm->posY;
+        for (auto* p = lm->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
+        float popX, popY, popW, popH, lineH;
+        launchPopupGeometry(lm, ax, ay, popX, popY, popW, popH, lineH);
+        (void)popW;
+        int idx = (int)((y - popY - 1.0f) / lineH); // +1px top frame inset
+        if (idx >= 0 && idx < (int)lm->menuItems.size() && !lm->menuItems[idx].isSeparator) {
+            const std::string txt = lm->menuItems[idx].text;
+            const int id = lm->menuItems[idx].id;
+            const std::string name = lm->name;
+            playProfileSound(lm, "soundButtonDown");
+            lm->menuOpen = false;
+            lm->hoveredItem = -1;
+            auto* ts = Engine::instance().script().ts();
+            if (ts && ts->hasFunction(name + "::onSelect"))
+                ts->callFunction(name + "::onSelect", {VMValue(name), VMValue(id), VMValue(txt)});
+        }
         return true;
     }
     // Scrollbar clicks: any animated/fixed scrollbar (arrow buttons, track,
@@ -5897,10 +6495,10 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
     // Close any open GuiPopUpMenuCtrl dropdown when clicking elsewhere
     // (dropdown item clicks are handled above by popupMenuAt, before hitTest)
     // Don't close when clicking ON a popup (toggle handler manages that)
-    if (!hit || hit->className != "GuiPopUpMenuCtrl") {
+    if (!hit || (hit->className != "GuiPopUpMenuCtrl" && hit->className != "ShellLaunchMenu")) {
         std::function<void(GuiControl*)> closePopups = [&](GuiControl* ctl) {
             if (!ctl) return;
-            if (ctl->className == "GuiPopUpMenuCtrl" && ctl->menuOpen) {
+            if ((ctl->className == "GuiPopUpMenuCtrl" || ctl->className == "ShellLaunchMenu") && ctl->menuOpen) {
                 ctl->menuOpen = false;
                 ctl->hoveredItem = -1;
             }
@@ -5910,6 +6508,7 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         if (canvas) closePopups(canvas);
     }
     if (!hit) return false;
+    playProfileSound(hit, "soundButtonDown");
     for (GuiControl* frameSet = hit; frameSet; frameSet = frameSet->parent) {
         if (frameSet->className != "GuiFrameSetCtrl") continue;
         const auto [frameX, frameY] = guiControlAbsolutePosition(frameSet, canvas);
@@ -5980,14 +6579,45 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
             if (x < hx) { col = ci; break; }
         }
         if (y - ay < headerH) {
+            // The sort happens on release unless the press turns into a column drag.
             if (col >= 0) {
-                if (col == hit->sbSortCol) hit->sbSortInc = !hit->sbSortInc;
-                else { hit->sbSortCol = col; hit->sbSortInc = true; }
+                hit->sbPressCol = col;
+                hit->sbPressX = (float)x;
+                hit->sbDragActive = false;
+                hit->sbDropCol = col;
             }
         } else {
             const int serverIdx = (int)(hit->scrollY / rowH) + (int)((y - ay - headerH) / rowH);
-            if (serverIdx >= 0 && serverIdx < (int)hit->sbServers.size()) {
+            if (serverIdx >= 0 && serverIdx < (int)hit->sbServers.size() && col >= 0 &&
+                serverBrowserColumnKey(*hit, (size_t)col) == "Favorite") {
+                // The favorite column's star: add or remove the server through the stock script, then save.
+                const auto& server = hit->sbServers[(size_t)serverIdx];
+                const std::string address = server.addr.toString();
+                std::string name = server.name;
+                for (char& ch : name) if (ch == '"' || ch == '\\') ch = ' ';
+                const bool favorite = hit->sbFavorites.count(address) != 0;
+                if (auto* ts = Engine::instance().script().ts()) {
+                    ts->execute((hit->name + (favorite ? ".removeFavorite(\"" + address + "\");" : ".addFavorite(\"" + name + "\", \"" + address + "\");")).c_str(),
+                                "server-browser-favorite");
+                    ts->execute("export(\"$pref::*\", \"prefs/ClientPrefs.cs\", false);", "server-browser-favorite-save");
+                }
+                if (favorite) hit->sbFavorites.erase(address); else hit->sbFavorites.insert(address);
                 hit->sbSelected = serverIdx;
+            } else if (serverIdx >= 0 && serverIdx < (int)hit->sbServers.size()) {
+                // A second click on the same row soon after the first opens the server info window (the
+                // browser's altCommand), as a double click does in retail.
+                const double now = Engine::instance().timer().now();
+                const bool doubleClick = serverIdx == hit->sbSelected && hit->sbLastClickRow == serverIdx &&
+                                         now - hit->sbLastClickAt < 0.45;
+                hit->sbLastClickRow = serverIdx;
+                hit->sbLastClickAt = now;
+                hit->sbSelected = serverIdx;
+                if (doubleClick) {
+                    ScriptEngine::instance().executeString(
+                        ("GMJ_Browser.onSelect(\"" + hit->sbServers[(size_t)serverIdx].addr.toString() + "\");").c_str());
+                    if (!hit->altCommand.empty()) Console::instance().execute(hit->altCommand.c_str());
+                    return true;
+                }
                 ScriptEngine::instance().executeString(
                     ("GMJ_Browser.onSelect(\"" + hit->sbServers[serverIdx].addr.toString() + "\");").c_str());
             }
@@ -6064,27 +6694,6 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
             hit->menuOpen = true;  // open the sidebar
         }
         return true;
-    }
-    // Open popup item click (click lands outside the button's extent)
-    {
-        GuiControl* lm = launchPopupAt(x, y);
-        if (lm) {
-            float ax = lm->posX, ay = lm->posY;
-            for (auto* p = lm->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
-            float popX, popY, popW, popH, lineH;
-            launchPopupGeometry(lm, ax, ay, popX, popY, popW, popH, lineH);
-            (void)popW;
-            int idx = (int)((y - popY - 1.0f) / lineH); // +1px top frame inset
-            if (idx >= 0 && idx < (int)lm->menuItems.size() && !lm->menuItems[idx].isSeparator) {
-                std::string txt = lm->menuItems[idx].text;
-                auto* ts = Engine::instance().script().ts();
-                if (ts && ts->hasFunction(lm->name + "::onSelect")) {
-                    ts->callFunction(lm->name + "::onSelect",
-                        {VMValue(lm->name), VMValue(lm->menuItems[idx].id), VMValue(txt)});
-                    }
-            }
-            return true;
-        }
     }
     // GuiPopUpMenuCtrl: toggle dropdown or select item
     if (hit->className == "GuiPopUpMenuCtrl") {
@@ -6171,15 +6780,15 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
     if (hit->className == "GuiSliderCtrl") {
         float ax = hit->posX;
         for (auto* p = hit->parent; p && p != canvas; p = p->parent) ax += p->posX;
-        float barInset = hit->usePlusMinus ? 16 : 0;
-        float barX = ax + barInset;
-        float barW = hit->extentX - barInset * 2;
-        if (hit->usePlusMinus && x < ax + 16) {
+        float barX = ax + (hit->usePlusMinus ? sliderEndLabelWidth(hit, "LOW") : 0.0f);
+        float barW = hit->extentX - (hit->usePlusMinus ? sliderEndLabelWidth(hit, "LOW") + sliderEndLabelWidth(hit, "HIGH") : 0.0f);
+        if (hit->usePlusMinus && x < ax + sliderEndLabelWidth(hit, "LOW")) {
             float range = hit->sliderMax - hit->sliderMin;
             float step = hit->sliderTicks > 0 ? range / (float)hit->sliderTicks : range * 0.01f;
-            hit->sliderValue -= step;
-            if (hit->sliderValue < hit->sliderMin) hit->sliderValue = hit->sliderMin;
+            (void)step;
+            hit->sliderValue = hit->sliderMin;
             if (!hit->command.empty()) Console::instance().execute(hit->command.c_str());
+            if (!hit->altCommand.empty()) Console::instance().execute(hit->altCommand.c_str());
             if (auto* ts = Engine::instance().script().ts()) {
                 const std::string callback = hit->name + "::onAction";
                 if (ts->hasFunction(callback))
@@ -6187,12 +6796,13 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
             }
             return true;
         }
-        if (hit->usePlusMinus && x > ax + hit->extentX - 16) {
+        if (hit->usePlusMinus && x > ax + hit->extentX - sliderEndLabelWidth(hit, "HIGH")) {
             float range = hit->sliderMax - hit->sliderMin;
             float step = hit->sliderTicks > 0 ? range / (float)hit->sliderTicks : range * 0.01f;
-            hit->sliderValue += step;
-            if (hit->sliderValue > hit->sliderMax) hit->sliderValue = hit->sliderMax;
+            (void)step;
+            hit->sliderValue = hit->sliderMax;
             if (!hit->command.empty()) Console::instance().execute(hit->command.c_str());
+            if (!hit->altCommand.empty()) Console::instance().execute(hit->altCommand.c_str());
             if (auto* ts = Engine::instance().script().ts()) {
                 const std::string callback = hit->name + "::onAction";
                 if (ts->hasFunction(callback))
@@ -6216,7 +6826,23 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
     if (hit->className == "ShellWindowCtrl") {
         float ax = hit->posX, ay = hit->posY;
         for (auto* p = hit->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
-        if (y - ay < 20) {
+        // The bottom-right corner resizes a window that allows it.
+        if ((GuiShared::field(*hit, "resizeWidth") == "1" || GuiShared::field(*hit, "resizeHeight") == "1") &&
+            x >= ax + hit->extentX - 21 && y >= ay + hit->extentY - 21) {
+            hit->windowResizing = true;
+            hit->resizeStartX = (float)x;
+            hit->resizeStartY = (float)y;
+            hit->resizeStartW = hit->extentX;
+            hit->resizeStartH = hit->extentY;
+            return true;
+        }
+        // The close button at the right end of the title tab runs the window's closeCommand.
+        if (GuiShared::field(*hit, "canClose") == "1" && y - ay < 29 && x >= ax + hit->extentX - 35) {
+            const std::string closeCommand = GuiShared::field(*hit, "closeCommand");
+            if (!closeCommand.empty()) Console::instance().execute(closeCommand.c_str());
+            return true;
+        }
+        if (y - ay < 29) {
             hit->windowDragging = true;
             hit->dragOffsetX = x - ax;
             hit->dragOffsetY = y - ay;
@@ -6354,12 +6980,28 @@ bool GuiRenderer::handleDrag(int x, int y) {
                 GuiRenderer::setFrameSetRowOffset(ctl, ctl->frameDragIndex, (int)std::lround(y - frameY));
             return true;
         }
+        if (ctl->sbPressCol >= 0) {
+            // Dragging a server browser column header: the column under the pointer is where it will land.
+            if (!ctl->sbDragActive && std::fabs((float)x - ctl->sbPressX) > 5.0f) ctl->sbDragActive = true;
+            if (ctl->sbDragActive) {
+                const auto [bx, by] = guiControlAbsolutePosition(ctl, canvas);
+                (void)by;
+                float edge = bx;
+                int drop = (int)ctl->sbColumns.size() - 1;
+                for (size_t ci = 0; ci < ctl->sbColumns.size(); ++ci) {
+                    edge += ctl->sbColumns[ci].width;
+                    if (x < edge) { drop = (int)ci; break; }
+                }
+                ctl->sbDropCol = drop;
+            }
+            return true;
+        }
         if (ctl->sliderDragging) {
             float ax = ctl->posX;
             for (auto* p = ctl->parent; p && p != canvas; p = p->parent) ax += p->posX;
-            float barInset = ctl->usePlusMinus ? 16 : 0;
-            float barX = ax + barInset;
-            float barW = ctl->extentX - barInset * 2;
+            float barX = ax + (ctl->usePlusMinus ? sliderEndLabelWidth(ctl, "LOW") : 0.0f);
+            float barW = ctl->extentX - (ctl->usePlusMinus ?
+                sliderEndLabelWidth(ctl, "LOW") + sliderEndLabelWidth(ctl, "HIGH") : 0.0f);
             float oldVal = ctl->sliderValue;
             // Keep dragging identical to click placement.  Snapping relative
             // to zero breaks authored sliders whose minimum is non-zero.
@@ -6369,6 +7011,17 @@ bool GuiRenderer::handleDrag(int x, int y) {
             // Fire command if value changed
             if (ctl->sliderValue != oldVal && !ctl->command.empty())
                 Console::instance().execute(ctl->command.c_str());
+            // Gamma and the master, music and GUI volume sliders only change
+            // how the frame or the mix sounds, so they follow the drag instead
+            // of waiting for the release.
+            if (ctl->sliderValue != oldVal) {
+                for (const char* live : {"updateGammaCorrection", "updateMasterVolume", "updateMusicVolume",
+                                         "updateGuiVolume"})
+                    if (ctl->altCommand.find(live) != std::string::npos) {
+                        Console::instance().execute(ctl->altCommand.c_str());
+                        break;
+                    }
+            }
             if (ctl->sliderValue != oldVal) {
                 if (auto* ts = Engine::instance().script().ts()) {
                     const std::string callback = ctl->name + "::onAction";
@@ -6378,11 +7031,19 @@ bool GuiRenderer::handleDrag(int x, int y) {
             }
             return true;
         }
+        if (ctl->windowResizing) {
+            const float newW = GuiShared::field(*ctl, "resizeWidth") == "1" ? ctl->resizeStartW + ((float)x - ctl->resizeStartX) : ctl->extentX;
+            const float newH = GuiShared::field(*ctl, "resizeHeight") == "1" ? ctl->resizeStartH + ((float)y - ctl->resizeStartY) : ctl->extentY;
+            resizeControl(ctl, (int)ctl->posX, (int)ctl->posY, (int)newW, (int)newH);
+            return true;
+        }
         if (ctl->windowDragging) {
             float ax = ctl->posX, ay = ctl->posY;
             for (auto* p = ctl->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
-            ctl->posX += (x - ax - ctl->dragOffsetX);
-            ctl->posY += (y - ay - ctl->dragOffsetY);
+            const float newX = ctl->posX + (x - ax - ctl->dragOffsetX);
+            const float newY = ctl->posY + (y - ay - ctl->dragOffsetY);
+            // Through resizeControl, so the position the script reads (the saved window position) follows.
+            resizeControl(ctl, (int)newX, (int)newY, (int)ctl->extentX, (int)ctl->extentY);
             ctl->dragOffsetX = x - (ctl->posX);
             ctl->dragOffsetY = y - (ctl->posY);
             return true;
@@ -6472,8 +7133,48 @@ void GuiRenderer::handleDragRelease() {
     }
     std::function<void(GuiControl*)> clearDrag = [&](GuiControl* ctl) {
         if (!ctl) return;
+        if (ctl->sbPressCol >= 0) {
+            const int from = ctl->sbPressCol, to = ctl->sbDropCol;
+            const bool moved = ctl->sbDragActive && to >= 0 && to != from && from < (int)ctl->sbColumns.size() &&
+                               to < (int)ctl->sbColumns.size() && from < (int)ctl->listColumns.size() &&
+                               to < (int)ctl->listColumns.size();
+            auto* ts = Engine::instance().script().ts();
+            if (moved) {
+                auto column = ctl->sbColumns[(size_t)from];
+                auto listColumn = ctl->listColumns[(size_t)from];
+                ctl->sbColumns.erase(ctl->sbColumns.begin() + from);
+                ctl->listColumns.erase(ctl->listColumns.begin() + from);
+                ctl->sbColumns.insert(ctl->sbColumns.begin() + to, column);
+                ctl->listColumns.insert(ctl->listColumns.begin() + to, listColumn);
+                if (ctl->sbSortCol == from) ctl->sbSortCol = to;
+                else if (from < ctl->sbSortCol && to >= ctl->sbSortCol) --ctl->sbSortCol;
+                else if (from > ctl->sbSortCol && to <= ctl->sbSortCol && ctl->sbSortCol >= 0) ++ctl->sbSortCol;
+                // The stock script rewrites $pref::ServerBrowser::Column[] from the new order; saving the
+                // prefs keeps the order across restarts.
+                if (ts) {
+                    ts->execute((ctl->name + ".onColumnRepositioned(" + std::to_string(from) + "," + std::to_string(to) + ");").c_str(),
+                                "server-browser-column-move");
+                    ts->execute("export(\"$pref::*\", \"prefs/ClientPrefs.cs\", false);", "server-browser-column-save");
+                }
+            } else if (!ctl->sbDragActive && from < (int)ctl->sbColumns.size()) {
+                if (from == ctl->sbSortCol) ctl->sbSortInc = !ctl->sbSortInc;
+                else { ctl->sbSortCol = from; ctl->sbSortInc = true; }
+                if (ts && from < (int)ctl->listColumns.size()) {
+                    ts->execute((ctl->name + ".onSetSortKey(" + std::to_string(ctl->listColumns[(size_t)from].id) + "," +
+                                 (ctl->sbSortInc ? "1" : "0") + ");").c_str(), "server-browser-sort");
+                    ts->execute("export(\"$pref::*\", \"prefs/ClientPrefs.cs\", false);", "server-browser-sort-save");
+                }
+            }
+            ctl->sbPressCol = -1;
+            ctl->sbDragActive = false;
+            ctl->sbDropCol = -1;
+        }
+        // GuiSliderCtrl: command runs while dragging, altCommand on release.
+        if (ctl->sliderDragging && !ctl->altCommand.empty())
+            Console::instance().execute(ctl->altCommand.c_str());
         ctl->sliderDragging = false;
         ctl->windowDragging = false;
+        ctl->windowResizing = false;
         ctl->modelRotating = false;
         ctl->modelZooming = false;
         ctl->vThumbDragging = false;
@@ -6890,6 +7591,7 @@ void GuiRenderer::pushDialog(const std::string& name, int layer) {
         }
         callGuiChildLifecycle(ctl, "::onWake");
         Console::instance().printf(LogLevel::Debug, "GUI: pushDialog %s (stack now %zu)", name.c_str(), dialogStack.size());
+        if (name == "LaunchToolbarDlg") ++launchToolbarPushes_;
         // Keep launch chrome above most dialogs, but let modal Settings
         // cover it so its background close-tab control cannot float over
         // the DONE button or the Settings title bar.
@@ -7145,11 +7847,24 @@ void GuiRenderer::setContent(const std::string& name) {
     callOnAddOnce(ctl);
     // Mark any dialogs pushed during onWake as base dialogs so ESC preserves them.
     inBaseDialogPush = true;
+    const unsigned toolbarPushesBefore = launchToolbarPushes_;
     if (auto* ts = Engine::instance().script().ts()) {
         if (ts->hasFunction(name + "::onWake")) ts->callFunction(name + "::onWake", {VMValue(name)});
     }
     callGuiChildLifecycle(ctl, "::onWake");
     inBaseDialogPush = false;
+    // Retail: every shell screen pushes LaunchToolbarDlg in its onWake and pops
+    // it in onSleep. popDialog keeps the bar alive across switches (see there),
+    // so a screen that never pushes it — LoadingGui, PlayGui — must not keep it
+    // (the LAUNCH button, tabs and close X were drawn over the loading screen).
+    if (launchToolbarPushes_ == toolbarPushesBefore) {
+        for (auto it = dialogStack.begin(); it != dialogStack.end();) {
+            if (*it && (*it)->name == "LaunchToolbarDlg") it = dialogStack.erase(it);
+            else ++it;
+        }
+    }
+    // The new screen decides the cursor (PlayGui hides it, the lobby shows it).
+    updateCursorState();
 }
 
 void GuiRenderer::setContentImmediate(const std::string& name) {

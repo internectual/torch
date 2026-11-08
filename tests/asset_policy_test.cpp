@@ -8,6 +8,7 @@
 #include "game/link_beam.h"
 #include "net/v12_ghost_packet.h"
 
+#include <cstring>
 #include <cassert>
 #include <cmath>
 
@@ -1615,6 +1616,37 @@ int main() {
     V12::ConnectAccept parsedAccept;
     assert(V12::readConnectAccept(acceptPacket.data(), acceptPacket.size(), parsedAccept));
     assert(parsedAccept.serverSequence == 7 && parsedAccept.clientSequence == 9);
+    {
+        // TribesNext's native handshake bits: the challenge request after the cleared WON flag, and the proof
+        // in the connect request (won/tribesnext_native.h).
+        V12::NativeAuthChallenge native;
+        const uint8_t nonceBytes[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+        const uint8_t ipBytes[4] = {108, 175, 245, 102};
+        std::memcpy(native.nonce, nonceBytes, 8);
+        std::memcpy(native.serverIp, ipBytes, 4);
+        for (int i = 0; i < 600; ++i) native.blob.push_back((uint8_t)(i * 3 + 1));
+        const auto request = V12::buildConnectChallengeRequest(51, 7, "", &native);
+        assert(request[0] == V12::OobConnectChallengeRequest);
+        V12BitStream requestStream(request.data() + 9, request.size() - 9);
+        assert(requestStream.readHuffmanString().empty());
+        assert(!requestStream.readFlag());
+        assert(requestStream.readFlag());
+        assert(requestStream.readU8() == 0x54);
+        for (int i = 0; i < 8; ++i) assert(requestStream.readU8() == nonceBytes[i]);
+        for (int i = 0; i < 4; ++i) assert(requestStream.readU8() == ipBytes[i]);
+        assert(requestStream.readUnsigned(12) == 600);
+        for (int i = 0; i < 600; ++i) assert(requestStream.readU8() == (uint8_t)(i * 3 + 1));
+        assert(!requestStream.failed());
+        assert(V12::buildConnectChallengeRequest(51, 7, "").size() < request.size());
+        uint8_t proof[40];
+        for (int i = 0; i < 40; ++i) proof[i] = (uint8_t)(200 - i);
+        const auto connectRequest = V12::buildConnectRequest(1, 2, 51, false, {}, proof);
+        V12BitStream connectStream(connectRequest.data() + 1, connectRequest.size() - 1);
+        assert(connectStream.readU32() == 1 && connectStream.readU32() == 2 && connectStream.readU32() == 51);
+        assert(connectStream.readFlag());
+        for (int i = 0; i < 40; ++i) assert(connectStream.readU8() == proof[i]);
+        assert(connectStream.readU32() == 0);
+    }
     auto ping = V12::buildGameQuery(V12::OobGamePingRequest, 0, 0xabcdef01);
     assert(ping.size() == 6 && ping[0] == 14 && ping[2] == 0x01 && ping[5] == 0xab);
     auto pingResponse = V12::buildGamePingResponse(0, 0xabcdef01, "Torch Server");

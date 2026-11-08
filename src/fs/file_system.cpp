@@ -1,3 +1,5 @@
+#include <mutex>
+#include <unordered_map>
 #include "fs/file_system.h"
 #include "fs/asset_policy.h"
 #include "fs/path_policy.h"
@@ -46,7 +48,7 @@ static bool resolveExtractedPath(const std::string& root, const char* logical,
     return true;
 }
 
-static std::vector<std::string> directoryBundles(const std::string& root) {
+static std::vector<std::string> scanDirectoryBundles(const std::string& root) {
     std::vector<std::string> bundles;
     const fs::path container = fs::path(root) / "@vl2";
     std::error_code error;
@@ -65,6 +67,26 @@ static std::vector<std::string> directoryBundles(const std::string& root) {
     return bundles;
 }
 
+// The @vl2 listing is walked recursively; a missing asset consults it once per search path, and
+// probing for skin textures misses hundreds of times. The set of bundles does not change while
+// running, so list each root once (cleared when the search paths change).
+static std::mutex& bundleCacheMutex() { static std::mutex m; return m; }
+static std::unordered_map<std::string, std::vector<std::string>>& bundleCache() {
+    static std::unordered_map<std::string, std::vector<std::string>> cache;
+    return cache;
+}
+static std::vector<std::string> directoryBundles(const std::string& root) {
+    std::lock_guard<std::mutex> lock(bundleCacheMutex());
+    auto& cache = bundleCache();
+    auto found = cache.find(root);
+    if (found == cache.end()) found = cache.emplace(root, scanDirectoryBundles(root)).first;
+    return found->second;
+}
+static void clearBundleCache() {
+    std::lock_guard<std::mutex> lock(bundleCacheMutex());
+    bundleCache().clear();
+}
+
 static bool isDirectoryBundlePath(const fs::path& root, const fs::path& path) {
     const auto relative = path.lexically_relative(root).generic_string();
     return relative == "@vl2" || relative.starts_with("@vl2/");
@@ -74,6 +96,7 @@ FileSystem::FileSystem() : impl(new Impl) {}
 FileSystem::~FileSystem() { delete impl; }
 
 bool FileSystem::init(const std::vector<std::string>& dataPaths) {
+    clearBundleCache();
     impl->searchPaths.clear();
     for (auto& p : dataPaths) {
         std::error_code error;
@@ -98,6 +121,7 @@ void FileSystem::addArchive(Archive* archive) {
 
 void FileSystem::addPath(const char* path) {
     if (!path || !*path) return;
+    clearBundleCache();
     std::error_code error;
     if (!fs::is_directory(path, error)) return;
     if (std::find(impl->searchPaths.begin(), impl->searchPaths.end(), path) == impl->searchPaths.end())

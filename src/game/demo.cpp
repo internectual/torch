@@ -1,3 +1,4 @@
+#include "core/t2_version.h"
 #include <set>
 #include "game/demo.h"
 #include "net/remote_command.h"
@@ -802,7 +803,30 @@ bool DemoParser::readSimDataBlockEvent(BitStream& bs) {
     }
     if (!decoded.debrisShape.empty()) parsed.data["debrisShape"] = decoded.debrisShape;
     if (!decoded.cmdCategory.empty()) parsed.data["cmdCategory"] = decoded.cmdCategory;
+    const std::string parsedClass = parsed.className;
     initialBlock.dataBlocks[header.objectId] = std::move(parsed);
+    // An AudioProfile only references its AudioDescription, which carries the volume, looping,
+    // positional flag and distances. Resolve it in whichever order the two arrive; without this
+    // every profile plays as flat full-volume audio however far away its source is.
+    auto copyDescription = [](V12::DecodedDataBlock& profile, const V12::DecodedDataBlock& description) {
+        profile.audioVolume = description.audioVolume;
+        profile.audioLooping = description.audioLooping;
+        profile.audioLoopCount = description.audioLoopCount;
+        profile.audioMinLoopGapMs = description.audioMinLoopGapMs;
+        profile.audioMaxLoopGapMs = description.audioMaxLoopGapMs;
+        profile.audioIs3D = description.audioIs3D;
+        profile.audioMinDistance = description.audioMinDistance;
+        profile.audioMaxDistance = description.audioMaxDistance;
+    };
+    if (parsedClass == "AudioProfile" && decoded.audioDescriptionRef != 0) {
+        auto description = initialBlock.dataBlocks.find(decoded.audioDescriptionRef);
+        if (description != initialBlock.dataBlocks.end())
+            copyDescription(initialBlock.dataBlocks[header.objectId].decoded, description->second.decoded);
+    } else if (parsedClass == "AudioDescription") {
+        for (auto& [id, block] : initialBlock.dataBlocks)
+            if (block.className == "AudioProfile" && block.decoded.audioDescriptionRef == header.objectId)
+                copyDescription(block.decoded, decoded);
+    }
     return !bs.isError();
 }
 
@@ -944,18 +968,20 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
             "Demo: unsupported recording signature '%s'", header.identString.c_str());
         return false;
     }
-    if (header.protocolVersion != T2Demo::ProtocolV25034) {
+    // The header tag must be the targeted build's (t2Build / t2DemoTag); a recording from another
+    // build needs that build's block formats, which the native parser does not read yet.
+    if (header.protocolVersion != T2Version::demoTag()) {
+        const char* from = T2Version::nameForDemoTag(header.protocolVersion);
         Console::instance().printf(LogLevel::Error,
-            "Demo: unsupported protocol 0x%08X (native parser supports 0x%08X)",
-            (unsigned)header.protocolVersion,
-            (unsigned)T2Demo::ProtocolV25034);
+            "Demo: unsupported protocol 0x%08X%s%s (targeting 0x%08X, build %u)",
+            (unsigned)header.protocolVersion, *from ? " from build " : "", from,
+            (unsigned)T2Version::demoTag(), (unsigned)T2Version::build());
         return false;
     }
 
     {
-        const char* ver = "unknown";
-        if (header.protocolVersion == T2Demo::ProtocolV24834) ver = "24834";
-        else if (header.protocolVersion == T2Demo::ProtocolV25034) ver = "25034";
+        const char* ver = T2Version::nameForDemoTag(header.protocolVersion);
+        if (!*ver) ver = "unknown";
         Console::instance().printf(LogLevel::Debug, "Demo: protocol 0x%08X (v%s), %u bytes initial block",
             (unsigned)header.protocolVersion, ver, (unsigned)header.initialBlockSize);
     }
@@ -2021,9 +2047,14 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         if (applyEffects && message == GhostMsgEndGhosting) {
             ghostTracker.clear();
             ++ghostResets_;
+            ghostResetSeq_ = packetsSeen_;
         }
     } else if (ev.classId == T2Demo::NetEventClassFirst + 0) { // CRCChallengeEvent
-        bs.readU32(); bs.readU32(); bs.readU32(); bs.readFlag();
+        ev.crcSeed = bs.readU32();
+        bs.readU32();
+        ev.crcSequence = bs.readU32();
+        ev.crcTextures = bs.readFlag();
+        ev.hasCrcChallenge = !bs.isError();
     } else if (ev.classId == T2Demo::NetEventClassFirst + 1) { // CRCChallengeResponseEvent
         bs.readU32(); bs.readU32(); bs.readU32();
     } else if (ev.classId == T2Demo::NetEventClassFirst + 19) { // SimDataBlockEvent
@@ -2070,6 +2101,9 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
             if ((updateMask & (1u << i)) != 0) {
                 if (bs.readFlag()) {
                     const uint32_t color = bs.readU32();
+                    if (getenv("TORCH_NET_TRACE"))
+                        Console::instance().printf(LogLevel::Info, "NET sensor color: viewer group %d target group %d = %08x (applied=%d)",
+                                                   sensorGroup, i, color, applyEffects ? 1 : 0);
                     if (applyEffects)
                         sensorGroupColors_[{sensorGroup, uint32_t(1) << i}] = color;
                 }
@@ -2080,6 +2114,8 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         bs.readRangedU32(0, 8);
     } else if (ev.classId == T2Demo::NetEventClassFirst + 15) { // SetSensorGroupEvent
         const int group = bs.readInt(5);
+        if (getenv("TORCH_NET_TRACE"))
+            Console::instance().printf(LogLevel::Info, "NET sensor group set: %d (applied=%d)", group, applyEffects ? 1 : 0);
         if (applyEffects) clientSensorGroup_ = group;
     } else if (ev.classId == T2Demo::NetEventClassFirst + 16) { // SetServerTargetEvent
         if (bs.readFlag()) bs.readInt(9);
@@ -2267,7 +2303,10 @@ static void readShapeBaseData(BitStream& bs, bool isInitial, GhostEntry* entry =
                 }
                 if (bs.readFlag()) {
                     int dbId = bs.readInt(11);
-                    if (entry && i < 8) entry->mountedImages[i].datablockId = dbId;
+                    if (entry && i < 8) {
+                        entry->mountedImages[i].datablockId = dbId;
+                        entry->mountedImages[i].initialMount = isInitial;
+                    }
                 }
                 if (bs.readFlag()) {
                     if (bs.readFlag()) bs.readInt(10);
@@ -2726,6 +2765,7 @@ static void readGrenadeData(BitStream& bs, bool isInitial, const Vec3&, GhostEnt
             entry->ballisticCurrTick = (int)currTick;
             entry->hasBallistic = entry->ballisticFresh = true;
             entry->ballisticTime = 0.0f; // a new flight (the ghost index may be reused)
+            entry->clientExploded = false;
             entry->ballisticStopped = false;
             entry->rotation = {0, 0, 0, 1};
             entry->hasRotation = true;
@@ -2735,7 +2775,7 @@ static void readGrenadeData(BitStream& bs, bool isInitial, const Vec3&, GhostEnt
             Vec3 expPos = bs.readPoint3F();
             Vec3 normal = bs.readPoint3F();
             DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
-                entry ? entry->datablockId : -1});
+                entry ? entry->datablockId : -1, false, entry && entry->clientExploded});
             if (entry) entry->exploded = true;
         }
         if (bs.readFlag()) { bs.readRangedU32(0, 1024); bs.readRangedU32(0, 7); } // source
@@ -2756,7 +2796,7 @@ static void readGrenadeData(BitStream& bs, bool isInitial, const Vec3&, GhostEnt
             Vec3 expPos = bs.readPoint3F();
             Vec3 normal = bs.readPoint3F();
             DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
-                entry ? entry->datablockId : -1});
+                entry ? entry->datablockId : -1, false, entry && entry->clientExploded});
             if (entry) entry->exploded = true;
         }
     }
@@ -2873,10 +2913,10 @@ static void readBombProjectileData(BitStream& bs, bool, const Vec3&, GhostEntry*
         entry->hasBallistic = entry->ballisticFresh = true;
         entry->rotation = {0, 0, 0, 1};
         entry->hasRotation = true;
-        if (restart) { entry->ballisticTime = 0.0f; entry->ballisticStopped = false; }
+        if (restart) { entry->ballisticTime = 0.0f; entry->ballisticStopped = false; entry->clientExploded = false; }
     };
     auto explode = [&](const Vec3& point, const Vec3& normal) {
-        DemoParser::s_pendingExplosions.push_back({point, normal, 0.0f, entry ? entry->datablockId : -1});
+        DemoParser::s_pendingExplosions.push_back({point, normal, 0.0f, entry ? entry->datablockId : -1, false, entry && entry->clientExploded});
         if (entry) entry->exploded = true;
     };
     if (!bs.readFlag()) { // non-full
@@ -2915,7 +2955,7 @@ static void readLinearProjectileData(BitStream& bs, bool isInitial, const Vec3& 
             Vec3 normal = bs.readNormalVector(14);
             const bool endedWithDecal = bs.readFlag();
             DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
-                entry ? entry->datablockId : -1, endedWithDecal});
+                entry ? entry->datablockId : -1, endedWithDecal, entry && entry->clientExploded});
             if (entry) entry->exploded = true;
         } else { // live projectile
             if (entry) entry->position = bs.readCompressedPoint(cp);
@@ -2946,6 +2986,7 @@ static void readLinearProjectileData(BitStream& bs, bool isInitial, const Vec3& 
                 entry->linearCurrTick = (int)currTick;
                 entry->hasLinearFlight = true;
                 entry->linearSegmentValid = false;
+                entry->clientExploded = false;
             }
             if (bs.readFlag()) bs.readInt(10); // vehicleObject
         }
@@ -2954,7 +2995,7 @@ static void readLinearProjectileData(BitStream& bs, bool isInitial, const Vec3& 
         Vec3 normal = bs.readNormalVector(14);
         bs.readFlag();
         DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
-            entry ? entry->datablockId : -1});
+            entry ? entry->datablockId : -1, false, entry && entry->clientExploded});
         if (entry) entry->exploded = true;
     }
 }
@@ -2984,7 +3025,7 @@ static void readSeekerProjectileData(BitStream& bs, bool isInitial, const Vec3&,
             const Vec3 expPos = bs.readPoint3F();
             const Vec3 normal = bs.readPoint3F();
             DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
-                entry ? entry->datablockId : -1});
+                entry ? entry->datablockId : -1, false, entry && entry->clientExploded});
             if (entry) entry->exploded = true;
             return;
         }
@@ -2998,7 +3039,7 @@ static void readSeekerProjectileData(BitStream& bs, bool isInitial, const Vec3&,
     const Vec3 vel = bs.readPoint3F();
     bs.readPoint3F(); // orientation
     setFlight(pos, vel);
-    if (entry) { entry->ballisticTime = 0.0f; entry->ballisticStopped = false; }
+    if (entry) { entry->ballisticTime = 0.0f; entry->ballisticStopped = false; entry->clientExploded = false; }
     if (bs.readFlag()) { bs.readInt(11); bs.readInt(3); } // source object, slot
     readTarget();
     bs.readFlag(); // timeout reset
@@ -3417,7 +3458,10 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial, const
         readStaticShapeData(bs, isInitial, cp, entry);
     else if (cn == "Turret") {
         readStaticShapeData(bs, isInitial, cp, entry);
-        if (bs.readFlag()) bs.readFloat(8); // CapacitorEnergy
+        if (bs.readFlag()) { // CapacitorEnergy
+            const float capacitor = bs.readFloat(8);
+            if (entry) entry->capacitor = capacitor;
+        }
         if (bs.readFlag()) return true; // control shortcut
         if (bs.readFlag()) {
             // phi (around the primary axis), then theta, then activation.
@@ -3629,6 +3673,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
         if (bs.readFlag()) {
             gu.type = GhostUpdate::Delete;
             ghostTracker.deleteGhost(gu.index);
+            if (gu.index >= 0 && gu.index < 1024) ghostDeletedSeq_[gu.index] = packetsSeen_;
             continue;
         }
         bool isNew = !ghostTracker.hasGhost(gu.index);
@@ -3644,6 +3689,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
             else
                 cn = "Class" + std::to_string(gu.classId);
             ghostTracker.createGhost(gu.index, gu.classId, cn);
+            if (gu.index >= 0 && gu.index < 1024) ghostCreatedSeq_[gu.index] = packetsSeen_;
         } else {
             gu.type = GhostUpdate::Update;
             auto* existing = ghostTracker.getGhost(gu.index);
@@ -3678,6 +3724,11 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
         outGhosts.push_back(gu);
     }
     if (bs.isError()) {
+        const bool known = failIndex >= 0 && failIndex < 1024;
+        Console::instance().printf(LogLevel::Error,
+            "Demo: ghost %d history: created at packet %d, deleted at packet %d, reset at packet %d, now packet %d, %d ghosts tracked",
+            failIndex, known ? ghostCreatedSeq_[failIndex] : -1, known ? ghostDeletedSeq_[failIndex] : -1,
+            ghostResetSeq_, packetsSeen_, (int)ghostTracker.getAllIndices().size());
         const char* failName = failClass >= 0 ? V12::ghostClassName((size_t)failClass) : nullptr;
         Console::instance().printf(LogLevel::Error,
             "Demo: malformed ghost section seq=%d at bit=%d/%d after %zu updates "
@@ -3727,6 +3778,7 @@ bool DemoParser::applyProtocolHeader(const DnetHeader& dnet, bool& dispatchData)
     dispatchData = lastSeqRecvd != seq && dnet.packetType == 0;
     lastSeqRecvd = seq;
     packetsParsed++;
+    packetsSeen_++;
     return true;
 }
 

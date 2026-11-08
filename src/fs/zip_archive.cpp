@@ -130,7 +130,10 @@ struct ZipArchive::Impl {
         }
         lru.push_back(state);
 
-        constexpr size_t cacheLimit = 192u * 1024u * 1024u;
+        // A nested VL2 read inflates the whole inner archive. The archives a match touches (textures,
+        // skins, audio, voice, shapes, scripts) total ~315 MB for stock Tribes 2, so a smaller limit
+        // evicts and re-inflates them on every new asset (130-380 ms stalls).
+        constexpr size_t cacheLimit = 640u * 1024u * 1024u;
         size_t cachedBytes = 0;
         for (const auto& weak : lru) {
             if (auto cached = weak.lock(); cached && cached->archive && cached->backing)

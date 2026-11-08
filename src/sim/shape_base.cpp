@@ -2008,6 +2008,42 @@ void registerShapeBaseNatives(TorqueScript& ts) {
         return triple(v);
     });
     method("getEyeTransform", [](ShapeBase& s, const Args&) { return VMValue(TorqueMath::format(s.getEyeTransform())); });
+    // On the client a script's objects are ghosts (ids from the ghost
+    // state). The control object looks where the view looks; another
+    // player along its body yaw, turned and pitched by its head.
+    {
+        const auto shapeEyeVector = ts.getNatives().at("shapebase::geteyevector");
+        auto eyeVector = [shapeEyeVector, triple](const Args& args) -> VMValue {
+            if (args.empty() || EngineObjects::get<ShapeBase>(args[0].toString())) return shapeEyeVector(args);
+            const int id = args[0].toInt();
+            ScriptObjectState state;
+            if (id <= 0 || args[0].toString() != std::to_string(id) ||
+                !ScriptEngine::instance().objectState(id, state)) return shapeEyeVector(args);
+            float v[3];
+            if (id == ScriptEngine::instance().controlObjectId() && Engine::instance().hasRenderer()) {
+                const Renderer& r = Engine::instance().renderer();
+                // Y-up view to Torque: x, -z, y.
+                v[0] = r.cameraTarget.x - r.cameraPos.x;
+                v[1] = -(r.cameraTarget.z - r.cameraPos.z);
+                v[2] = r.cameraTarget.y - r.cameraPos.y;
+            } else {
+                // A rotation about z (quaternion x y z w), then the head.
+                const float bodyYaw = state.hasRotation ? 2.0f * std::atan2(state.rotation.z, state.rotationW) : 0.0f;
+                const float yaw = bodyYaw + state.headYaw, pitch = state.headPitch;
+                v[0] = -std::sin(yaw) * std::cos(pitch);
+                v[1] = std::cos(yaw) * std::cos(pitch);
+                v[2] = -std::sin(pitch);
+            }
+            const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (!(length > 0.0f)) return VMValue("0 1 0");
+            for (float& c : v) c /= length;
+            return triple(v);
+        };
+        ts.registerNative("ShapeBase::getEyeVector", eyeVector);
+        // A ghost id has no ShapeBase namespace: the call falls back to the
+        // global name, as getClassName and getPosition do.
+        if (!ts.getNatives().count("geteyevector")) ts.registerNative("getEyeVector", eyeVector);
+    }
 
     // The script engine's mission-object mountImage/unmountImage stand-ins
     // are registered per class ("Player::mountImage", ...) and would shadow

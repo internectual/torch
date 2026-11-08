@@ -56,7 +56,7 @@ struct ClientMoveIn {
 class GameConnection : public EngineObject {
 public:
     // Engine event class indices (NetEventClassFirst-relative).
-    enum EventClass { GhostingMessage = 4, Gravity = 5, NetString = 7, PathManagerEvent = 8, RemoteCommand = 9, SetObjectActiveImage = 14,
+    enum EventClass { CRCChallengeResponse = 1, GhostingMessage = 4, Gravity = 5, NetString = 7, PathManagerEvent = 8, RemoteCommand = 9, SetObjectActiveImage = 14,
                       SetMissionCRC = 13, Sim2DAudio = 17, Sim3DAudio = 18, SimDataBlock = 19,
                       SimpleMessage = 22 };
 
@@ -80,6 +80,8 @@ public:
     // sendRemoteCommand: tags among argv get their NetStringEvent first.
     void sendRemoteCommand(const std::vector<std::string>& argv);
     void setMissionCRC(uint32_t crc);
+    // CRCChallengeResponseEvent: the client's answer to the server's CRCChallengeEvent.
+    void sendCrcChallengeResponse(uint32_t crc, uint32_t sizes, uint32_t sequence);
     // GameConnection::play2D / play3D (Sim2DAudioEvent / Sim3DAudioEvent).
     void play2D(int profileId);
     void play3D(ScriptObject* profile, const std::array<float, 16>& transform);
@@ -124,6 +126,7 @@ public:
     // connection): its low bit is the dnet header's connect-sequence bit.
     void setConnectSequence(uint32_t sequence) { protocol.setConnectSequence(sequence); }
     uint32_t getConnectSequence() const { return protocol.connectionSequence(); }
+    const V12::ProtocolState& protocolState() const { return protocol; }
 
     // Client role (GameConnection::readPacket/writePacket, client half):
     // every server packet goes whole to `onServerPacket` (the demo reader

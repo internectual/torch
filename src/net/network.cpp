@@ -1,10 +1,13 @@
 #include "net/network.h"
+#include "core/t2_version.h"
 #include "net/master_query.h"
 #include "net/v12_protocol.h"
 #include "core/console.h"
 #include "core/config.h"
 #include "core/engine.h"
+#include "script/torquescript.h"
 #include "game/ctf_runtime.h"
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <sys/socket.h>
@@ -641,9 +644,23 @@ void Connection::update() {
                             impl->nativeControlGhost = gameState.controlGhost;
                         if (stateCb) stateCb(gameState);
                         for (const auto& event : events) {
-                             if (event.hasSensorGroup)
+                             if (event.hasSensorGroup) {
                                  impl->nativePlayerSensorGroup = event.sensorGroup;
+                                 if (getenv("TORCH_NET_TRACE"))
+                                     Console::instance().printf(LogLevel::Info, "NET sensor group set: %d", (int)event.sensorGroup);
+                             }
                              if (event.hasSensorGroupColor) {
+                                 if (getenv("TORCH_NET_TRACE")) {
+                                     std::string shown;
+                                     for (int g = 0; g < 32; ++g)
+                                         if (event.sensorColorUpdateMask & (uint32_t(1) << g)) {
+                                             char one[40];
+                                             snprintf(one, sizeof(one), " %d=%08x", g, event.sensorColors[g]);
+                                             shown += one;
+                                         }
+                                     Console::instance().printf(LogLevel::Info, "NET sensor colors for group %d:%s",
+                                                                (int)event.sensorColorGroup, shown.c_str());
+                                 }
                                  for (int targetGroup = 0; targetGroup < 32; ++targetGroup) {
                                      if ((event.sensorColorUpdateMask & (uint32_t(1) << targetGroup)) != 0)
                                          impl->nativeSensorGroupColors[{event.sensorColorGroup,
@@ -1134,9 +1151,24 @@ void Connection::sendRemoteCommand(const std::string& command,
 
 // ── NetworkManager ────────────────────────────────────────────────
 
+// The stock server browser's status line and progress bar (updateServerBrowserStatus in GameGui.cs):
+// a fraction in (0, 1] while the query runs and 0 once it is over, which also disables the Stop button.
+static void reportBrowserStatus(const std::string& text, double fraction) {
+    TorqueScript* ts = Engine::instance().script().ts();
+    if (ts && ts->hasFunction("updateServerBrowserStatus"))
+        ts->callFunction("updateServerBrowserStatus", {VMValue(text), VMValue(fraction)});
+}
+static std::string serversFoundText(size_t count) {
+    return count == 1 ? "1 server found" : std::to_string(count) + " servers found";
+}
+
 struct NetworkManager::Impl {
+    int queryTotal = 0;          // probes sent by a master query (0: unknown, as for a LAN query)
+    size_t lastReportedReplies = (size_t)-1;
+    double lastStatusAt = 0;
     int broadcastSock = -1;
     bool querying = false;
+    bool matchBuild = true;
     double queryStartTime = 0;
     double querySentAt = 0;
     std::map<std::string, bool> nativeInfoRequested;
@@ -1201,8 +1233,9 @@ static bool parseNativePingResponse(const uint8_t* data, size_t size,
     stream.readU32();           // minimum protocol version
     const uint32_t build = stream.readU32();
     const std::string name = stream.readHuffmanString();
-    if (stream.failed() || build != 25034) return false;
+    if (stream.failed()) return false;
     info.name = name;
+    info.build = build;
     info.ping = (int)((Engine::instance().timer().now() -
                        sentAt) * 1000.0);
     return true;
@@ -1210,18 +1243,29 @@ static bool parseNativePingResponse(const uint8_t* data, size_t size,
 
 static bool parseNativeInfoResponse(const uint8_t* data, size_t size,
                                     NetworkManager::ServerInfo& info) {
+    const bool compress = size >= 2 && !(data[1] & V12::PingNoStringCompress);
     if (!data || size < 7 || data[0] != 20) return false;
     V12BitStream stream(data + 6, size - 6);
-    stream.readHuffmanString(); // mod
+    info.mod = stream.readHuffmanString();
     info.gameType = stream.readHuffmanString();
     info.map = stream.readHuffmanString();
     const uint8_t status = stream.readU8();
     info.numPlayers = stream.readU8();
     info.maxPlayers = stream.readU8();
     info.numBots = stream.readU8();
+    info.cpuMhz = stream.readU16();
     if (stream.failed()) return false;
+    // The server's info text, then its roster as a 16-bit length and the text; a short packet keeps what it has.
+    info.infoText = compress ? stream.readHuffmanString(1023) : stream.readString(1023);
+    if (!stream.failed()) {
+        const uint32_t length = stream.readU16();
+        std::string roster;
+        for (uint32_t i = 0; i < length && !stream.failed(); ++i) roster += (char)stream.readU8();
+        if (!stream.failed()) info.statusString = roster;
+    }
+    info.status = status;
     info.password = (status & 0x02) != 0;
-    info.tournament = (status & 0x04) != 0;
+    info.tournament = (status & 0x08) != 0;
     return true;
 }
 
@@ -1247,8 +1291,16 @@ void NetworkManager::update() {
             if (parseNativePingResponse(buf, (size_t)n, info, sentAt)) {
                 info.addr.ip = from.sin_addr.s_addr;
                 info.addr.port = ntohs(from.sin_port);
+                // The browser's local "Current Version" filter (retail 0x08240f04): a server on
+                // another build is dropped only while that filter is on.
+                if (impl->matchBuild && info.build != T2Version::build()) {
+                    Console::instance().printf(LogLevel::Info, "Server %s filtered out by version number.",
+                                               info.addr.toString().c_str());
+                    continue;
+                }
                 const std::string key = info.addr.toString();
                 if (impl->seenServers.find(key) == impl->seenServers.end()) {
+                    info.query = ServerInfo::Query::Querying;
                     impl->seenServers[key] = info;
                     servers.push_back(info);
                     if (serverListCb) serverListCb();
@@ -1272,6 +1324,7 @@ void NetworkManager::update() {
             auto server = impl->seenServers.find(key);
             if (server != impl->seenServers.end() &&
                 parseNativeInfoResponse(buf, (size_t)n, server->second)) {
+                server->second.query = ServerInfo::Query::Responded;
                 for (auto& entry : servers) {
                     if (entry.addr.toString() == key) {
                         entry = server->second;
@@ -1299,11 +1352,29 @@ void NetworkManager::update() {
             ++impl->queryAttempts;
             impl->queryLastSent = now;
         }
-        if (now - impl->queryStartTime > 3.0) {
+        // Progress: servers heard from out of those asked. Every server that answers ends it early;
+        // the rest are given three seconds.
+        if (impl->querying && impl->queryTotal > 0 && (servers.size() != impl->lastReportedReplies || now - impl->lastStatusAt > 0.5)) {
+            impl->lastReportedReplies = servers.size();
+            impl->lastStatusAt = now;
+            const double fraction = std::clamp((double)servers.size() / impl->queryTotal, 0.02, 0.99);
+            reportBrowserStatus("Pinging servers: " + std::to_string(servers.size()) + " of " + std::to_string(impl->queryTotal), fraction);
+        }
+        if (now - impl->queryStartTime > 3.0 || (impl->queryTotal > 0 && (int)servers.size() >= impl->queryTotal)) {
             impl->querying = false;
             impl->queryTargets.clear();
             impl->querySentTimes.clear();
             if (serverListCb) serverListCb();
+            // A server that answered the ping but never the info request has timed out.
+            for (auto& entry : servers)
+                if (entry.query == ServerInfo::Query::Querying || entry.query == ServerInfo::Query::Updating) {
+                    entry.query = ServerInfo::Query::TimedOut;
+                    auto seen = impl->seenServers.find(entry.addr.toString());
+                    if (seen != impl->seenServers.end()) seen->second.query = ServerInfo::Query::TimedOut;
+                }
+            reportBrowserStatus(serversFoundText(servers.size()), 0.0);
+            if (TorqueScript* ts = Engine::instance().script().ts())
+                if (ts->hasFunction("updateServerBrowser")) ts->callFunction("updateServerBrowser", {});
         }
     }
 }
@@ -1317,6 +1388,7 @@ void NetworkManager::destroyConnection(Connection* conn) {
 }
 
 void NetworkManager::queryLanServers() {
+    impl->matchBuild = true;  // LAN lists only what this build can join
     Console::instance().setVariable("serverQuerySource", "lan");
     Console::instance().setVariable("serverQueryDemoMode",
         Engine::instance().demoMode ? "1" : "0");
@@ -1412,6 +1484,13 @@ void NetworkManager::queryMasterServer(const char* masterUrl) {
         return;
     }
 
+    queryMasterResults(body);
+}
+
+// Probe every "host:port" line a master returned (an HTTP list body or the
+// addresses of a Torque master reply).
+void NetworkManager::queryMasterResults(const std::string& body, bool matchBuild) {
+    impl->matchBuild = matchBuild;
     servers.clear();
     impl->seenServers.clear();
     impl->nativeInfoRequested.clear();
@@ -1451,12 +1530,18 @@ void NetworkManager::queryMasterServer(const char* masterUrl) {
     }
     impl->querying = queried > 0;
     impl->queryAttempts = queried > 0 ? 1 : 0;
+    impl->queryTotal = queried;
+    impl->lastReportedReplies = (size_t)-1;
+    if (queried > 0) reportBrowserStatus("Pinging servers: 0 of " + std::to_string(queried), 0.02);
+    else reportBrowserStatus(serversFoundText(0), 0.0);
     if (serverListCb) serverListCb();
     Console::instance().printf(LogLevel::Info, "Master query dispatched %d server probes", queried);
 }
 
 void NetworkManager::stopServerQuery() {
+    const bool wasQuerying = impl->querying;
     impl->querying = false;
+    if (wasQuerying) reportBrowserStatus(serversFoundText(servers.size()), 0.0);
     impl->nativeInfoRequested.clear();
     impl->queryTargets.clear();
     impl->querySentTimes.clear();
@@ -1490,11 +1575,23 @@ void NetworkManager::querySingleServer(const char* address) {
     sendto(impl->broadcastSock, packet.data(), packet.size(), 0,
            resolved->ai_addr, sizeof(sockaddr_in));
     auto* target = reinterpret_cast<sockaddr_in*>(resolved->ai_addr);
-    impl->querySentTimes[NetAddress{target->sin_addr.s_addr, port}.toString()] =
-        impl->querySentAt;
+    const std::string singleKey = NetAddress{target->sin_addr.s_addr, port}.toString();
+    impl->querySentTimes[singleKey] = impl->querySentAt;
     freeaddrinfo(resolved);
     impl->queryAttempts = 1;
     impl->queryLastSent = impl->querySentAt;
+    impl->queryTotal = 0;
+    // A server already listed is asked for its info again and shows as updating until it answers.
+    {
+        const std::string& key = singleKey;
+        impl->nativeInfoRequested.erase(key);
+        auto seen = impl->seenServers.find(key);
+        if (seen != impl->seenServers.end()) {
+            seen->second.query = ServerInfo::Query::Updating;
+            for (auto& entry : servers)
+                if (entry.addr.toString() == key) entry.query = ServerInfo::Query::Updating;
+        }
+    }
     if (serverListCb) serverListCb();
 }
 

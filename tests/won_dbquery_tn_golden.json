@@ -1,0 +1,1120 @@
+{
+ "plain": [
+  {
+   "status": "0\t\tBob\t\t0\t1000000002\t11/04/2026\t1\t\ttexticons/twb/twb_Laserrifle.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tCreated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "11\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:13\t0\t0\t0\tTn\tPal\tHello there\t3\tBody\nline2\nline3",
+    "12\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:15\t1\t0\t1\t\tTn\tInvitation to: Seven\t5\tZedZT has invited you to join Seven.\n\nThis invitation is valid until 12/31/2099 18:00.\n\n<a:acceptinvite\t7\tTn>Accept invitation</a>     <a:rejectinvite\t7\tTn>Reject invitation</a>",
+    "13\tZed\tZT\t0\t5002\tTn\t\t0\t5001\t11/14/2023 16:16\t0\t0\t1\tTn\t\tInvitation to:\t3\tZTZed has invited you to join a tribe.\n\nThis invitation expired on 09/08/2001 20:46."
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "12\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:15\t1\t0\t1\t\tTn\tInvitation to: Seven\t5\tZedZT has invited you to join Seven.\n\nThis invitation is valid until 12/31/2099 18:00.\n\n<a:acceptinvite\t7\tTn>Accept invitation</a>     <a:rejectinvite\t7\tTn>Reject invitation</a>",
+    "13\tZed\tZT\t0\t5002\tTn\t\t0\t5001\t11/14/2023 16:16\t0\t0\t1\tTn\t\tInvitation to:\t3\tZTZed has invited you to join a tribe.\n\nThis invitation expired on 09/08/2001 20:46."
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "14\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:18\t0\t1\t1\tTn\t\tOld\t1\tgone"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tMail message not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Ig\t\t0\t2002\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tSender blocked",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBlock removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tBlocked sender not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Bud\tBT\t1\t2001\t",
+    "Pal\t\t0\t2003\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Bud\tBT\t1\t2001\t",
+    "Pal\t\t0\t2003\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy added",
+   "result": "\t\tZed",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tBuddy not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy list cleared",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tMail sent",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tMail sent",
+   "result": "2",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found: Nobody",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tA To recipient is required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid mail request",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "03/09/2024 10:00 TnTN joined SV"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "11/14/2023 16:13 ZedZT joined SV",
+    "07/21/2023 23:26 ZedZT left EI"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "11/14/2023 16:13 ZedZT joined SV",
+    "07/21/2023 23:26 ZedZT left EI"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext service unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext invitations cannot be retracted here",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid picture",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\tTn\tTN\t1\t5001\t03/13/2011\t0\t\tpic.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tZed\tZT\t1\t5002\t02/13/2009\t1\thttp://zed.example\t",
+   "result": "Zed line one\nline two",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tAlice\t\t0\t5010\t12/31/1969\t0\t\t",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext profile unavailable",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "0\tAlpha\tAA\t1\t5003",
+    "1\tAlphabet\t\t0\t5004",
+    "2\tAlice\t\t0\t5010"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tZed\tZT\t1\t5002"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\tSeven\t\t",
+    "1\tSevenfold\t\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Zed\tZT\t1\t5002\tBoss\t3\t\t\t1\t1",
+    "Tn\tTN\t0\t5001\t\t0\t\t\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Zed\tZT\t1\t5002\tBoss\t3\t\t\t1\t1",
+    "Tn\tTN\t0\t5001\t\t0\t\t\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext clan unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\t\tSeven\tSV\t1\t1\tseven.jpg",
+   "result": "Seven info\ntext",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext clan unavailable",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext profile unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Seven\tSV\t7\t3\t1\tBoss",
+    "Nine\tNN\t9\t0\t0\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext profile unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  }
+ ],
+ "merged": [
+  {
+   "status": "0\t\tBob\t\t0\t1000000002\t11/04/2026\t1\t\ttexticons/twb/twb_Laserrifle.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tCreated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "11\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:13\t0\t0\t0\tTn\tPal\tHello there\t3\tBody\nline2\nline3",
+    "12\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:15\t1\t0\t1\t\tTn\tInvitation to: Seven\t5\tZedZT has invited you to join Seven.\n\nThis invitation is valid until 12/31/2099 18:00.\n\n<a:acceptinvite\t7\tTn>Accept invitation</a>     <a:rejectinvite\t7\tTn>Reject invitation</a>",
+    "13\tZed\tZT\t0\t5002\tTn\t\t0\t5001\t11/14/2023 16:16\t0\t0\t1\tTn\t\tInvitation to:\t3\tZTZed has invited you to join a tribe.\n\nThis invitation expired on 09/08/2001 20:46."
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "12\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:15\t1\t0\t1\t\tTn\tInvitation to: Seven\t5\tZedZT has invited you to join Seven.\n\nThis invitation is valid until 12/31/2099 18:00.\n\n<a:acceptinvite\t7\tTn>Accept invitation</a>     <a:rejectinvite\t7\tTn>Reject invitation</a>",
+    "13\tZed\tZT\t0\t5002\tTn\t\t0\t5001\t11/14/2023 16:16\t0\t0\t1\tTn\t\tInvitation to:\t3\tZTZed has invited you to join a tribe.\n\nThis invitation expired on 09/08/2001 20:46."
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "14\tZed\tZT\t1\t5002\tTn\t\t0\t5001\t11/14/2023 16:18\t0\t1\t1\tTn\t\tOld\t1\tgone"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tMail message not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Ig\t\t0\t2002\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tSender blocked",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBlock removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tBlocked sender not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Bud\tBT\t1\t2001\t",
+    "Pal\t\t0\t2003\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Bud\tBT\t1\t2001\t",
+    "Pal\t\t0\t2003\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy added",
+   "result": "\t\tZed",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tBuddy not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy list cleared",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tMail sent",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tMail sent",
+   "result": "2",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found: Nobody",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tA To recipient is required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid mail request",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "03/09/2024 10:00 TnTN joined SV"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "11/14/2023 16:13 ZedZT joined SV",
+    "07/21/2023 23:26 ZedZT left EI"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "11/14/2023 16:13 ZedZT joined SV",
+    "07/21/2023 23:26 ZedZT left EI"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext service unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext invitations cannot be retracted here",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid picture",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\tTn\tTN\t1\t5001\t03/13/2011\t0\t\tpic.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tZed\tZT\t1\t5002\t02/13/2009\t1\thttp://zed.example\t",
+   "result": "Zed line one\nline two",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tAlice\t\t0\t5010\t12/31/1969\t0\t\t",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tBob\t\t0\t1000000002\t11/04/2026\t1\t\ttexticons/twb/twb_Laserrifle.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext profile unavailable",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "0\tAlpha\tAA\t1\t5003",
+    "1\tAlphabet\t\t0\t5004",
+    "2\tAlice\t\t0\t5010"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tBob\t\t\t1000000002"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tZed\tZT\t1\t5002"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\tSeven\t\t",
+    "1\tSevenfold\t\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tNatives\tNT\t1"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Zed\tZT\t1\t5002\tBoss\t3\t\t\t1\t1",
+    "Tn\tTN\t0\t5001\t\t0\t\t\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Zed\tZT\t1\t5002\tBoss\t3\t\t\t1\t1",
+    "Tn\tTN\t0\t5001\t\t0\t\t\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext clan unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Alice\t\t\t1000000001\tFounder\t4\t1793832429\t\t1\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\t\tSeven\tSV\t1\t1\tseven.jpg",
+   "result": "Seven info\ntext",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\tNatives\tNT\t1\t1\t",
+   "result": "A native tribe",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext clan unavailable",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext profile unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Seven\tSV\t7\t3\t1\tBoss",
+    "Nine\tNN\t9\t0\t0\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribesNext profile unavailable",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  }
+ ],
+ "allowed": [
+  [
+   1,
+   true
+  ],
+  [
+   2,
+   true
+  ],
+  [
+   3,
+   true
+  ],
+  [
+   4,
+   true
+  ],
+  [
+   5,
+   false
+  ],
+  [
+   5,
+   true
+  ],
+  [
+   6,
+   false
+  ],
+  [
+   6,
+   true
+  ],
+  [
+   7,
+   false
+  ],
+  [
+   8,
+   false
+  ],
+  [
+   9,
+   false
+  ],
+  [
+   10,
+   false
+  ],
+  [
+   10,
+   true
+  ],
+  [
+   11,
+   false
+  ],
+  [
+   12,
+   true
+  ],
+  [
+   13,
+   true
+  ],
+  [
+   14,
+   true
+  ],
+  [
+   22,
+   false
+  ],
+  [
+   23,
+   false
+  ],
+  [
+   26,
+   false
+  ],
+  [
+   28,
+   false
+  ],
+  [
+   31,
+   false
+  ],
+  [
+   35,
+   false
+  ],
+  [
+   69,
+   false
+  ]
+ ]
+}

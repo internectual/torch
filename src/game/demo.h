@@ -180,6 +180,13 @@ namespace T2Demo {
         const int index = std::clamp(blockIndex, 0, (int)ticksBefore.size() - 1);
         return (float)(ticksBefore[index] * TickSeconds);
     }
+    // Live play: the newest generated move ends at `edge`; `moveClock` is the time since it
+    // (0..1 tick). Render at edge + moveClock, never backwards and never more than one tick
+    // past the edge (a move that failed to queue leaves the edge behind the clock).
+    inline float liveRenderTime(float edge, float moveClock, float previous) {
+        const float target = edge + std::clamp(moveClock, 0.0f, (float)TickSeconds);
+        return std::min(std::max(target, previous), edge + (float)TickSeconds);
+    }
     inline float playbackProgress(float time, float totalTime) {
         if (!std::isfinite(time) || !std::isfinite(totalTime) || totalTime <= 0.0f)
             return 0.0f;
@@ -581,6 +588,10 @@ struct NetEventInfo {
     int ghostMessage = -1;
     uint32_t ghostSequence = 0;
     int ghostCount = 0;
+    // CRCChallengeEvent: the seed, the sequence the answer repeats, and whether textures are checked too.
+    bool hasCrcChallenge = false;
+    uint32_t crcSeed = 0, crcSequence = 0;
+    bool crcTextures = false;
 };
 
 // Stable identity for one audio event occurrence. Block and ordinal distinguish
@@ -846,6 +857,7 @@ struct GhostEntry {
         bool triggerDown = false, ammo = false, wet = false, target = false;
         int fireCount = 0;
         bool forceFire = false; // initial update's firing bit
+        bool initialMount = false; // datablock arrived in the ghost's initial update: no entry sound
         // Client-side state machine, rebuilt when the datablock changes.
         WeaponImage::Animation animation;
         int16_t animationDatablock = -1;
@@ -903,6 +915,8 @@ struct GhostEntry {
     float actionTime = 0.0f; // demo time the action update arrived
     // Player MoveMask state, in Torque world space.
     bool falling = false, jetting = false;
+    // Turret CapacitorEnergy (0..1), or -1 before the turret sends it.
+    float capacitor = -1.0f;
     Vec3 torqueVelocity{};
     float bodyYaw = 0.0f;
     // ShapeBase MountedMask: object this ghost is mounted on, or -1.
@@ -971,7 +985,15 @@ struct GhostEntry {
     float shockRegenTimer = 0.0f, shockLastTime = -1.0f;
     std::vector<Point3F> shockBolts[2]; // bolt-local points along +X
     std::vector<FlareSpikes::Spike> flareSpikes; // LinearFlareProjectile
-    Point3F ballisticPos{}, ballisticVel{};
+    // ballisticPos is the state one tick ahead at ballisticTime; ballisticPrevPos the tick
+    // before it, so the shell draws between them (Projectile::interpolateTick).
+    // The client exploded this flight itself (segment end / armed contact), as
+    // LinearProjectile and GrenadeProjectile do; the server's explosion is then not replayed.
+    bool clientExploded = false;
+    bool linearEndsInHit = false;                 // the segment was cut by a world hit
+    Point3F linearEndPoint{}, linearEndNormal{0, 1, 0}; // Y-up
+    Point3F ballisticContactNormal{0, 1, 0};            // Y-up, the armed contact
+    Point3F ballisticPos{}, ballisticVel{}, ballisticPrevPos{};
     float ballisticTime = 0.0f;
     int ballisticAgeTicks = 0;
     bool vehicleJetting = false;
@@ -1018,6 +1040,8 @@ struct DemoPendingExplosion {
     float time{};
     int projectileDataBlockId = -1;
     bool endedWithDecal = false;
+    // The client already exploded this projectile where its own flight ended.
+    bool alreadyShown = false;
 };
 
 // ShapeBase::unpackUpdate: an object already in the scene blows up when it
@@ -1228,6 +1252,9 @@ private:
     int blockCount_{ -1 };
     int blockCursor_{};
     int ghostResets_{};
+    // Packet sequence of each ghost index's last create, delete and the last reset (parse-fault trace).
+    int ghostCreatedSeq_[1024]{}, ghostDeletedSeq_[1024]{}, ghostResetSeq_{-1};
+    int packetsSeen_{};
 
     // Mission change tracking
     std::vector<std::pair<int, std::string>> missionChanges_;

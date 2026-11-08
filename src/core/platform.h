@@ -93,13 +93,54 @@ public:
     // swapped.
     void setRenderFront(bool front);
     bool renderFrontEnabled() const { return renderFront; }
+    // videoSetGammaCorrection: brightness of the finished frame, applied just
+    // before the swap. 1 leaves the image untouched.
+    void setGamma(float g) { gamma = g; }
+    // Distinct width x height modes the primary display offers, ascending.
+    std::vector<std::pair<int, int>> displayModes() const;
+    // The desktop's current mode (what a windowed mode must stay under).
+    std::pair<int, int> desktopSize() const;
+    // Alt+Enter: called instead of delivering the key.
+    std::function<void()> onToggleFullscreen;
+    // Developer panel. While enabled the frame is drawn into an offscreen
+    // target covering the window's upper-left; swapBuffers() copies it there
+    // and then calls onDevPanelDraw (window-space, origin top-left) to draw
+    // the panel around it.
+    void setDevPanelEnabled(bool on);
+    bool devPanelEnabled() const { return devPanelOn; }
+    void setClipboardText(const std::string& text);
+    // The pointer is over the panel rather than the game: the software cursor
+    // is only drawn inside the game view, so the real one has to show there.
+    void setDevPanelPointerOver(bool over);
+    // Whether the OS cursor should be shown: the game wants a pointer and
+    // draws none of its own, or the pointer is out over the dev panel.
+    static bool hardwareCursorVisible(bool mouseWanted, bool softwareCursor, bool devPanelOn,
+                                      bool overPanel) {
+        if (devPanelOn && overPanel) return true;
+        return mouseWanted && !softwareCursor;
+    }
+    // Panel strip sizes in window units (0 while the panel is hidden).
+    int32_t devPanelRightWidth() const;
+    int32_t devPanelBottomHeight() const;
+    // (window units, window pixels)
+    std::function<void(int32_t winW, int32_t winH, int32_t pxW, int32_t pxH)> onDevPanelDraw;
+    // Called once the panel is drawn (the window now holds the finished frame).
+    std::function<void()> onFrameComposed;
+    // While the panel is up, Alt frees a captured (game-look) pointer so the
+    // panel can be used.
+    void setDevPanelPointerFree(bool free);
+    float gammaValue() const { return gamma; }
     bool isRunning() const;
     bool hasJoystick() const;
 
     InputState& input() { return inputState; }
 
+    // The size the game renders at: the whole window, or the upper-left
+    // region left over while the developer panel is shown.
     int32_t width() const;
     int32_t height() const;
+    int32_t windowWidth() const;
+    int32_t windowHeight() const;
     int32_t drawableWidth() const;
     int32_t drawableHeight() const;
     float aspect() const;
@@ -108,6 +149,8 @@ public:
 
     void setTitle(const char* title);
     bool setVideoMode(int32_t width, int32_t height, bool fullscreen, bool vsync);
+    // The swap interval alone (no mode change): 1 waits for vertical blank, 0 presents at once.
+    void setVSync(bool vsync);
     void showMouse(bool show);
     // While the GUI draws its software cursor the OS cursor stays hidden;
     // showMouse records what is wanted otherwise.
@@ -133,6 +176,21 @@ private:
     InputState inputState;
     bool running = false;
     bool renderFront = false;
+    float gamma = 1.0f;
+    bool devPanelOn = false;
+    bool relativeWanted = false;
+    bool pointerFree = false;
+    bool pointerOverPanel = false;
+    void applyCursor();
+    unsigned sceneFbo = 0, sceneTex = 0, sceneDepth = 0;
+    int sceneW = 0, sceneH = 0;
+    void devInsets(int& right, int& bottom) const;
+    void ensureSceneTarget();
+    void bindSceneTarget();
     bool mouseEnabled = true;
     bool mouseWanted = true, softwareCursor = false;
 };
+
+// The framebuffer frames render into: 0 (the window) or the developer
+// panel's scene target. Renderer passes that restore a binding use it.
+extern unsigned g_sceneFramebuffer;

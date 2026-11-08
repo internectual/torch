@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/timer.h"
 #include "core/string_table.h"
+#include "core/dev_panel.h"
 
 #include "render/renderer.h"
 #include "render/gui_renderer.h"
@@ -46,9 +47,9 @@ public:
 
     void quit() { running = false; quitRequested = true; }
 
-    // Overlay (TORCH debug menu, triggered by Pause)
-    void toggleOverlay() { showOverlay = !showOverlay; }
-    bool overlayActive() const { return showOverlay; }
+    // Developer panel (triggered by Pause)
+    void toggleOverlay() { if (plat) devPanel.toggle(*plat); }
+    bool overlayActive() const { return devPanel.visible(); }
 
     // Console (now handled by GUI dialog ConsoleDlg)
     bool consoleActive() const { return gui && gui->isDialogActive("ConsoleDlg"); }
@@ -118,11 +119,12 @@ public: // TEST HARNESS: temporarily public so dts_one can install an empty FS
     Point3F previewCamPos{0, 200, -400};
     Point3F previewCamTarget{0, 0, 0};
     bool usePreviewCam = false;
-    bool showOverlay = false;
+    DevPanel devPanel;
+    // testkey console command: taps replayed as real key events after the next poll.
+    std::vector<int> testKeyTaps, testKeyReleases;
     bool showMinimap = true;
     int lockFd = -1;
 
-    void renderOverlay();
     void renderMinimap();
     Font* overlayFont = nullptr;
     bool overlayFontOwned = false;

@@ -1,3 +1,4 @@
+#include "core/frame_telemetry.h"
 #include "sim/game_connection.h"
 #include "sim/sim_state.h"
 #include "sim/engine_classes.h"
@@ -256,6 +257,19 @@ void GameConnection::sendRemoteCommand(const std::vector<std::string>& argv) {
     }
     while (args.size() > 1 && args.back().empty()) args.pop_back();
     if (args.size() > 20) args.resize(20);
+    if (!isServer && getenv("TORCH_NET_TRACE")) {
+        static int traced = 0;
+        if (traced++ < 400)
+        {
+            std::string shown;
+            for (size_t i = 1; i < args.size() && shown.size() < 120; ++i) shown += (i > 1 ? " | " : "") + args[i].substr(0, 60);
+            // The T2CSRI certificate and challenge chunks stay out of the log.
+            const bool secret = taggedCommand && taggedCommand->rfind("t2csri_", 0) == 0;
+            Console::instance().printf(LogLevel::Info, "NET to server: %s (%zu args)%s%s",
+                                       taggedCommand ? taggedCommand->c_str() : args[0].c_str(), args.size() - 1,
+                                       secret || shown.empty() ? "" : ": ", secret ? "" : shown.c_str());
+        }
+    }
     for (const auto& arg : args) validateSendString(arg);
     auto event = std::make_shared<NetEventOut>();
     event->classIndex = RemoteCommand;
@@ -270,6 +284,17 @@ void GameConnection::setMissionCRC(uint32_t crc) {
     auto event = std::make_shared<NetEventOut>();
     event->classIndex = SetMissionCRC;
     event->pack = [crc](TorqueBitWriter& w) { w.writeU32(crc); };
+    postEvent(event);
+}
+
+void GameConnection::sendCrcChallengeResponse(uint32_t crc, uint32_t sizes, uint32_t sequence) {
+    auto event = std::make_shared<NetEventOut>();
+    event->classIndex = CRCChallengeResponse;
+    event->pack = [crc, sizes, sequence](TorqueBitWriter& w) {
+        w.writeU32(crc);
+        w.writeU32(sizes);
+        w.writeU32(sequence);
+    };
     postEvent(event);
 }
 
@@ -632,7 +657,15 @@ void GameConnection::checkPacketSend(double now) {
         deliver(acknowledgement);
         return;
     }
-    lastUpdate = now;
+    // Keep the send schedule instead of restarting it from `now`: the loop
+    // only gets to send on a frame boundary, and restarting every time turns a
+    // 32ms delay into 2 whole frames (51ms at 26ms frames, 38ms at 8-15ms).
+    // Late by less than one delay -> the next send is due one delay after this
+    // one was due, so the average rate holds; after a stall, resync.
+    const double delaySeconds = delay / 1000.0;
+    const double due = lastUpdate + delaySeconds;
+    lastUpdate = (lastUpdate >= 0.0 && now - due < delaySeconds) ? due : now;
+    FrameTelemetry::get().packetSent(isServer, now);
     TorqueBitWriter w;
     protocol.writePacketHeader(w.raw(), V12::PacketType::Data);
     std::vector<std::shared_ptr<NetEventOut>> sent;
@@ -698,6 +731,7 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
         return;
     }
     if (!result.dispatchData || header.packetType != V12::PacketType::Data) return;
+    if (!isServer) FrameTelemetry::get().clientPacketReceived(Timer::now());
     if (!isServer) {
         clientReadPacket(stream, data, size);
         return;

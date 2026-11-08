@@ -613,6 +613,7 @@ uniform vec3 uGradBot = vec3(0.7, 0.8, 0.9);
 uniform vec3 uFogColor = vec3(0.5);
 uniform vec4 uFogBands = vec4(0.0, 60.0, 0.0, 0.0);
 uniform float uSkyRadius = 1.0;
+uniform vec2 uSkyRotation = vec2(1.0, 0.0); // cos, sin of the box's turn about up
 out vec4 FragColor;
 
 // Sky::calcBans / renderBans: the view ray against the 16-sided strip
@@ -648,7 +649,11 @@ void main() {
         float t = abs(dir.y) * 0.8 + 0.1;
         FragColor = vec4(mix(uGradBot, uGradTop, t), 1.0);
     } else {
-        FragColor = texture(uSkybox, dir);
+        // The box turned by the angle, so a view ray sees the face it
+        // reached turned back by that angle.
+        vec3 boxDir = vec3(uSkyRotation.x * dir.x - uSkyRotation.y * dir.z, dir.y,
+                           uSkyRotation.y * dir.x + uSkyRotation.x * dir.z);
+        FragColor = texture(uSkybox, boxDir);
     }
     FragColor.rgb = mix(FragColor.rgb, uFogColor, skyFogAlpha(dir));
 }

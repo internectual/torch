@@ -1,4 +1,5 @@
 #include "audio/audio_system.h"
+#include "audio/ima_adpcm.h"
 #include "core/console.h"
 #include "core/engine.h"
 #include "fs/file_system.h"
@@ -51,7 +52,7 @@ struct AudioSystem::Impl {
         std::unique_ptr<Mp3Decoder> decoder;
         ALuint source = 0;
         ALuint buffers[4] = {};
-        float sourceVolume = 1.0f; // mSourceVolume: the music channel's volume at play
+        float sourceVolume = 1.0f; // mSourceVolume: the stream's own volume (the channel volume multiplies it)
     } music;
     bool musicFinished = false, musicFinishedStopped = false;
     ALuint underwaterFilter{};
@@ -294,8 +295,8 @@ bool AudioSystem::playMusic(const std::string& path) {
     alGenBuffers(4, m.buffers);
     alSourcei(m.source, AL_SOURCE_RELATIVE, AL_TRUE);
     alSource3f(m.source, AL_POSITION, 0.0f, 0.0f, 0.0f);
-    m.sourceVolume = impl->typeVolume[MusicAudioType];
-    alSourcef(m.source, AL_GAIN, m.sourceVolume * cfg.masterVolume);
+    m.sourceVolume = 1.0f;
+    alSourcef(m.source, AL_GAIN, m.sourceVolume * impl->typeVolume[MusicAudioType] * cfg.masterVolume);
     int queued = 0;
     for (ALuint buffer : m.buffers) {
         if (!fillMusicBuffer(*decoder, buffer)) break;
@@ -788,6 +789,7 @@ bool SoundBuffer::loadWav(const uint8_t* data, size_t size) {
     uint16_t channels = *(uint16_t*)(ptr + 10);
     uint32_t sampleRate = *(uint32_t*)(ptr + 12);
     uint16_t bitsPerSample = *(uint16_t*)(ptr + 22);
+    const uint16_t blockAlign = *(uint16_t*)(ptr + 20);
     const size_t fmtPaddedSize = ((size_t)fmtSize + 1u) & ~size_t(1);
     if (fmtPaddedSize > (size_t)(data + size - ptr - 8)) return false;
     ptr += 8 + fmtPaddedSize;
@@ -811,6 +813,17 @@ bool SoundBuffer::loadWav(const uint8_t* data, size_t size) {
     if (dataSize > avail) dataSize = (uint32_t)avail;
     if (dataSize == 0) return false;
 
+    if (format == 0x0011 && bitsPerSample == 4 && (channels == 1 || channels == 2)) {
+        // IMA ADPCM (the stock voice packs): decode to 16-bit PCM.
+        const std::vector<int16_t> pcm = ImaAdpcm::decode(ptr, dataSize, channels, blockAlign);
+        if (pcm.empty() || sampleRate == 0) return false;
+        alGenBuffers(1, &buffer);
+        alBufferData(buffer, channels == 1 ? AL_FORMAT_MONO16 : AL_FORMAT_STEREO16, pcm.data(),
+                     static_cast<ALsizei>(pcm.size() * sizeof(int16_t)), sampleRate);
+        durationMs = (uint32_t)((uint64_t)(pcm.size() / channels) * 1000 / sampleRate);
+        loaded = alGetError() == AL_NO_ERROR;
+        return loaded;
+    }
     ALenum alFormat;
     if (channels == 1 && bitsPerSample == 8) alFormat = AL_FORMAT_MONO8;
     else if (channels == 1 && bitsPerSample == 16) alFormat = AL_FORMAT_MONO16;

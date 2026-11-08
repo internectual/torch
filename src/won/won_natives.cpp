@@ -1,0 +1,234 @@
+#include "won/won_natives.h"
+
+#include "script/script_engine.h"
+#include "core/console.h"
+#include "script/torquescript.h"
+#include "won/tribesnext.h"
+#include "won/tribesnext_native.h"
+#include "won/tribesnext_scripts.h"
+#include "won/won_runtime.h"
+
+#include "won/hash.h"
+
+#include <chrono>
+#include <map>
+#include <mutex>
+#include <optional>
+
+namespace won {
+
+namespace {
+
+// The unlocked TribesNext account the client answers T2CSRI challenges with.
+std::mutex g_tnMutex;
+std::optional<AccountCredentials> g_tnCredentials;
+
+// A TribesNext server does the T2CSRI exchange for players without a WON certificate. The
+// handlers go in once the server scripts have loaded (a dedicated server only: a hosting
+// player's own connection would otherwise be challenged too).
+const char* const kServerBootstrap = R"(
+function t2launch_tnServerBoot() {
+ if (!isObject(ServerGroup)) { schedule(1000, 0, "t2launch_tnServerBoot"); return; }
+ if ($Host::Dedicated && hook_option("server.tribesnext_auth") $= "1") t2launch_tnInstallServer();
+}
+t2launch_tnServerBoot();
+)";
+
+}  // namespace
+
+void registerWonNatives(TorqueScript& ts) {
+    auto arg = [](const std::vector<VMValue>& a, size_t i) { return i < a.size() ? a[i].toString() : std::string(); };
+
+    ts.registerNative("WONInit", [](const auto&) -> VMValue { return VMValue(1); });
+    ts.registerNative("WONDisableFutureCalls", [](const auto&) -> VMValue { return VMValue(1); });
+
+    // Login: with the WON runtime off there is no account service, so a login
+    // completes at once and the stock success path takes over.
+    ts.registerNative("WONLoginResult", [](const auto&) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        if (!w.enabled()) return VMValue(std::string("OK\t0\t\t"));
+        return VMValue(w.loginResult());
+    });
+    ts.registerNative("WONStartLogin", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        if (w.enabled()) w.startLogin(arg(a, 0), arg(a, 1), false, arg(a, 2) == "1" || arg(a, 2) == "true");
+        return VMValue(1);
+    });
+    ts.registerNative("WONServerLogin", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        if (w.enabled()) {
+            w.startLogin("", "", true);
+        } else if (a.size() >= 2) {
+            Console::instance().setVariable("WON::username", arg(a, 0).c_str());
+            Console::instance().setVariable("WON::password", arg(a, 1).c_str());
+        }
+        return VMValue(1);
+    });
+    ts.registerNative("WONStartCreateAccount", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        if (w.enabled()) w.startCreateAccount(arg(a, 0), arg(a, 1), arg(a, 2), arg(a, 3));
+        return VMValue(1);
+    });
+    // Edit Account and the forgotten login/password fetches (DBProxy).
+    ts.registerNative("WONStartUpdateAccount", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        const std::string flag = arg(a, 2);
+        if (w.enabled()) w.startUpdateAccount(arg(a, 0), arg(a, 1), flag == "1" || flag == "true");
+        return VMValue(1);
+    });
+    ts.registerNative("WONStartEmailFetch", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        if (w.enabled()) w.startEmailFetch(arg(a, 0), false);
+        return VMValue(1);
+    });
+    ts.registerNative("WONStartLoginInfoFetch", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        if (w.enabled()) w.startEmailFetch(arg(a, 0), true);
+        return VMValue(1);
+    });
+
+    ts.registerNative("WONGetAuthInfo", [](const auto&) -> VMValue {
+        return VMValue(WonRuntime::instance().authInfo());
+    });
+    // WONLoginIRC() -> CERT token; WONLoginIRC(challenge) -> response; WONLoginIRC(reply) -> OK/ERROR.
+    ts.registerNative("WONLoginIRC", [arg](const auto& a) -> VMValue {
+        WonRuntime& w = WonRuntime::instance();
+        return VMValue(w.enabled() ? w.loginIrc(arg(a, 0)) : std::string("ERROR"));
+    });
+    // IRCGetTriple(nick): "name", "tag", "append" for a WON IRC name of the form name^tag (a trailing ^ appends).
+    ts.registerNative("IRCGetTriple", [arg](const auto& a) -> VMValue {
+        const std::string nick = arg(a, 0);
+        const size_t caret = nick.find('^');
+        if (caret == std::string::npos) return VMValue(nick + "\t\t0");
+        std::string tag = nick.substr(caret + 1);
+        bool append = !tag.empty() && tag.back() == '^';
+        if (append) tag.pop_back();
+        return VMValue(nick.substr(0, caret) + "\t" + tag + "\t" + (append ? "1" : "0"));
+    });
+    // ---- TribesNext / T2CSRI natives (what t2launch's hook adds to the executable) ----
+    ts.registerNative("hook_sha1", [arg](const auto& a) -> VMValue { return VMValue(sha1Hex(arg(a, 0))); });
+    ts.registerNative("hook_rand64", [](const auto&) -> VMValue { return VMValue(rand64Hex()); });
+    ts.registerNative("hook_rsa_mod_exp", [arg](const auto& a) -> VMValue {
+        const std::string r = rsaModExpHex(arg(a, 0), arg(a, 1), arg(a, 2));
+        return VMValue(r.empty() ? std::string("ERR:rsa") : r);
+    });
+    ts.registerNative("hook_tn_ipv4_hex", [arg](const auto& a) -> VMValue { return VMValue(ipv4Hex(arg(a, 0))); });
+    ts.registerNative("hook_tn_hex_ipv4", [arg](const auto& a) -> VMValue { return VMValue(hexIpv4(arg(a, 0))); });
+    ts.registerNative("hook_tn_verify_cert", [arg](const auto& a) -> VMValue {
+        return VMValue(std::string(verifyCertificate(arg(a, 0)) ? "1" : "0"));
+    });
+    // Diagnostics only.
+    // The T2CSRI steps go to the log, so a refused join says how far the handshake got.
+    for (const char* name : {"hook_tn_trace", "hook_tn_join_trace", "hook_tn_ip_trace"})
+        ts.registerNative(name, [name, arg](const auto& a) -> VMValue {
+            std::string text;
+            for (size_t i = 0; i < a.size(); ++i) text += (i ? " " : "") + arg(a, i);
+            Console::instance().printf(LogLevel::Info, "T2CSRI %s: %s", name + 5, text.c_str());
+            return VMValue(std::string(""));
+        });
+    ts.registerNative("hook_option", [arg](const auto& a) -> VMValue {
+        // Server-side T2CSRI authentication is opt-in (t2launch's server.tribesnext_auth): it refuses clients that
+        // present no TribesNext account, which is every client of a plain local server.
+        if (arg(a, 0) == "server.tribesnext_auth") return VMValue(std::string(WonRuntime::instance().settings().tribesnextServerAuth ? "1" : "0"));
+        return VMValue(arg(a, 0) == "server.public_address" ? WonRuntime::instance().settings().publicAddress : std::string());
+    });
+    // hook_tn_unlock(name, password): unlock an account from the stores in the mod folders.
+    ts.registerNative("hook_tn_unlock", [arg](const auto& a) -> VMValue {
+        const std::string user = arg(a, 0), password = arg(a, 1);
+        const WonSettings& settings = WonRuntime::instance().settings();
+        auto unlockFrom = [&](const std::string& dir) {
+            try {
+                AccountCredentials c = unlockAccount(dir + "/public.store", dir + "/private.store", user, password);
+                std::lock_guard<std::mutex> lock(g_tnMutex);
+                g_tnCredentials = c;
+                return true;
+            } catch (const WonError&) {
+                return false;
+            }
+        };
+        bool installedSomewhere = false;
+        Console::instance().printf(LogLevel::Info, "TribesNext: unlocking %s from %zu store folder(s)", user.c_str(), settings.storeDirs.size());
+        for (const std::string& dir : settings.storeDirs) {
+            if (unlockFrom(dir)) {
+                Console::instance().printf(LogLevel::Info, "TribesNext: unlocked %s from %s", user.c_str(), dir.c_str());
+                return VMValue(std::string("ok"));
+            }
+            installedSomewhere = installedSomewhere || privateStoreContains(dir + "/private.store", user);
+        }
+        // The account is not installed here: with "fetch/refresh" on, ask TribesNext for its key (the T2CSRI
+        // RECOVER request) and install it in the first store folder. A failure is not retried for a few minutes.
+        if (!installedSomewhere && settings.refreshTribesnext && !settings.storeDirs.empty()) {
+            static std::mutex failMutex;
+            static std::map<std::string, std::chrono::steady_clock::time_point> failures;
+            const std::string attempt = user + "\n" + sha1Hex(password);
+            const auto now = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lock(failMutex);
+                auto it = failures.find(attempt);
+                if (it != failures.end() && it->second > now) return VMValue(std::string("failed"));
+            }
+            const std::string& dir = settings.storeDirs.front();
+            try {
+                recoverAccount(user, password, dir + "/public.store", dir + "/private.store", tcpAccountServer("", 0, 8000));
+                Console::instance().printf(LogLevel::Info, "TribesNext: installed the account key for %s in %s", user.c_str(), dir.c_str());
+                if (unlockFrom(dir)) return VMValue(std::string("ok"));
+            } catch (const WonError& e) {
+                Console::instance().printf(LogLevel::Warn, "TribesNext: could not fetch the account key for %s: %s", user.c_str(), e.what());
+            }
+            std::lock_guard<std::mutex> lock(failMutex);
+            failures[attempt] = now + std::chrono::minutes(5);
+        }
+        Console::instance().printf(LogLevel::Warn, "TribesNext: could not unlock %s (%s)", user.c_str(),
+                                   installedSomewhere ? "the stored key did not open with that password" : "no key stored for that name");
+        return VMValue(std::string("failed"));
+    });
+    ts.registerNative("hook_tn_clear", [](const auto&) -> VMValue {
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        g_tnCredentials.reset();
+        return VMValue(std::string(""));
+    });
+    ts.registerNative("hook_tn_certificate_length", [](const auto&) -> VMValue {
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        return VMValue(std::to_string(g_tnCredentials ? g_tnCredentials->certificate.wireText.size() : 0));
+    });
+    ts.registerNative("hook_tn_certificate_chunk", [arg](const auto& a) -> VMValue {
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        if (!g_tnCredentials) return VMValue(std::string(""));
+        const size_t offset = (size_t)std::max(0, atoi(arg(a, 0).c_str()));
+        const std::string& t = g_tnCredentials->certificate.wireText;
+        return VMValue(offset < t.size() ? t.substr(offset, 200) : std::string());
+    });
+    ts.registerNative("hook_tn_decrypt", [arg](const auto& a) -> VMValue {
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        return VMValue(g_tnCredentials ? decryptChallengeHex(*g_tnCredentials, arg(a, 0)) : std::string());
+    });
+    ts.registerNative("t2launch_tnInstallServer", [&ts](const auto&) -> VMValue {
+        ts.execute(kTribesNextServerCoreScript, "tribesnext_server_core");
+        ts.execute(kTribesNextServerScript, "tribesnext_server");
+        Console::instance().printf(LogLevel::Info, "TribesNext: T2CSRI server authentication installed");
+        return VMValue(1);
+    });
+    // The client handlers go in as soon as WON is on; the server half waits for the server scripts.
+    WonRuntime::instance().setScriptInstaller([&ts] {
+        static bool installed = false;
+        if (installed) return;
+        installed = true;
+        ts.execute(kTribesNextClientScript, "tribesnext_client");
+        ts.execute(kServerBootstrap, "tribesnext_server_boot");
+    });
+    if (WonRuntime::instance().enabled() && WonRuntime::instance().settings().tribesnext)
+        WonRuntime::instance().runScriptInstaller();
+
+    ts.registerNative("GetIRCServerList", [](const auto&) -> VMValue {
+        return VMValue(WonRuntime::instance().ircServerList());
+    });
+}
+
+bool tribesnextUnlockedAccount(AccountCredentials& out) {
+    std::lock_guard<std::mutex> lock(g_tnMutex);
+    if (!g_tnCredentials) return false;
+    out = *g_tnCredentials;
+    return true;
+}
+
+}  // namespace won

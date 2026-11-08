@@ -172,5 +172,37 @@ int main() {
         updatePos(z, d, zoned, z.position);
         assert(near(z.velocity.x, -10.0f, 1e-4f));
     }
+    // A live control player a warp left sunk into walkable ground stands back
+    // up on it (and keeps standing); without the flag the buried box keeps
+    // falling because sweep() skips faces it already penetrates.
+    {
+        Collision ground;
+        State sunk;
+        Update place;
+        place.hasPosition = true;
+        place.position = {0, 0, -0.6f};
+        unpackUpdate(sunk, d, place, true, false);
+        sunk.velocity = {0, 0, -5.0f};
+        State buried = sunk;
+        sunk.resolveGroundPenetration = true;
+        Move still;
+        for (int i = 0; i < 32; ++i) processTick(sunk, d, -20.0f, &still, 0, ground, floorGather, nullptr);
+        assert(sunk.position.z >= -0.01f && sunk.position.z < 0.05f);
+        for (int i = 0; i < 32; ++i) processTick(buried, d, -20.0f, &still, 0, ground, floorGather, nullptr);
+        assert(buried.position.z < -0.6f);
+        // A wall-steep face never lifts the box: a vertical wall overlapping it leaves z alone.
+        Collision wall;
+        State beside;
+        Update next;
+        next.hasPosition = true;
+        next.position = {0, 0, 3.0f};
+        unpackUpdate(beside, d, next, true, false);
+        beside.resolveGroundPenetration = true;
+        auto wallGather = [](const Point3F&, const Point3F&, std::vector<Triangle>& out) {
+            out.push_back({{0, -10, 0}, {0, 10, 0}, {0, 10, 10}, {1, 0, 0}});
+        };
+        wall.prepare(wallGather, beside.position, d.boxSize, {}, d.maxStepHeight);
+        assert(wall.groundRise(beside.position, d.boxSize, 1.5f, 0.34f) == 0.0f);
+    }
     return 0;
 }

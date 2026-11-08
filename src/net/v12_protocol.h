@@ -1,4 +1,5 @@
 #pragma once
+#include "core/t2_version.h"
 
 #include "net/v12_bitstream.h"
 #include "net/v12_events.h"
@@ -24,8 +25,11 @@ constexpr uint8_t OobConnectChallengeResponse = 30;
 constexpr uint8_t OobConnectReject = 34;
 constexpr uint8_t OobConnectAccept = 36;
 constexpr uint8_t OobDisconnect = 38;
+constexpr uint8_t OobGameMasterInfoRequest = 10;
+constexpr uint8_t OobGameMasterInfoResponse = 12;
 constexpr uint8_t OobGamePingRequest = 14;
 constexpr uint8_t OobGameInfoRequest = 18;
+constexpr uint8_t OobGameHeartbeat = 22;
 
 enum class PacketType : uint32_t {
     Data = 0,
@@ -71,14 +75,22 @@ bool readDnetHeader(V12BitStream& stream, DnetHeader& header);
 void writeDnetHeader(V12BitWriter& writer, const DnetHeader& header);
 bool readRateInfo(V12BitStream& stream, RateInfo& info);
 void writeRateInfo(V12BitWriter& writer, const RateInfo& info);
+// TribesNext's native handshake rides in the WON certificate flag's place (see won/tribesnext_native.h).
+struct NativeAuthChallenge {
+    uint8_t nonce[8] = {};
+    uint8_t serverIp[4] = {};  // the server's IPv4 address as the client sees it, network order
+    std::vector<uint8_t> blob;
+};
 std::vector<uint8_t> buildConnectChallengeRequest(uint32_t protocolVersion,
                                                     uint32_t clientSequence,
-                                                    const std::string& password = {});
+                                                    const std::string& password = {},
+                                                    const NativeAuthChallenge* native = nullptr);
 std::vector<uint8_t> buildConnectRequest(uint32_t serverSequence,
                                          uint32_t clientSequence,
                                          uint32_t protocolVersion,
                                          bool authenticated,
-                                         const std::vector<std::string>& argv = {});
+                                         const std::vector<std::string>& argv = {},
+                                         const uint8_t* nativeBlock40 = nullptr);
 std::vector<uint8_t> buildConnectChallengeResponse(uint32_t serverSequence,
                                                    uint32_t clientSequence);
 std::vector<uint8_t> buildConnectAccept(uint32_t serverSequence,
@@ -89,7 +101,7 @@ bool readConnectAccept(const uint8_t* data, size_t size, ConnectAccept& accept);
 std::vector<uint8_t> buildGameQuery(uint8_t type, uint8_t flags, uint32_t key);
 std::vector<uint8_t> buildGamePingResponse(uint8_t flags, uint32_t key,
                                            const std::string& serverName,
-                                           uint32_t buildVersion = 25034);
+                                           uint32_t buildVersion = T2Version::build());
 std::vector<uint8_t> buildGameInfoResponse(uint8_t flags, uint32_t key,
                                            const std::string& mod,
                                            const std::string& gameType,

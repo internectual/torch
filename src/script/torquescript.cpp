@@ -6,6 +6,7 @@
 #include "render/gui_renderer.h"
 #include "core/console.h"
 #include "core/engine.h"
+#include "game/game.h"
 #include "fs/path_policy.h"
 #include <sys/stat.h>
 #include <spawn.h>
@@ -432,6 +433,11 @@ static std::string normalizeGlobalKey(const std::string& n) {
         return n.substr(0, lb) + idx;
     }
     return n.substr(0, lb) + "[" + stripped + "]";
+}
+
+void TorqueScript::setLocal(const std::string& name, const VMValue& val) {
+    // Locals are keyed by their bare identifier (the parser drops the % sigil).
+    impl->locals.set(!name.empty() && name[0] == '%' ? name.substr(1) : name, val);
 }
 
 void TorqueScript::setGlobal(const std::string& name, const VMValue& val) {
@@ -2448,9 +2454,11 @@ VMValue TorqueScript::Impl::parsePrimary() {
                 engine.addToSet(enclosing, obj);
                 // GuiControl is a SimGroup; the GUI renderer also follows the
                 // declared parent link.
+                // By id, not name: a dialog the script builds again under the same name (the stock login
+                // dialog is rebuilt on every StartLoginProcess) must not adopt the old copy's children.
                 if (EngineClasses::isA(enclosing->className, "GuiControl") ||
                     !EngineClasses::isEngineClass(enclosing->className))
-                    obj->internals["parent"] = VMValue(engine.nameOrId(engine.objectKey(enclosing)));
+                    obj->internals["parent"] = VMValue(engine.objectKey(enclosing));
             } else if (enclosing) {
                 obj->internals["parent"] = VMValue(engine.nameOrId(engine.objectKey(enclosing)));
             } else if (ScriptObject* instant = engine.findObject(outer->getGlobal("$instantGroup").toString().c_str());
@@ -2690,8 +2698,17 @@ VMValue TorqueScript::executeNested(const std::string& source, const std::string
     std::string exitPath = path;  // copy before any potential invalidation
     Console::instance().printf(LogLevel::Debug, "TS: nested exit-pre '%s'", exitPath.c_str());
     Console::instance().printf(LogLevel::Debug, "TS: nested exit '%s' (execDepth=%d)", exitPath.c_str(), impl->execDepth);
-    // Process events + render so the window stays responsive during loading
-    if (impl->execDepth <= 1) {
+    // Process events + render so the window stays responsive while exec()
+    // loads files. Not for eval or console lines, and never once the world is
+    // on screen: this frame is the GUI alone on a cleared background, so a
+    // HUD script that evals every tick (DOOMHud) made the world flicker.
+    const bool evaluated = exitPath.empty() || exitPath == "eval" || exitPath == "console";
+    bool worldShown = false;
+    if (Engine::instance().hasGame()) {
+        const Game::State state = Engine::instance().game().state();
+        worldShown = state == Game::Playing || state == Game::Dead || state == Game::Scoreboard;
+    }
+    if (impl->execDepth <= 1 && !evaluated && !worldShown) {
         auto& plat = Engine::instance().platform();
         auto& ren = Engine::instance().renderer();
         auto& gui = Engine::instance().guiRenderer();
@@ -3299,6 +3316,17 @@ void TorqueScript::clearScheduledEvents() { impl->scheduler.clear(); }
 bool TorqueScript::dispatchPrefixedFunction(const std::string& prefix,
                                              const std::vector<std::string>& words) {
     if (words.empty()) return false;
+    // TORCH_NET_TRACE=1: the remote commands a connection carries, to see where a join stops.
+    static const bool trace = getenv("TORCH_NET_TRACE") != nullptr;
+    if (trace) {
+        static int traced = 0;
+        if (traced++ < 400) {
+            std::string args;
+            for (size_t i = 1; i < words.size() && i < 6; ++i) args += (i > 1 ? " | " : "") + words[i].substr(0, 48);
+            Console::instance().printf(LogLevel::Info, "NET %s%s (%zu args): %s", prefix.c_str(), words.front().c_str(),
+                                       words.size() - 1, args.c_str());
+        }
+    }
     std::string wanted = prefix + words.front();
     std::string lower = wanted;
     for (char& c : lower) c = (char)tolower((unsigned char)c);

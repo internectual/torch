@@ -1,0 +1,497 @@
+[
+ {
+  "kind": "profile",
+  "lines": [
+   "PLAYER\tNAME\t0\tTestPlayer",
+   "PLAYER\tTAG\t0\t^ABC\t1",
+   "PLAYER\tDATE\t0\t1234567890",
+   "PLAYER\tSITE\t0\thttp://x.example",
+   "PLAYER\tINFO\t0\tline\\none\\ttab\\\\end\\q",
+   "PLAYER\tONLINE\t0\t1",
+   "PLAYER\tCLAN\t0\t0\t12\tClan A\t3\tBoss\\tX\tCA\t1",
+   "noise"
+  ],
+  "result": {
+   "append": "1",
+   "creation": "1234567890",
+   "info": "line\none\ttab\\end\\q",
+   "memberships": [
+    {
+     "append": "1",
+     "id": "12",
+     "name": "Clan A",
+     "rank": "3",
+     "tag": "CA",
+     "title": "Boss\tX"
+    }
+   ],
+   "name": "TestPlayer",
+   "online": "1",
+   "tag": "^ABC",
+   "website": "http://x.example"
+  }
+ },
+ {
+  "kind": "profile",
+  "lines": [
+   "PLAYER\tNAME\t0\tOnlyName"
+  ],
+  "result": {
+   "memberships": [],
+   "name": "OnlyName"
+  }
+ },
+ {
+  "error": "Player not found",
+  "kind": "profile",
+  "lines": [
+   "ERR\t1\tPlayer not found"
+  ]
+ },
+ {
+  "error": "TribesNext robot returned no usable profile",
+  "kind": "profile",
+  "lines": [
+   "ERR\t1"
+  ]
+ },
+ {
+  "error": "Malformed TribesNext clan ID",
+  "kind": "profile",
+  "lines": [
+   "PLAYER\tCLAN\t0\t0\tx\tName\t3\tT\tTG\t0"
+  ]
+ },
+ {
+  "error": "TribesNext robot returned no usable profile",
+  "kind": "profile",
+  "lines": [
+   "PLAYER\tTAG\t0\tonlytag"
+  ]
+ },
+ {
+  "error": "TribesNext robot returned no usable profile",
+  "kind": "profile",
+  "lines": []
+ },
+ {
+  "kind": "usearch",
+  "lines": [
+   "SEARCH\t0\t0\tAlpha\tAA\t1\t1001",
+   "SEARCH\t0\t1\tAlphabet\t\t0\t1002",
+   "SEARCH\tshort",
+   "other"
+  ],
+  "result": [
+   {
+    "append": "1",
+    "guid": "1001",
+    "index": "0",
+    "name": "Alpha",
+    "tag": "AA"
+   },
+   {
+    "append": "0",
+    "guid": "1002",
+    "index": "1",
+    "name": "Alphabet",
+    "tag": ""
+   }
+  ]
+ },
+ {
+  "error": "Malformed TribesNext player GUID",
+  "kind": "usearch",
+  "lines": [
+   "SEARCH\t0\t0\tBad\tB\t0\tnotnum"
+  ]
+ },
+ {
+  "error": "Search broke",
+  "kind": "usearch",
+  "lines": [
+   "ERR\t1\tSearch broke"
+  ]
+ },
+ {
+  "kind": "csearch",
+  "lines": [
+   "CSEARCH\t0\t0\t55\tClan Name",
+   "CSEARCH\t0\t1\t56\tOther",
+   "CSEARCH\t0"
+  ],
+  "result": [
+   {
+    "id": "55",
+    "index": "0",
+    "name": "Clan Name"
+   },
+   {
+    "id": "56",
+    "index": "1",
+    "name": "Other"
+   }
+  ]
+ },
+ {
+  "error": "Malformed TribesNext clan ID",
+  "kind": "csearch",
+  "lines": [
+   "CSEARCH\t0\t0\tzz\tBad"
+  ]
+ },
+ {
+  "kind": "history",
+  "lines": [
+   "PHIST\tx\t1\tJOIN\t1700000000\tpay\\tload\t@player joined @clan\tName\tTAG\t1\t77\tClanName\tCT\t0\t5",
+   "PHIST\tx\t0\tLEAVE\t1699999999\t3\t@player left @clan @payload^\tOther\t\t0\t78",
+   "PHIST\tshort"
+  ],
+  "result": [
+   {
+    "clan": [
+     "",
+     "",
+     "",
+     ""
+    ],
+    "payload": "3",
+    "player": [
+     "Other",
+     "",
+     "0",
+     "78"
+    ],
+    "template": "@player left @clan @payload^",
+    "text": "Other left  YES",
+    "time": "1699999999",
+    "type": "LEAVE"
+   },
+   {
+    "clan": [
+     "ClanName",
+     "CT",
+     "0",
+     "5"
+    ],
+    "payload": "pay\tload",
+    "player": [
+     "Name",
+     "TAG",
+     "1",
+     "77"
+    ],
+    "template": "@player joined @clan",
+    "text": "NameTAG joined CT",
+    "time": "1700000000",
+    "type": "JOIN"
+   }
+  ]
+ },
+ {
+  "error": "History failed",
+  "kind": "history",
+  "lines": [
+   "ERR\t1\tHistory failed"
+  ]
+ },
+ {
+  "error": "Malformed TribesNext history index",
+  "kind": "history",
+  "lines": [
+   "PHIST\tx\tzz\tA\t1\tp\tt"
+  ]
+ },
+ {
+  "kind": "list",
+  "lines": [
+   "LIST\tbuddy\t0\tBud\tBT\t1\t2001",
+   "LIST\tignore\t0\tIg\t\t0\t2002",
+   "LIST\tbuddy\t1\tPal\t\t0\t2003"
+  ],
+  "result": [
+   {
+    "append": "1",
+    "guid": "2001",
+    "name": "Bud",
+    "tag": "BT"
+   },
+   {
+    "append": "0",
+    "guid": "2003",
+    "name": "Pal",
+    "tag": ""
+   }
+  ]
+ },
+ {
+  "error": "Nope",
+  "kind": "list",
+  "lines": [
+   "ERR\t1\tNope"
+  ]
+ },
+ {
+  "kind": "mailbox",
+  "lines": [
+   "MSG\t5\tinbox\ttrue\tnormal\t1700000000",
+   "SBJ\t5\tHello\\nthere",
+   "SNDR\t5\tSender\tSN\t1\t3001",
+   "MSG\t6\tinbox\tfalse\tinvite\t1700000100",
+   "SBJ\t99\torphan",
+   "MSG\t7\tshort"
+  ],
+  "result": [
+   {
+    "box": "inbox",
+    "id": 5,
+    "read": true,
+    "sender": [
+     "Sender",
+     "SN",
+     "1",
+     "3001"
+    ],
+    "subject": "Hello\nthere",
+    "time": "1700000000",
+    "type": "normal"
+   },
+   {
+    "box": "inbox",
+    "id": 6,
+    "read": false,
+    "sender": [
+     "",
+     "",
+     "",
+     ""
+    ],
+    "subject": "",
+    "time": "1700000100",
+    "type": "invite"
+   }
+  ]
+ },
+ {
+  "error": "Box failed",
+  "kind": "mailbox",
+  "lines": [
+   "ERR\t1\tBox failed"
+  ]
+ },
+ {
+  "kind": "message",
+  "lines": [
+   "MSG2\t5\tfalse\tnormal\t1700000000",
+   "SBJ\t5\tSubj",
+   "BDY\t5\tBody\\nline2",
+   "SNDR\t5\tFrom\tFT\t0\t3001",
+   "TO\t5\t1\tToB\t\t0\t3002",
+   "TO\t5\t0\tToA\t\t0\t3003",
+   "CC\t5\t0\tCcA\tCC\t1\t3004"
+  ],
+  "result": {
+   "body": "Body\nline2",
+   "cc": [
+    [
+     "CcA",
+     "CC",
+     "1",
+     "3004"
+    ]
+   ],
+   "deleted": false,
+   "id": 5,
+   "sender": [
+    "From",
+    "FT",
+    "0",
+    "3001"
+   ],
+   "subject": "Subj",
+   "time": "1700000000",
+   "to": [
+    [
+     "ToA",
+     "",
+     "0",
+     "3003"
+    ],
+    [
+     "ToB",
+     "",
+     "0",
+     "3002"
+    ]
+   ],
+   "type": "normal"
+  }
+ },
+ {
+  "error": "TribesNext robot returned no usable message",
+  "kind": "message",
+  "lines": [
+   "SBJ\t5\tno id"
+  ]
+ },
+ {
+  "error": "Read failed",
+  "kind": "message",
+  "lines": [
+   "ERR\t1\tRead failed"
+  ]
+ },
+ {
+  "kind": "mailsend",
+  "lines": [
+   "SUCCESS\t77"
+  ],
+  "result": 77
+ },
+ {
+  "error": "Invalid recipient",
+  "kind": "mailsend",
+  "lines": [
+   "ERR\t1\tINVALID_RECIP"
+  ]
+ },
+ {
+  "error": "A subject is required",
+  "kind": "mailsend",
+  "lines": [
+   "ERR\t1\tINVALID_SBJ"
+  ]
+ },
+ {
+  "error": "something else broke",
+  "kind": "mailsend",
+  "lines": [
+   "ERR\t1\tsomething else broke"
+  ]
+ },
+ {
+  "error": "TribesNext robot did not confirm the sent message",
+  "kind": "mailsend",
+  "lines": []
+ },
+ {
+  "kind": "clan",
+  "lines": [
+   "CLAN\tNAME\t0\tClan A",
+   "CLAN\tTAG\t0\tCA\t1",
+   "CLAN\tRECR\t0\t1",
+   "CLAN\tPICT\t0\tpic.jpg",
+   "CLAN\tMEMB\t0\t0\tMember One\tM1\t0\t4001\t3\tBoss\\tx\t1",
+   "CLAN\tMEMB\t0\t0\tTwo\tM2\t1\t4002\t0\t\t0",
+   "CLAN\tINFO\t0\tInfo\\ntext"
+  ],
+  "result": {
+   "append": "1",
+   "info": "Info\ntext",
+   "members": [
+    {
+     "append": "0",
+     "guid": "4001",
+     "name": "Member One",
+     "online": "1",
+     "rank": "3",
+     "tag": "M1",
+     "title": "Boss\tx"
+    },
+    {
+     "append": "1",
+     "guid": "4002",
+     "name": "Two",
+     "online": "0",
+     "rank": "0",
+     "tag": "M2",
+     "title": ""
+    }
+   ],
+   "name": "Clan A",
+   "picture": "pic.jpg",
+   "recruiting": "1",
+   "tag": "CA"
+  }
+ },
+ {
+  "error": "TribesNext robot returned no usable clan",
+  "kind": "clan",
+  "lines": [
+   "CLAN\tPICT\t0\tno name"
+  ]
+ },
+ {
+  "error": "No clan",
+  "kind": "clan",
+  "lines": [
+   "ERR\t1\tNo clan"
+  ]
+ },
+ {
+  "event": {
+   "clan": [
+    "Cl",
+    "CTAG",
+    "1",
+    "2"
+   ],
+   "payload": "3\t0",
+   "player": [
+    "Pl",
+    "TG",
+    "0",
+    "1"
+   ],
+   "template": "@player @clan @payload @payload^ @payload;0 @payload;1^ @unknown @player1 @@x",
+   "time": "1",
+   "type": "T"
+  },
+  "kind": "expand",
+  "result": "TGPl CTAG 3\t0 YES 3 NO   "
+ },
+ {
+  "event": {
+   "clan": [
+    "Cl",
+    "CTAG",
+    "1",
+    "2"
+   ],
+   "payload": "",
+   "player": [
+    "Pl",
+    "TG",
+    "0",
+    "1"
+   ],
+   "template": "plain text",
+   "time": "1",
+   "type": "T"
+  },
+  "kind": "expand",
+  "result": "plain text"
+ },
+ {
+  "event": {
+   "clan": [
+    "Cl",
+    "CTAG",
+    "1",
+    "2"
+   ],
+   "payload": "0.0\tx",
+   "player": [
+    "Pl",
+    "TG",
+    "0",
+    "1"
+   ],
+   "template": "@payload;0^ and @payload;2",
+   "time": "1",
+   "type": "T"
+  },
+  "kind": "expand",
+  "result": "NO and "
+ }
+]

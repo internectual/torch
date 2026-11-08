@@ -99,6 +99,9 @@ public:
                                  const std::vector<VMValue>& args = {});
 
     void setGlobal(const std::string& name, const VMValue& val);
+    // Con::setLocalVariable: sets a variable in the executing function's frame
+    // (a native uses it to return values through a named argument, as nextToken does).
+    void setLocal(const std::string& name, const VMValue& val);
     VMValue getGlobal(const std::string& name);
 
     void registerNative(const std::string& name,

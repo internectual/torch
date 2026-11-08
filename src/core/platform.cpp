@@ -1,8 +1,11 @@
 #include "core/platform.h"
 #include "core/input_parity.h"
+#include "core/frame_telemetry.h"
+#include "core/timer.h"
 #include <SDL3/SDL.h>
 #include <GL/glew.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iterator>
 
@@ -148,6 +151,11 @@ bool Platform::processEvents() {
                 inputState.textInput += e.text.text;
                 break;
             case SDL_EVENT_KEY_DOWN:
+                if ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT) &&
+                    onToggleFullscreen) {
+                    if (!e.key.repeat) onToggleFullscreen();
+                    break;
+                }
                 if (e.key.scancode >= 0 && e.key.scancode < 512) {
                     const bool wasDown = inputState.keysDown[e.key.scancode];
                     inputState.keysDown[e.key.scancode] = true;
@@ -241,9 +249,8 @@ bool Platform::processEvents() {
                 break;
             case SDL_EVENT_WINDOW_RESIZED:
                 if (impl->resizeCb) {
-                    int w = 0, h = 0;
-                    SDL_GetWindowSizeInPixels(impl->window, &w, &h);
-                    impl->resizeCb(w, h);
+                    if (devPanelOn) bindSceneTarget();
+                    impl->resizeCb(drawableWidth(), drawableHeight());
                 }
                 break;
         }
@@ -264,12 +271,129 @@ bool Platform::processEvents() {
     return true;
 }
 
+// Gamma ramp for the finished frame: the back buffer is copied to a texture
+// and redrawn through pow(c, 1/gamma).
+static void applyGammaPass(int width, int height, float gamma) {
+    static GLuint program = 0, tex = 0, vao = 0;
+    static int texW = 0, texH = 0;
+    static bool failed = false;
+    if (failed || width <= 0 || height <= 0) return;
+    if (!program) {
+        const char* vs = "#version 330 core\nout vec2 uv;\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+                         "uv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        const char* fs = "#version 330 core\nin vec2 uv;out vec4 o;uniform sampler2D t;uniform float g;"
+                         "void main(){vec3 c=texture(t,uv).rgb;o=vec4(pow(c,vec3(1.0/g)),1.0);}";
+        auto compile = [](GLenum type, const char* src) {
+            GLuint sh = glCreateShader(type);
+            glShaderSource(sh, 1, &src, nullptr);
+            glCompileShader(sh);
+            GLint ok = 0;
+            glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+            if (!ok) { glDeleteShader(sh); return GLuint(0); }
+            return sh;
+        };
+        GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+        if (!v || !f) { failed = true; fprintf(stderr, "gamma pass: shader compile failed\n"); return; }
+        program = glCreateProgram();
+        glAttachShader(program, v);
+        glAttachShader(program, f);
+        glLinkProgram(program);
+        glDeleteShader(v);
+        glDeleteShader(f);
+        GLint ok = 0;
+        glGetProgramiv(program, GL_LINK_STATUS, &ok);
+        if (!ok) { failed = true; fprintf(stderr, "gamma pass: link failed\n"); return; }
+        glGenVertexArrays(1, &vao);
+        glGenTextures(1, &tex);
+    }
+    GLint prevProgram = 0, prevTex = 0, prevVao = 0, prevActive = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+    const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
+                    cull = glIsEnabled(GL_CULL_FACE), scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (texW != width || texH != height) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        texW = width; texH = height;
+    }
+    glReadBuffer(GL_BACK);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+    glUseProgram(program);
+    glUniform1i(glGetUniformLocation(program, "t"), 0);
+    glUniform1f(glGetUniformLocation(program, "g"), gamma);
+    glBindVertexArray(vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray((GLuint)prevVao);
+    glUseProgram((GLuint)prevProgram);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+    glActiveTexture((GLenum)prevActive);
+    if (blend) glEnable(GL_BLEND);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (cull) glEnable(GL_CULL_FACE);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+}
+
 void Platform::swapBuffers() {
+    int winPxW = 0, winPxH = 0;
+    if (impl->window) SDL_GetWindowSizeInPixels(impl->window, &winPxW, &winPxH);
+    if (devPanelOn && sceneFbo && !renderFront) {
+        // Copy the frame to the window's upper-left, then draw the panel
+        // around it in window space.
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        g_sceneFramebuffer = 0;
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, winPxW, winPxH);
+        glClearColor(0.11f, 0.12f, 0.14f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, sceneFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBlitFramebuffer(0, 0, sceneW, sceneH, 0, winPxH - sceneH, sceneW, winPxH,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (std::fabs(gamma - 1.0f) > 0.005f) applyGammaPass(winPxW, winPxH, std::max(gamma, 0.1f));
+        if (onDevPanelDraw) onDevPanelDraw(windowWidth(), windowHeight(), winPxW, winPxH);
+        if (onFrameComposed) onFrameComposed();
+    } else if (!renderFront && std::fabs(gamma - 1.0f) > 0.005f && impl->window) {
+        applyGammaPass(winPxW, winPxH, std::max(gamma, 0.1f));
+    }
+    auto& telemetry = FrameTelemetry::get();
+    const double swapStart = telemetry.enabled() ? Timer::now() : 0.0;
     if (renderFront) {
         glFlush();
-        return;
+    } else {
+        SDL_GL_SwapWindow(impl->window);
     }
-    SDL_GL_SwapWindow(impl->window);
+    if (telemetry.enabled()) {
+        const double swapEnd = Timer::now();
+        telemetry.frameEnd(swapEnd, (swapEnd - swapStart) * 1000.0);
+    }
+    if (devPanelOn) bindSceneTarget();
+}
+std::pair<int, int> Platform::desktopSize() const {
+    if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay()))
+        return {mode->w, mode->h};
+    return {width(), height()};
+}
+std::vector<std::pair<int, int>> Platform::displayModes() const {
+    std::vector<std::pair<int, int>> modes;
+    int count = 0;
+    SDL_DisplayID display = SDL_GetPrimaryDisplay();
+    if (SDL_DisplayMode** list = SDL_GetFullscreenDisplayModes(display, &count)) {
+        for (int i = 0; i < count; ++i)
+            modes.emplace_back(list[i]->w, list[i]->h);
+        SDL_free(list);
+    }
+    std::sort(modes.begin(), modes.end());
+    modes.erase(std::unique(modes.begin(), modes.end()), modes.end());
+    return modes;
 }
 void Platform::setRenderFront(bool front) {
     renderFront = front;
@@ -280,24 +404,107 @@ bool Platform::hasJoystick() const {
     return impl && impl->joystick && SDL_JoystickConnected(impl->joystick);
 }
 
-int32_t Platform::width() const {
+unsigned g_sceneFramebuffer = 0;
+
+int32_t Platform::windowWidth() const {
     int w; SDL_GetWindowSize(impl->window, &w, nullptr); return w;
 }
 
-int32_t Platform::height() const {
+int32_t Platform::windowHeight() const {
     int h; SDL_GetWindowSize(impl->window, nullptr, &h); return h;
 }
 
+void Platform::devInsets(int& right, int& bottom) const {
+    const int w = windowWidth(), h = windowHeight();
+    right = std::clamp((int)(w * 0.28f), 360, 560);
+    bottom = std::clamp((int)(h * 0.30f), 200, 360);
+    // A window too small to share is left to the game.
+    if (w - right < 320 || h - bottom < 240) right = bottom = 0;
+}
+
+int32_t Platform::devPanelRightWidth() const {
+    int r = 0, b = 0;
+    if (devPanelOn) devInsets(r, b);
+    return r;
+}
+
+int32_t Platform::devPanelBottomHeight() const {
+    int r = 0, b = 0;
+    if (devPanelOn) devInsets(r, b);
+    return b;
+}
+
+int32_t Platform::width() const { return windowWidth() - devPanelRightWidth(); }
+
+int32_t Platform::height() const { return windowHeight() - devPanelBottomHeight(); }
+
 int32_t Platform::drawableWidth() const {
-    int w = 1;
-    if (impl->window) SDL_GetWindowSizeInPixels(impl->window, &w, nullptr);
-    return std::max(1, w);
+    int w = 1, uw = 1;
+    if (impl->window) {
+        SDL_GetWindowSizeInPixels(impl->window, &w, nullptr);
+        SDL_GetWindowSize(impl->window, &uw, nullptr);
+    }
+    const float density = uw > 0 ? (float)w / (float)uw : 1.0f;
+    return std::max(1, w - (int)std::lround(devPanelRightWidth() * density));
 }
 
 int32_t Platform::drawableHeight() const {
-    int h = 1;
-    if (impl->window) SDL_GetWindowSizeInPixels(impl->window, nullptr, &h);
-    return std::max(1, h);
+    int h = 1, uh = 1;
+    if (impl->window) {
+        SDL_GetWindowSizeInPixels(impl->window, nullptr, &h);
+        SDL_GetWindowSize(impl->window, nullptr, &uh);
+    }
+    const float density = uh > 0 ? (float)h / (float)uh : 1.0f;
+    return std::max(1, h - (int)std::lround(devPanelBottomHeight() * density));
+}
+
+void Platform::ensureSceneTarget() {
+    const int w = drawableWidth(), h = drawableHeight();
+    if (sceneFbo && sceneW == w && sceneH == h) return;
+    if (!sceneFbo) {
+        glGenFramebuffers(1, &sceneFbo);
+        glGenTextures(1, &sceneTex);
+        glGenRenderbuffers(1, &sceneDepth);
+    }
+    GLint prevTex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glBindTexture(GL_TEXTURE_2D, sceneTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+    glBindRenderbuffer(GL_RENDERBUFFER, sceneDepth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sceneTex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, sceneDepth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        fprintf(stderr, "dev panel: scene framebuffer incomplete\n");
+    sceneW = w; sceneH = h;
+}
+
+void Platform::bindSceneTarget() {
+    if (devPanelOn) {
+        ensureSceneTarget();
+        glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo);
+        g_sceneFramebuffer = sceneFbo;
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        g_sceneFramebuffer = 0;
+    }
+}
+
+void Platform::setDevPanelEnabled(bool on) {
+    if (on == devPanelOn || !impl->window) return;
+    devPanelOn = on;
+    if (!on) pointerOverPanel = false;
+    applyCursor();
+    int r = 0, b = 0;
+    if (on) devInsets(r, b);
+    if (on && r == 0) { devPanelOn = false; return; }
+    bindSceneTarget();
+    if (impl->resizeCb) impl->resizeCb(drawableWidth(), drawableHeight());
 }
 
 float Platform::aspect() const { return (float)width() / (float)height(); }
@@ -307,22 +514,51 @@ uint64_t Platform::frameCount() const { return impl->frameCount; }
 void Platform::setTitle(const char* title) { SDL_SetWindowTitle(impl->window, title); }
 bool Platform::setVideoMode(int32_t width, int32_t height, bool fullscreen, bool vsync) {
     if (!impl->window || width <= 0 || height <= 0) return false;
-    if (!SDL_SetWindowSize(impl->window, width, height)) return false;
-    if (!SDL_SetWindowFullscreen(impl->window, fullscreen)) return false;
-    if (SDL_GL_SetSwapInterval(vsync ? 1 : 0) != 0) return false;
+    // SDL3 calls return true on success.
+    if (fullscreen) {
+        // An exclusive mode of the requested size, or the desktop mode when
+        // the display has nothing close.
+        SDL_DisplayMode mode;
+        const SDL_DisplayID display = SDL_GetDisplayForWindow(impl->window);
+        if (SDL_GetClosestFullscreenDisplayMode(display, width, height, 0.0f, false, &mode))
+            SDL_SetWindowFullscreenMode(impl->window, &mode);
+        else
+            SDL_SetWindowFullscreenMode(impl->window, nullptr);
+        if (!SDL_SetWindowFullscreen(impl->window, true)) return false;
+    } else {
+        if (!SDL_SetWindowFullscreen(impl->window, false)) return false;
+        SDL_SyncWindow(impl->window);
+        if (!SDL_SetWindowSize(impl->window, width, height)) return false;
+    }
+    SDL_SyncWindow(impl->window);
+    SDL_GL_SetSwapInterval(vsync ? 1 : 0);
     if (impl->resizeCb)
         impl->resizeCb(drawableWidth(), drawableHeight());
     return true;
 }
+void Platform::setVSync(bool vsync) {
+    if (impl->window) SDL_GL_SetSwapInterval(vsync ? 1 : 0);
+}
 void Platform::showMouse(bool show) {
     mouseWanted = show;
-    if (show && !softwareCursor) SDL_ShowCursor();
-    else SDL_HideCursor();
+    applyCursor();
+}
+void Platform::applyCursor() {
+    if (hardwareCursorVisible(mouseWanted, softwareCursor, devPanelOn, pointerOverPanel))
+        SDL_ShowCursor();
+    else
+        SDL_HideCursor();
+}
+void Platform::setClipboardText(const std::string& text) { SDL_SetClipboardText(text.c_str()); }
+void Platform::setDevPanelPointerOver(bool over) {
+    if (over == pointerOverPanel) return;
+    pointerOverPanel = over;
+    applyCursor();
 }
 void Platform::setSoftwareCursor(bool on) {
     if (on == softwareCursor) return;
     softwareCursor = on;
-    showMouse(mouseWanted);
+    applyCursor();
 }
 bool Platform::enableMouse() {
     if (!impl->window) return false;
@@ -345,7 +581,17 @@ void Platform::setMousePos(int32_t x, int32_t y) {
     inputState.mouseX = x;
     inputState.mouseY = y;
 }
-void Platform::setRelativeMouse(bool relative) { SDL_SetWindowRelativeMouseMode(impl->window, relative); }
+void Platform::setRelativeMouse(bool relative) {
+    relativeWanted = relative;
+    SDL_SetWindowRelativeMouseMode(impl->window, relative && !(devPanelOn && pointerFree));
+}
+void Platform::setDevPanelPointerFree(bool free) {
+    if (free == pointerFree) return;
+    pointerFree = free;
+    if (!relativeWanted) return;
+    SDL_SetWindowRelativeMouseMode(impl->window, !(devPanelOn && free));
+    applyCursor();
+}
 bool Platform::isRelativeMouse() const { return impl->window && SDL_GetWindowRelativeMouseMode(impl->window); }
 
 void* Platform::nativeWindow() { return impl->window; }

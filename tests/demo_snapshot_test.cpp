@@ -194,6 +194,27 @@ int main(int argc, char** argv) {
     CHECK(T2Demo::formatPlaybackClock(65.9f) == "01:05");
     CHECK(T2Demo::formatPlaybackClock(3661.0f) == "1:01:01");
 
+    // Live play: the render clock (newest move's tick + move-clock remainder) advances by each
+    // frame's time at any frame rate, instead of stalling against the 32 ms move edge.
+    for (const double hz : {60.0, 144.0, 240.0, 500.0, 0.0}) {
+        float edge = 0.0f, clock = 0.0f, render = 0.0f;
+        double expected = 0.0;
+        unsigned seed = 12345;
+        for (int frame = 0; frame < 4000; ++frame) {
+            double dt = hz > 0.0 ? 1.0 / hz : 0.004 + (double)((seed = seed * 1103515245u + 12345u) >> 16 & 0x7fff) / 0x7fff * 0.02;
+            clock += (float)dt;
+            while (clock >= 0.032f) { clock -= 0.032f; edge += 0.032f; } // one move per whole tick
+            const float previous = render;
+            render = T2Demo::liveRenderTime(edge, clock, previous);
+            expected += dt;
+            if (frame > 0) CHECK(render > previous);                       // never stalls
+            CHECK(std::fabs((double)render - expected) < 0.02);             // tracks wall time (float edge)
+        }
+    }
+    // A move that failed to queue leaves the edge behind: the clock holds at one tick past it.
+    CHECK(T2Demo::liveRenderTime(1.0f, 0.5f, 0.9f) == 1.0f + (float)T2Demo::TickSeconds);
+    CHECK(T2Demo::liveRenderTime(1.0f, 0.01f, 1.02f) == 1.02f); // never backwards
+
     errno = 0;
     std::FILE* recording = std::fopen(argv[1], "rb");
     if (!recording && (errno == ENOENT || errno == ENOTDIR)) {

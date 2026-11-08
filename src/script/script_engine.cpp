@@ -20,6 +20,9 @@
 #include <limits>
 #include "script/conversion_parity.h"
 #include "script/torquescript.h"
+#include "core/t2_version.h"
+#include "won/won_natives.h"
+#include "won/won_runtime.h"
 #include "core/console.h"
 #include "core/console_args.h"
 #include "core/config.h"
@@ -266,11 +269,25 @@ static VMValue providerField(const ScriptObjectState& state, const std::string& 
     return VMValue("");
 }
 
+// Torque's getField/getFieldCount units: delimited by tab or newline.
 static std::vector<std::string> splitFields(const std::string& value) {
     std::vector<std::string> result;
     size_t start = 0;
     while (start <= value.size()) {
-        size_t end = value.find('\t', start);
+        size_t end = value.find_first_of("\t\n", start);
+        result.push_back(value.substr(start, end == std::string::npos ? end : end - start));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return result;
+}
+
+// getRecord/getRecordCount/getRecords units: delimited by newline.
+static std::vector<std::string> splitRecords(const std::string& value) {
+    std::vector<std::string> result;
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t end = value.find('\n', start);
         result.push_back(value.substr(start, end == std::string::npos ? end : end - start));
         if (end == std::string::npos) break;
         start = end + 1;
@@ -1985,8 +2002,8 @@ void allowClientPrefsExport(bool allowed) { s_clientPrefsExportAllowed = allowed
 bool clientPrefsExportAllowed() { return s_clientPrefsExportAllowed; }
 
 // Video::setScreenMode: the mode in use is recorded in the prefs the video
-// options read back ($pref::Video::resolution "w h bpp" full screen,
-// $pref::Video::windowedRes "w h" windowed).
+// options read back ($pref::Video::resolution "w h bpp" always the mode in
+// use, $pref::Video::windowedRes "w h" the windowed size).
 static bool applyScreenMode(int width, int height, int bpp, bool fullScreen) {
     auto& platform = Engine::instance().platform();
     auto& config = Engine::instance().renderer().config();
@@ -1999,11 +2016,11 @@ static bool applyScreenMode(int width, int height, int bpp, bool fullScreen) {
     const std::string size = std::to_string(platform.width()) + " " + std::to_string(platform.height());
     if (TorqueScript* ts = ScriptEngine::instance().ts()) {
         ts->setGlobal("$pref::Video::fullScreen", VMValue(fullScreen ? 1 : 0));
-        if (fullScreen)
-            ts->setGlobal("$pref::Video::resolution",
-                          VMValue(size + " " + std::to_string(bpp > 0 ? bpp : 32)));
-        else
-            ts->setGlobal("$pref::Video::windowedRes", VMValue(size));
+        // The options dialog reads $pref::Video::resolution as the mode in
+        // use, windowed or not.
+        ts->setGlobal("$pref::Video::resolution",
+                      VMValue(size + " " + std::to_string(bpp > 0 ? bpp : 32)));
+        if (!fullScreen) ts->setGlobal("$pref::Video::windowedRes", VMValue(size));
     }
     return true;
 }
@@ -2012,6 +2029,15 @@ bool ScriptEngine::init() {
     if (vmInstance || tsInstance || !objects.empty()) shutdown();
     vmInstance = new VirtualMachine(this);
     tsInstance = new TorqueScript;
+    // Audio::AudioTypes: the channel ids alxSetChannelVolume takes. Without
+    // these the options volume sliders all land on the default channel.
+    tsInstance->setGlobal("$DefaultAudioType", VMValue(AudioSystem::DefaultAudioType));
+    tsInstance->setGlobal("$ChatAudioType", VMValue(AudioSystem::ChatAudioType));
+    tsInstance->setGlobal("$RadioAudioType", VMValue(AudioSystem::ChatAudioType));
+    tsInstance->setGlobal("$GuiAudioType", VMValue(AudioSystem::GuiAudioType));
+    tsInstance->setGlobal("$EffectAudioType", VMValue(AudioSystem::EffectAudioType));
+    tsInstance->setGlobal("$VoiceAudioType", VMValue(AudioSystem::VoiceAudioType));
+    tsInstance->setGlobal("$MusicAudioType", VMValue(AudioSystem::MusicAudioType));
 
     // Register native functions in TorqueScript interpreter
     tsInstance->registerNative("echo", [](const auto& args) -> VMValue {
@@ -2994,6 +3020,13 @@ bool ScriptEngine::init() {
         sscanf(res.c_str(), "%d %d %d", &width, &height, &bpp);
         applyScreenMode(width, height, bpp, fullScreen);
         auto& platform = Engine::instance().platform();
+        if (ts) {
+            const VMValue gammaPref = ts->getGlobal("$pref::OpenGL::gammaCorrection");
+            // An unset pref reads back as empty or 0; leave the image alone then.
+            const std::string gammaText = gammaPref.toString();
+            if (!gammaText.empty() && gammaText != "0")
+                platform.setGamma(0.5f + 1.5f * std::clamp((float)gammaPref.toDouble(), 0.0f, 1.0f));
+        }
         canvas->fields["extent"] = VMValue(std::to_string(platform.width()) + " " +
                                            std::to_string(platform.height()));
         Console::instance().printf(LogLevel::Info, "GUI: created GuiCanvas");
@@ -3028,10 +3061,6 @@ bool ScriptEngine::init() {
         return VMValue(0);
     });
 
-    // WON init (defunct, return success)
-    tsInstance->registerNative("WONInit", [](const auto&) -> VMValue {
-        return VMValue(1);
-    });
 
     tsInstance->registerNative("setRandomSeed", [](const auto& args) -> VMValue {
         if (!args.empty()) srand((unsigned int)args[0].toInt());
@@ -3756,8 +3785,8 @@ bool ScriptEngine::init() {
         if (ctl) {
             ctl->modelShape = shape;
             ctl->modelSkin = skin;
-            ctl->modelYaw = 0.5f;
-            ctl->modelPitch = 0.15f;
+            ctl->modelYaw = 3.14159265f + 0.95f;
+            ctl->modelPitch = 0.0f;
             Console::instance().printf(LogLevel::Info, "GuiPlayerView: setModel('%s', '%s') on '%s'", shape.c_str(), skin.c_str(), objName.c_str());
             return VMValue(1);
         }
@@ -3897,7 +3926,9 @@ bool ScriptEngine::init() {
             const int layer = args.size() >= 3 ? std::atoi(args[2].toString().c_str()) : 0;
             if (!name.empty()) {
                 auto& gui = Engine::instance().guiRenderer();
-                if (!gui.findControl(name)) {
+                // A dialog the script already declared is not read from its stock .gui file: the control
+                // tree only picks a script object up on its next refresh, which can be after this call.
+                if (!gui.findControl(name) && !ScriptEngine::instance().findObject(name.c_str())) {
                     std::string path = "gui/" + name + ".gui";
                     auto data = Engine::instance().fs().read(path.c_str());
                     if (!data.empty()) {
@@ -3959,8 +3990,8 @@ bool ScriptEngine::init() {
         if (ctl) {
             ctl->modelShape = shape;
             ctl->modelSkin = skin;
-            ctl->modelYaw = 0.5f;
-            ctl->modelPitch = 0.15f;
+            ctl->modelYaw = 3.14159265f + 0.95f;
+            ctl->modelPitch = 0.0f;
             Console::instance().printf(LogLevel::Info, "GuiPlayerView: setModel('%s', '%s') on '%s'", shape.c_str(), skin.c_str(), objName.c_str());
             return VMValue(1);
         }
@@ -4092,7 +4123,9 @@ bool ScriptEngine::init() {
             std::string name = args.back().toString();
             if (!name.empty()) {
                 auto& gui = Engine::instance().guiRenderer();
-                if (!gui.findControl(name)) {
+                // A dialog the script already declared is not read from its stock .gui file: the control
+                // tree only picks a script object up on its next refresh, which can be after this call.
+                if (!gui.findControl(name) && !ScriptEngine::instance().findObject(name.c_str())) {
                     std::string path = "gui/" + name + ".gui";
                     auto data = Engine::instance().fs().read(path.c_str());
                     auto* ts = Engine::instance().script().ts();
@@ -4320,9 +4353,6 @@ bool ScriptEngine::init() {
         });
     }
 
-    tsInstance->registerNative("WONDisableFutureCalls", [](const auto&) -> VMValue {
-        return VMValue(1);
-    });
     tsInstance->registerNative("export", [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
         std::string pattern = args[0].toString();
@@ -4466,34 +4496,90 @@ bool ScriptEngine::init() {
         return VMValue(-1);
     });
 
+    // filterString(text): the bad-word filter ($pref::enableBadWordFilter) censors words from a
+    // list the executable carries; Torch has no list, so text passes through unchanged. An
+    // unknown function here would turn every incoming IRC line into "0".
+    tsInstance->registerNative("filterString", [](const auto& args) -> VMValue {
+        return VMValue(args.empty() ? std::string("") : args[0].toString());
+    });
+    // The per-warrior player database (prefs/pyrdb<guid>) is not kept yet.
+    // The player database: per player GUID, whether their text chat and voice are muted
+    // (loadPlayerDatabase "prefs/pyrdb<guid>"; queryPlayerDatabase answers "<textMuted> <voiceMuted>").
+    struct PlayerDb {
+        std::string path;
+        std::map<int64_t, std::pair<bool, bool>> muted;
+        void save() const {
+            if (path.empty()) return;
+            std::ofstream out(path, std::ios::trunc);
+            for (const auto& [guid, m] : muted) out << guid << " " << (m.first ? 1 : 0) << " " << (m.second ? 1 : 0) << "\n";
+        }
+    };
+    static PlayerDb s_playerDb;
+    tsInstance->registerNative("loadPlayerDatabase", [](const auto& args) -> VMValue {
+        s_playerDb = PlayerDb{};
+        const std::string relative = args.empty() ? std::string() : args[0].toString();
+        const std::string out = Console::instance().getStringVariable("outputDir", "");
+        if (relative.empty() || relative.find("..") != std::string::npos) return VMValue(1);
+        s_playerDb.path = (out.empty() ? std::string(".") : out) + "/" + relative;
+        std::ifstream in(s_playerDb.path);
+        long long guid;
+        int text, voice;
+        while (in >> guid >> text >> voice) s_playerDb.muted[guid] = {text != 0, voice != 0};
+        return VMValue(1);
+    });
+    tsInstance->registerNative("savePlayerDatabase", [](const auto&) -> VMValue {
+        s_playerDb.save();
+        return VMValue(1);
+    });
+    tsInstance->registerNative("queryPlayerDatabase", [](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue("");
+        auto it = s_playerDb.muted.find((int64_t)std::atoll(args[0].toString().c_str()));
+        if (it == s_playerDb.muted.end()) return VMValue("");
+        return VMValue(std::string(it->second.first ? "1" : "0") + " " + (it->second.second ? "1" : "0"));
+    });
+    tsInstance->registerNative("setPlayerTextMuted", [](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        s_playerDb.muted[(int64_t)std::atoll(args[0].toString().c_str())].first = args[1].toBool();
+        s_playerDb.save();
+        return VMValue(1);
+    });
+    tsInstance->registerNative("setPlayerVoiceMuted", [](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        s_playerDb.muted[(int64_t)std::atoll(args[0].toString().c_str())].second = args[1].toBool();
+        s_playerDb.save();
+        return VMValue(1);
+    });
+
+    // nextToken(str, tokenName, delims) (stringFunctions.cc): skip leading delimiter characters,
+    // store the text up to the next delimiter in the caller's local `%tokenName`, and return
+    // what follows that delimiter.
+    tsInstance->registerNative("nextToken", [this](const auto& args) -> VMValue {
+        if (args.size() < 3) return VMValue(std::string(""));
+        const std::string text = args[0].toString(), name = args[1].toString(), delims = args[2].toString();
+        size_t i = 0;
+        while (i < text.size() && delims.find(text[i]) != std::string::npos) ++i;
+        if (i >= text.size()) {
+            tsInstance->setLocal(name, VMValue(std::string("")));
+            return VMValue(std::string(""));
+        }
+        size_t end = i;
+        while (end < text.size() && delims.find(text[end]) == std::string::npos) ++end;
+        tsInstance->setLocal(name, VMValue(text.substr(i, end - i)));
+        return VMValue(end < text.size() ? text.substr(end + 1) : std::string(""));
+    });
+
+    // getRecord/getRecordCount: newline-delimited records (stringFunctions.cc getUnit "\n").
     tsInstance->registerNative("getRecord", [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(std::string(""));
-        std::string record = args[0].toString();
-        int idx = args[1].toInt();
-        // Tab-delimited record: get field at index
-        size_t start = 0;
-        for (int i = 0; i < idx && start != std::string::npos; i++) {
-            start = record.find('\t', start);
-            if (start != std::string::npos) start++;
-        }
-        if (start == std::string::npos) return VMValue(std::string(""));
-        size_t end = record.find('\t', start);
-        if (end == std::string::npos) end = record.size();
-        return VMValue(record.substr(start, end - start));
+        const auto records = splitRecords(args[0].toString());
+        const int index = args[1].toInt();
+        return index >= 0 && index < (int)records.size() ? VMValue(records[index]) : VMValue(std::string(""));
     });
 
     tsInstance->registerNative("getRecordCount", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue(0);
-        std::string record = args[0].toString();
-        int count = 1;
-        for (size_t i = 0; i < record.size(); i++) {
-            if (record[i] == '\t') count++;
-        }
-        return VMValue(count);
-    });
-
-    tsInstance->registerNative("wonGetAuthInfo", [](const auto&) -> VMValue {
-        return VMValue(std::string(""));
+        const std::string text = args[0].toString();
+        return VMValue(text.empty() ? 0 : (int32_t)splitRecords(text).size());
     });
 
     // Track named audio sources (name -> source mapping for alxCreateSource)
@@ -4634,9 +4720,6 @@ bool ScriptEngine::init() {
         return VMValue(0);
     });
 
-    tsInstance->registerNative("GetIRCServerList", [](const auto&) -> VMValue {
-        return VMValue(0);
-    });
 
     // compile(path) — compile a .cs/.gui file to .dso for caching
     tsInstance->registerNative("compile", [this](const auto& args) -> VMValue {
@@ -4706,7 +4789,17 @@ bool ScriptEngine::init() {
         }
         return VMValue(1);
     });
-    tsInstance->registerNative("queryMasterGameTypes", [](const auto&) -> VMValue {
+    tsInstance->registerNative("queryMasterGameTypes", [this](const auto&) -> VMValue {
+        if (!won::WonRuntime::instance().enabled()) return VMValue(1);
+        std::vector<std::string> games, missions;
+        if (won::WonRuntime::instance().masterGameTypes(games, missions)) {
+            // The stock script callbacks (ChooseFilterDlg.cs) fill the filter dialog's lists.
+            tsInstance->callFunction("clearGameTypes", {});
+            for (const std::string& g : games) tsInstance->callFunction("addGameType", {VMValue(g)});
+            tsInstance->callFunction("clearMissionTypes", {});
+            for (const std::string& m : missions) tsInstance->callFunction("addMissionType", {VMValue(m)});
+            tsInstance->callFunction("sortGameAndMissionTypeLists", {});
+        }
         return VMValue(1);
     });
     tsInstance->registerNative("cancel", [](const auto& args) -> VMValue {
@@ -10591,6 +10684,89 @@ bool ScriptEngine::init() {
             refreshMessageVector(vector);
             return VMValue(1);
         });
+    // ChannelVector: the IRC channel's member list (id, nick, flags per index).
+    auto channelVector = [](const auto& args) -> ScriptObject* {
+        if (args.empty()) return nullptr;
+        return ScriptEngine::instance().findObject(args[0].toString().c_str());
+    };
+    auto memberKey = [](const char* field, int index) { return std::string("__member") + field + std::to_string(index); };
+    auto memberIndex = [memberKey](ScriptObject* vector, int id) {
+        const int count = vector->internals["__memberCount"].toInt();
+        for (int i = 0; i < count; ++i)
+            if (vector->internals[memberKey("Id", i)].toInt() == id) return i;
+        return -1;
+    };
+    tsInstance->registerNative("ChannelVector::numMembers",
+        [channelVector](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            return VMValue(vector ? vector->internals["__memberCount"].toInt() : 0);
+        });
+    tsInstance->registerNative("ChannelVector::getMemberId",
+        [channelVector, memberKey](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            const int i = args.size() > 1 ? args[1].toInt() : -1;
+            if (!vector || i < 0 || i >= vector->internals["__memberCount"].toInt()) return VMValue(0);
+            return vector->internals[memberKey("Id", i)];
+        });
+    tsInstance->registerNative("ChannelVector::getMemberNick",
+        [channelVector, memberKey](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            const int i = args.size() > 1 ? args[1].toInt() : -1;
+            if (!vector || i < 0 || i >= vector->internals["__memberCount"].toInt()) return VMValue("");
+            return vector->internals[memberKey("Nick", i)];
+        });
+    tsInstance->registerNative("ChannelVector::getFlags",
+        [channelVector, memberKey](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            const int i = args.size() > 1 ? args[1].toInt() : -1;
+            if (!vector || i < 0 || i >= vector->internals["__memberCount"].toInt()) return VMValue(0);
+            return vector->internals[memberKey("Flags", i)];
+        });
+    tsInstance->registerNative("ChannelVector::findMember",
+        [channelVector, memberIndex](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            if (!vector || args.size() < 2) return VMValue(-1);
+            return VMValue(memberIndex(vector, args[1].toInt()));
+        });
+    tsInstance->registerNative("ChannelVector::addMember",
+        [channelVector, memberKey, memberIndex](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            if (!vector || args.size() < 3) return VMValue(0);
+            const int id = args[1].toInt();
+            if (memberIndex(vector, id) >= 0) return VMValue(0);
+            const int count = vector->internals["__memberCount"].toInt();
+            vector->internals[memberKey("Id", count)] = VMValue(id);
+            vector->internals[memberKey("Nick", count)] = args[2];
+            vector->internals[memberKey("Flags", count)] = VMValue(args.size() > 3 ? args[3].toInt() : 0);
+            vector->internals["__memberCount"] = VMValue(count + 1);
+            return VMValue(1);
+        });
+    tsInstance->registerNative("ChannelVector::removeMember",
+        [channelVector, memberKey, memberIndex](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            if (!vector || args.size() < 2) return VMValue(0);
+            const int at = memberIndex(vector, args[1].toInt());
+            if (at < 0) return VMValue(0);
+            const int count = vector->internals["__memberCount"].toInt();
+            for (int i = at + 1; i < count; ++i)
+                for (const char* field : {"Id", "Nick", "Flags"})
+                    vector->internals[memberKey(field, i - 1)] = vector->internals[memberKey(field, i)];
+            for (const char* field : {"Id", "Nick", "Flags"})
+                vector->internals.erase(memberKey(field, count - 1));
+            vector->internals["__memberCount"] = VMValue(count - 1);
+            return VMValue(1);
+        });
+    tsInstance->registerNative("ChannelVector::setFlags",
+        [channelVector, memberKey](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            const int i = args.size() > 1 ? args[1].toInt() : -1;
+            if (!vector || args.size() < 4 || i < 0 || i >= vector->internals["__memberCount"].toInt())
+                return VMValue(0);
+            const int flags = vector->internals[memberKey("Flags", i)].toInt();
+            const int bits = args[2].toInt();
+            vector->internals[memberKey("Flags", i)] = VMValue(args[3].toInt() ? (flags | bits) : (flags & ~bits));
+            return VMValue(1);
+        });
     tsInstance->registerNative("MessageVector::pushFrontLine",
         [refreshMessageVector](const auto& args) -> VMValue {
             if (args.size() < 2) return VMValue("");
@@ -10934,8 +11110,12 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args.empty() ? "" : args[0].toString());
         if (ctl && args.size() >= 2) {
             std::string colName = args[1].toString();
-            for (size_t i = 0; i < ctl->sbColumns.size(); i++)
-                if (ctl->sbColumns[i].name == colName) { ctl->sbSortCol = (int)i; break; }
+            // The stock browser passes the column's key; a plain name still works.
+            for (size_t i = 0; i < ctl->sbColumns.size(); i++) {
+                const bool keyed = i < ctl->listColumns.size() && !colName.empty() && colName.find_first_not_of("0123456789") == std::string::npos &&
+                                   ctl->listColumns[i].id == std::atoi(colName.c_str());
+                if (keyed || ctl->sbColumns[i].name == colName) { ctl->sbSortCol = (int)i; break; }
+            }
         }
         return VMValue(1);
     });
@@ -10949,6 +11129,13 @@ bool ScriptEngine::init() {
         auto* ctl = getListCtrl(args[0].toString());
         if (!ctl) return VMValue("");
         const int key = args[1].toInt();
+        if (ctl->className == "GuiServerBrowser") {
+            // The server browser keeps its own sort state: the stock script sets the remembered column here,
+            // then its direction.
+            for (size_t i = 0; i < ctl->listColumns.size() && i < ctl->sbColumns.size(); ++i)
+                if (ctl->listColumns[i].id == key) { ctl->sbSortCol = (int)i; break; }
+            return VMValue("");
+        }
         const int current = ctl->fields.count("sortColumnKey")
             ? std::atoi(ctl->fields["sortColumnKey"].c_str()) : -1;
         bool increasing = !ctl->fields.count("sortIncreasing") || ctl->fields["sortIncreasing"] == "1";
@@ -10959,8 +11146,10 @@ bool ScriptEngine::init() {
     });
     tsInstance->registerNative("ShellFancyArray::setSortIncreasing", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
-            if (auto* ctl = getListCtrl(args[0].toString()))
+            if (auto* ctl = getListCtrl(args[0].toString())) {
                 ctl->fields["sortIncreasing"] = args[1].toBool() ? "1" : "0";
+                if (ctl->className == "GuiServerBrowser") ctl->sbSortInc = args[1].toBool();
+            }
         }
         return VMValue("");
     });
@@ -11316,6 +11505,9 @@ bool ScriptEngine::init() {
                 for (auto& c : lower) c = (char)tolower((unsigned char)c);
                 tryLoad(lower);
             }
+            // voice.vl2 keeps its packs under audio/ ("voice/Male1/gbl.hi.wav"
+            // is audio/voice/Male1/gbl.hi.wav).
+            if (!buf) tryLoad("audio/" + soundName);
             if (buf) path = soundName;
         }
         if (!buf) {
@@ -11539,26 +11731,8 @@ bool ScriptEngine::init() {
                                                        (uint32_t)args[1].toInt(), value);
         return VMValue(1);
     });
-    // WON/Login stubs — store login info so login flow can proceed
-    // WONLoginResult: "status \t code \t codeText \t error" for the
-    // StartupGui::checkLoginDone poll. There is no WON account service, so an
-    // offline login completes at once and the stock success path
-    // (LoginDone -> CleanUpAndGo -> console_end.cs) takes over.
-    tsInstance->registerNative("WONLoginResult", [](const auto&) -> VMValue {
-        return VMValue(std::string("OK\t0\t\t"));
-    });
-    tsInstance->registerNative("WONServerLogin", [](const auto& args) -> VMValue {
-        if (args.size() >= 2) {
-            Console::instance().setVariable("WON::username", args[0].toString().c_str());
-            Console::instance().setVariable("WON::password", args[1].toString().c_str());
-        }
-        return VMValue(1);
-    });
-    tsInstance->registerNative("WONStartLogin", [](const auto&) -> VMValue { return VMValue(1); });
-    tsInstance->registerNative("WONStartEmailFetch", [](const auto&) -> VMValue { return VMValue(1); });
-    tsInstance->registerNative("WONStartCreateAccount", [](const auto&) -> VMValue { return VMValue(1); });
-    tsInstance->registerNative("WONStartUpdateAccount", [](const auto&) -> VMValue { return VMValue(1); });
-    tsInstance->registerNative("WONStartLoginInfoFetch", [](const auto&) -> VMValue { return VMValue(1); });
+    // WON client natives (login, account, auth info, IRC server list): src/won.
+    won::registerWonNatives(*tsInstance);
 
     // Journal stubs — journal files store demo/input replay data
     tsInstance->registerNative("loadJournal", [](const auto& args) -> VMValue {
@@ -11578,7 +11752,7 @@ bool ScriptEngine::init() {
     //   U8 strlen + "Tribes2 Recording" + U32 protocol + U32 lengthMs + U32 ibSize
     tsInstance->registerNative("getDemoVersion", [](const auto&) -> VMValue {
         // Protocol version this engine records/plays (matches .rec writer + DemoParser).
-        return VMValue((int32_t)T2Demo::ProtocolV25034);
+        return VMValue((int32_t)T2Version::demoTag());
     });
     tsInstance->registerNative("getDemoVersionLength", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue("-1\t-1");
@@ -11701,6 +11875,30 @@ bool ScriptEngine::init() {
         return VMValue(target->name + "\t" + target->skin + "\t" + target->type);
     });
     tsInstance->registerNative("queryMasterServer", [](const auto& args) -> VMValue {
+        // With the WON emulator on, the list comes from its master over the Torque protocol.
+        if (won::WonRuntime::instance().enabled()) {
+            auto text = [&](size_t i) { return i < args.size() ? args[i].toString() : std::string(); };
+            auto num = [&](size_t i, uint32_t fallback) {
+                return i < args.size() && !args[i].toString().empty() ? (uint32_t)std::strtoul(args[i].toString().c_str(), nullptr, 10) : fallback;
+            };
+            won::ListQuery q;
+            q.flags = num(1, 0);
+            q.gameType = text(2);
+            q.missionType = text(3);
+            q.minPlayers = num(4, 0);
+            q.maxPlayers = num(5, 255);
+            q.maxBots = num(6, 16);
+            q.regions = num(7, 0xffffffffu);
+            q.minCpu = num(9, 0);
+            q.infoFlags = num(10, 0);
+            q.version = T2Version::build();  // what the 0x80 "current version" flag matches
+            std::string body;
+            for (const won::ServerAddress& a : won::WonRuntime::instance().masterList(q)) body += a.toString() + "\n";
+            Console::instance().setVariable("serverQuerySource", "master");
+            Console::instance().printf(LogLevel::Info, "queryMasterServer (WON): %zu servers", (size_t)std::count(body.begin(), body.end(), '\n'));
+            Engine::instance().network().queryMasterResults(body, (q.infoFlags & 0x80) != 0);
+            return VMValue(1);
+        }
         std::string masterUrl = args.empty() ? "" : args[0].toString();
         bool numericLegacyPort = !masterUrl.empty();
         for (unsigned char c : masterUrl)
@@ -11956,40 +12154,49 @@ bool ScriptEngine::init() {
         browser->sbSelected = (browser->sbSelected + 1) % (int)browser->sbServers.size();
         return VMValue(1);
     });
-    tsInstance->registerNative("getServerInfoString", [](const auto&) -> VMValue {
-        auto& renderer = Engine::instance().guiRenderer();
-        auto* browser = renderer.findControl("GMJ_Browser");
-        if (!browser || browser->sbSelected < 0 || browser->sbSelected >= (int)browser->sbServers.size())
-            return VMValue("");
-        auto& srv = browser->sbServers[browser->sbSelected];
-        std::string flags;
-        if (srv.password) flags += "Password ";
-        if (srv.tournament) flags += "Tournament ";
-        char serverInfo[160];
-        snprintf(serverInfo, sizeof(serverInfo), "Players: %d/%d  Bots: %d  Ping: %d ms",
-                 srv.numPlayers, srv.maxPlayers, srv.numBots, srv.ping);
-        char buf[512];
-        snprintf(buf, sizeof(buf), "%s\t%s\t\t%s\t%s\t%s\t%s\t",
-                 srv.name.c_str(), srv.addr.toString().c_str(), flags.c_str(),
-                 srv.gameType.c_str(), srv.map.c_str(), serverInfo);
-        return VMValue(buf);
-    });
-    tsInstance->registerNative("getServerStatus", [](const auto&) -> VMValue {
-        auto& renderer = Engine::instance().guiRenderer();
-        auto* browser = renderer.findControl("GMJ_Browser");
-        if (!browser || browser->sbSelected < 0 || browser->sbSelected >= (int)browser->sbServers.size())
-            return VMValue("invalid");
-        return VMValue("responded");
-    });
-    tsInstance->registerNative("getServerContentString", [](const auto&) -> VMValue {
+    // The server selected in the browser (null when none): the info window's three questions.
+    auto selectedServer = []() -> const NetworkManager::ServerInfo* {
         auto* browser = Engine::instance().guiRenderer().findControl("GMJ_Browser");
-        if (!browser || browser->sbSelected < 0 || browser->sbSelected >= (int)browser->sbServers.size())
-            return VMValue("");
-        const auto& server = browser->sbServers[browser->sbSelected];
-        char text[256];
-        snprintf(text, sizeof(text), "Players %d/%d\nBots %d\nPing %d ms",
-                 server.numPlayers, server.maxPlayers, server.numBots, server.ping);
+        if (!browser || browser->sbSelected < 0 || browser->sbSelected >= (int)browser->sbServers.size()) return nullptr;
+        return &browser->sbServers[(size_t)browser->sbSelected];
+    };
+    // Records (one per line): name, address, rules set, flags, game type, map, then the server's info text.
+    tsInstance->registerNative("getServerInfoString", [selectedServer](const auto&) -> VMValue {
+        const auto* server = selectedServer();
+        if (!server) return VMValue("");
+        std::string flags;
+        auto addFlag = [&](bool on, const char* name) {
+            if (!on) return;
+            if (!flags.empty()) flags += ", ";
+            flags += name;
+        };
+        addFlag(server->dedicated(), "Dedicated");
+        addFlag(server->password, "Password");
+        addFlag(server->linuxServer(), "Linux");
+        addFlag(server->tournament, "Tournament");
+        addFlag(server->status & 0x10, "No Smurfs");
+        addFlag(server->status & 0x20, "Team Damage");
+        std::string text = server->name + "\n" + server->addr.toString() + "\n" + server->mod + "\n" + flags + "\n" +
+                           server->gameType + "\n" + server->map;
+        if (!server->infoText.empty()) text += "\n" + server->infoText;
         return VMValue(text);
+    });
+    tsInstance->registerNative("getServerStatus", [selectedServer](const auto&) -> VMValue {
+        const auto* server = selectedServer();
+        if (!server) return VMValue("invalid");
+        using Q = NetworkManager::ServerInfo::Query;
+        switch (server->query) {
+            case Q::Querying: return VMValue("querying");
+            case Q::Responded: return VMValue("responded");
+            case Q::Updating: return VMValue("updating");
+            case Q::TimedOut: return VMValue("timedOut");
+            default: return VMValue("new");
+        }
+    });
+    // The roster exactly as the server sent it: team count, the teams, the player count, the players.
+    tsInstance->registerNative("getServerContentString", [selectedServer](const auto&) -> VMValue {
+        const auto* server = selectedServer();
+        return VMValue(server ? server->statusString : std::string());
     });
     tsInstance->registerNative("setTitle", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
@@ -12290,8 +12497,14 @@ bool ScriptEngine::init() {
         }
         return VMValue(0);
     });
+    // The options dialog greys the gamma slider unless this is set.
+    tsInstance->setGlobal("$Video::setGammaCorrectionSupported", VMValue(1));
     tsInstance->registerNative("videoSetGammaCorrection", [](const auto& args) -> VMValue {
-        if (!args.empty()) Console::instance().setVariable("pref::gammaCorrection", args[0].toString().c_str());
+        // The options slider runs 0..1; 0.5 + 1.5 * value is the gamma applied
+        // to the finished frame (the stock default of 0.386 is about 1.08).
+        // An unset pref arrives as an empty string; that is not a gamma of 0.
+        if (!args.empty() && !args[0].toString().empty())
+            Engine::instance().platform().setGamma(0.5f + 1.5f * std::clamp((float)args[0].toDouble(), 0.0f, 1.0f));
         return VMValue(1);
     });
     tsInstance->registerNative("enableWinConsole", [](const auto& args) -> VMValue {
@@ -12488,6 +12701,9 @@ bool ScriptEngine::init() {
         if (args.empty()) return VMValue(0);
         auto* object = ScriptEngine::instance().findObject(args[0].toString().c_str());
         if (!object || object->className != "ActionMap") return VMValue(0);
+        static int pushCounter = 0;
+        // Pushing an already-pushed map keeps its place in the stack.
+        if (pushed && !object->internals["__pushed"].toBool()) object->internals["__pushSeq"] = VMValue(++pushCounter);
         object->internals["__pushed"] = VMValue(pushed ? 1 : 0);
         return VMValue(1);
     };
@@ -12727,24 +12943,55 @@ bool ScriptEngine::init() {
     // getDesktopResolution() — return the native window resolution, not the
     // stock logical GUI canvas size.
     tsInstance->registerNative("getDesktopResolution", [](const auto&) -> VMValue {
-        return VMValue(std::to_string(Engine::instance().platform().width()) + " " +
-                       std::to_string(Engine::instance().platform().height()));
+        const auto [w, h] = Engine::instance().platform().desktopSize();
+        return VMValue(std::to_string(w) + " " + std::to_string(h));
+    });
+
+    // toggleFullscreen() (Alt+Enter): switch between the full screen and
+    // windowed modes the video prefs remember.
+    tsInstance->registerNative("toggleFullscreen", [](const auto&) -> VMValue {
+        auto& platform = Engine::instance().platform();
+        const bool toFull = !Engine::instance().renderer().config().fullscreen;
+        int w = platform.width(), h = platform.height(), bpp = 32;
+        if (TorqueScript* ts = ScriptEngine::instance().ts()) {
+            const std::string pref = ts->getGlobal(toFull ? "$pref::Video::resolution"
+                                                          : "$pref::Video::windowedRes").toString();
+            int pw = 0, ph = 0, pb = 0;
+            if (sscanf(pref.c_str(), "%d %d %d", &pw, &ph, &pb) >= 2 && pw > 0 && ph > 0) {
+                w = pw; h = ph;
+                if (pb > 0) bpp = pb;
+            }
+        }
+        if (!toFull) {
+            // A windowed mode has to fit inside the desktop.
+            const auto [dw, dh] = platform.desktopSize();
+            if (w >= dw || h >= dh) { w = std::max(640, dw * 3 / 4); h = std::max(480, dh * 3 / 4); }
+        }
+        const bool ok = applyScreenMode(w, h, bpp, toFull);
+        Console::instance().printf(LogLevel::Info, "toggleFullscreen: %s %dx%d (%s)", toFull ? "full screen" : "windowed",
+                                   w, h, ok ? "ok" : "failed");
+        return VMValue(ok ? 1 : 0);
     });
 
     // getResolutionList() returns Torque's TAB-delimited width/height/bpp rows.
     tsInstance->registerNative("getResolutionList", [](const auto&) -> VMValue {
         const int width = Engine::instance().platform().width();
         const int height = Engine::instance().platform().height();
-        const std::vector<std::pair<int, int>> modes = {
-            {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1920, 1080}
-        };
+        // The modes the display reports, plus the classic sizes the shell
+        // always offered and the current window size.
+        std::vector<std::pair<int, int>> modes = Engine::instance().platform().displayModes();
+        for (auto m : std::vector<std::pair<int, int>>{{640, 480}, {800, 600}, {1024, 768}, {1280, 720},
+                                                        {1280, 1024}, {1920, 1080}, {width, height}})
+            if (m.first <= std::max(width, 1920) && std::find(modes.begin(), modes.end(), m) == modes.end())
+                modes.push_back(m);
+        modes.erase(std::remove_if(modes.begin(), modes.end(),
+                                   [](const auto& m) { return m.first < 640 || m.second < 480; }), modes.end());
+        std::sort(modes.begin(), modes.end());
         std::string result;
         for (const auto& [modeWidth, modeHeight] : modes) {
             if (!result.empty()) result += '\t';
             result += std::to_string(modeWidth) + " " + std::to_string(modeHeight) + " 32";
         }
-        if (std::find(modes.begin(), modes.end(), std::pair<int, int>{width, height}) == modes.end())
-            result += '\t' + std::to_string(width) + " " + std::to_string(height) + " 32";
         return VMValue(result);
     });
 
@@ -12775,10 +13022,11 @@ bool ScriptEngine::init() {
         if (args.empty()) return VMValue(0);
         auto& config = Engine::instance().renderer().config();
         config.vsync = args[0].toBool();
-        return VMValue(Engine::instance().platform().setVideoMode(
-            Engine::instance().platform().width(), Engine::instance().platform().height(),
-            config.fullscreen, config.vsync) ? 1 : 0);
+        Engine::instance().platform().setVSync(config.vsync);
+        return VMValue(1);
     });
+    // The Options dialog only offers the vsync toggle where the swap interval can change.
+    tsInstance->setGlobal("$SwapIntervalSupported", VMValue(1));
 
     // writeLine(objName, line) — write a line to a FileObject's buffer
     tsInstance->registerNative("writeLine", [](const auto& args) -> VMValue {
@@ -12876,7 +13124,23 @@ bool ScriptEngine::init() {
     // getRecords(objName, tag) — return concatenation of all tagged fields
     tsInstance->registerNative("getRecords", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue("");
-        std::string objName = args[0].toString();
+        const std::string text = args[0].toString();
+        // getRecords(text, start[, end]): the newline records from start to end (default: last).
+        if (args.size() < 2 || !args[1].toString().empty()) {
+            const std::string second = args.size() > 1 ? args[1].toString() : "0";
+            const bool numeric = !second.empty() && second.find_first_not_of("-0123456789") == std::string::npos;
+            if (numeric) {
+                const auto records = splitRecords(text);
+                int start = std::max(0, args.size() > 1 ? args[1].toInt() : 0);
+                int end = args.size() > 2 ? args[2].toInt() : -1;
+                if (end < 0 || end >= (int)records.size()) end = (int)records.size() - 1;
+                std::string out;
+                for (int i = start; i <= end; ++i) out += (i > start ? "\n" : "") + records[i];
+                return VMValue(out);
+            }
+        }
+        // Legacy: getRecords(objName, tag) concatenates an object's tagged fields.
+        std::string objName = text;
         std::string tag = args.size() > 1 ? args[1].toString() : "";
         auto* sobj = ScriptEngine::instance().findObject(objName.c_str());
         if (!sobj) return VMValue("");
@@ -13180,9 +13444,9 @@ bool ScriptEngine::init() {
         return VMValue(Engine::instance().network().isServerQueryActive() ? 1 : 0);
     });
 
-    // getT2VersionNumber() — return version string
+    // getT2VersionNumber(): the targeted build identifier; the HOST tab shows "Version <build>".
     tsInstance->registerNative("getT2VersionNumber", [](const auto&) -> VMValue {
-        return VMValue("0.1.0 (Torch)");
+        return VMValue(std::to_string(T2Version::build()));
     });
 
 

@@ -1,0 +1,1266 @@
+#include "core/dev_panel.h"
+#include "core/config.h"
+#include "core/console.h"
+#include "core/engine.h"
+#include "core/frame_telemetry.h"
+#include "core/timer.h"
+#include "render/renderer.h"
+#include "script/script_engine.h"
+#include "core/t2_version.h"
+#include "won/cd_key.h"
+#include "won/won_irc.h"
+#include "won/won_runtime.h"
+#include <GL/glew.h>
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <functional>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+constexpr int ScancodeLCtrl = 224, ScancodeRCtrl = 228, ScancodeLAlt = 226, ScancodeRAlt = 230;
+constexpr int ScancodeV = 25;
+
+// Dark theme.
+struct Col { float r, g, b, a; };
+constexpr Col kBg{0.110f, 0.118f, 0.137f, 1};
+constexpr Col kPane{0.137f, 0.145f, 0.169f, 1};
+constexpr Col kField{0.082f, 0.090f, 0.106f, 1};
+constexpr Col kBorder{0.255f, 0.275f, 0.325f, 1};
+constexpr Col kAccent{0.231f, 0.510f, 0.875f, 1};
+constexpr Col kText{0.870f, 0.886f, 0.918f, 1};
+constexpr Col kDim{0.553f, 0.580f, 0.643f, 1};
+constexpr Col kHover{0.196f, 0.216f, 0.267f, 1};
+constexpr Col kSelect{0.165f, 0.349f, 0.608f, 1};
+constexpr Col kButton{0.220f, 0.243f, 0.302f, 1};
+constexpr Col kButtonDown{0.165f, 0.184f, 0.231f, 1};
+
+bool startsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+}
+
+uint32_t DevPanel::idOf(const char* s) {
+    uint32_t h = 2166136261u;
+    for (; *s; ++s) { h ^= (uint8_t)*s; h *= 16777619u; }
+    return h ? h : 1;
+}
+
+// ─── Primitives ──────────────────────────────────────────────────────────────
+
+void DevPanel::fill(const Rect& a, float cr, float cg, float cb, float ca) {
+    r->drawRectFill({a.x, a.y, 0}, {a.x + a.w, a.y + a.h, 0}, {cr, cg, cb, ca});
+}
+
+void DevPanel::outline(const Rect& a, float cr, float cg, float cb, float ca) {
+    fill({a.x, a.y, a.w, 1}, cr, cg, cb, ca);
+    fill({a.x, a.y + a.h - 1, a.w, 1}, cr, cg, cb, ca);
+    fill({a.x, a.y, 1, a.h}, cr, cg, cb, ca);
+    fill({a.x + a.w - 1, a.y, 1, a.h}, cr, cg, cb, ca);
+}
+
+float DevPanel::textWidth(Font* f, const std::string& s, float scale) {
+    return f && !s.empty() ? f->measure(s.c_str(), scale).x : 0.0f;
+}
+
+void DevPanel::text(Font* f, const std::string& s, float x, float y, float cr, float cg, float cb, float ca,
+                    float scale) {
+    if (f && !s.empty()) f->render(s.c_str(), std::floor(x), std::floor(y), {cr, cg, cb, ca}, scale, true);
+}
+
+std::string DevPanel::fit(Font* f, const std::string& s, float maxW, float scale) {
+    if (textWidth(f, s, scale) <= maxW) return s;
+    std::string t = s;
+    while (t.size() > 1 && textWidth(f, t + "...", scale) > maxW) t.pop_back();
+    return t + "...";
+}
+
+void DevPanel::clipBegin(const Rect& a) {
+    r->flushSpriteBatch();
+    glEnable(GL_SCISSOR_TEST);
+    const int x = (int)std::floor(a.x * pxScale), w = (int)std::ceil(a.w * pxScale);
+    const int h = (int)std::ceil(a.h * pxScale);
+    const int y = winPxH - (int)std::floor(a.y * pxScale) - h;
+    glScissor(x, y, std::max(w, 0), std::max(h, 0));
+    ++clipDepth;
+}
+
+void DevPanel::clipEnd() {
+    r->flushSpriteBatch();
+    glDisable(GL_SCISSOR_TEST);
+    clipDepth = std::max(0, clipDepth - 1);
+}
+
+bool DevPanel::keyPressed(int scancode) const {
+    return std::find(in.keys.begin(), in.keys.end(), scancode) != in.keys.end();
+}
+
+// ─── Widgets ─────────────────────────────────────────────────────────────────
+
+bool DevPanel::button(const Rect& a, const char* label, bool enabled) {
+    const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
+    const bool inside = a.contains(in.mx, in.my);
+    if (enabled && inside && in.pressed) activeId = id;
+    const bool held = activeId == id && in.down && inside;
+    bool clicked = false;
+    if (activeId == id && in.released) {
+        clicked = enabled && inside;
+        activeId = 0;
+    }
+    const Col c = !enabled ? kPane : held ? kButtonDown : (inside && enabled) ? kHover : kButton;
+    fill(a, c.r, c.g, c.b);
+    outline(a, kBorder.r, kBorder.g, kBorder.b);
+    const float tw = textWidth(ui, label);
+    const Col t = enabled ? kText : kDim;
+    text(ui, label, a.x + (a.w - tw) * 0.5f, a.y + (a.h - ui->charHeight) * 0.5f, t.r, t.g, t.b);
+    return clicked;
+}
+
+bool DevPanel::checkbox(const Rect& a, const char* label, bool& value) {
+    const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
+    const bool inside = a.contains(in.mx, in.my);
+    if (inside && in.pressed) activeId = id;
+    bool toggled = false;
+    if (activeId == id && in.released) {
+        if (inside) { value = !value; toggled = true; }
+        activeId = 0;
+    }
+    const float box = std::floor(ui->charHeight * 0.95f);
+    const Rect b{a.x, a.y + (a.h - box) * 0.5f, box, box};
+    fill(b, value ? kAccent.r : kField.r, value ? kAccent.g : kField.g, value ? kAccent.b : kField.b);
+    outline(b, inside ? kAccent.r : kBorder.r, inside ? kAccent.g : kBorder.g, inside ? kAccent.b : kBorder.b);
+    if (value) {
+        // Check mark: a short stroke down then a long stroke up.
+        const float u = box / 14.0f;
+        auto dot = [&](float px, float py) { fill({b.x + std::floor(px * u), b.y + std::floor(py * u), std::max(1.0f, std::ceil(1.6f * u)), std::max(1.0f, std::ceil(1.6f * u))}, 1, 1, 1); };
+        for (int i = 0; i < 4; ++i) dot(3 + i, 7 + i);
+        for (int i = 0; i < 7; ++i) dot(6 + i, 10 - i);
+    }
+    text(ui, label, a.x + box + 8, a.y + (a.h - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
+    return toggled;
+}
+
+bool DevPanel::radio(const Rect& a, const char* label, int& value, int me) {
+    const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
+    const bool inside = a.contains(in.mx, in.my);
+    if (inside && in.pressed) activeId = id;
+    bool picked = false;
+    if (activeId == id && in.released) {
+        if (inside && value != me) { value = me; picked = true; }
+        activeId = 0;
+    }
+    const float d = std::floor(ui->charHeight * 0.95f);
+    const float cx = a.x + d * 0.5f, cy = a.y + a.h * 0.5f;
+    auto disc = [&](float rad, const Col& c) {
+        for (float y = -rad; y <= rad; y += 1.0f) {
+            const float half = std::sqrt(std::max(0.0f, rad * rad - y * y));
+            fill({cx - half, cy + y, half * 2.0f, 1.0f}, c.r, c.g, c.b);
+        }
+    };
+    const bool on = value == me;
+    disc(d * 0.5f, inside || on ? kAccent : kBorder);
+    disc(d * 0.5f - 1.5f, kField);
+    if (on) disc(d * 0.5f - 4.0f, kAccent);
+    text(ui, label, a.x + d + 8, a.y + (a.h - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
+    return picked;
+}
+
+int DevPanel::tabBar(const Rect& a, const std::vector<std::string>& names, int active) {
+    fill(a, kBg.r, kBg.g, kBg.b);
+    fill({a.x, a.bottom() - 1, a.w, 1}, kBorder.r, kBorder.g, kBorder.b);
+    float x = a.x + 4;
+    int result = active;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const float tw = textWidth(uiBold, names[i]) + 24;
+        const Rect t{x, a.y + 3, tw, a.h - 3};
+        const bool inside = t.contains(in.mx, in.my);
+        const bool on = (int)i == active;
+        const Col bg = on ? kPane : inside ? kHover : kBg;
+        fill(t, bg.r, bg.g, bg.b);
+        if (on) {
+            fill({t.x, t.y, t.w, 2}, kAccent.r, kAccent.g, kAccent.b);
+            fill({t.x, t.bottom() - 1, t.w, 1}, kPane.r, kPane.g, kPane.b);
+        }
+        const Col tc = on ? kText : kDim;
+        text(uiBold, names[i], t.x + 12, t.y + (t.h - uiBold->charHeight) * 0.5f + 1, tc.r, tc.g, tc.b);
+        if (inside && in.pressed) result = (int)i;
+        x += tw + 2;
+    }
+    return result;
+}
+
+void DevPanel::group(const Rect& a, const char* title) {
+    outline(a, kBorder.r, kBorder.g, kBorder.b, 0.8f);
+    const float tw = textWidth(uiBold, title) + 10;
+    fill({a.x + 8, a.y - 1, tw, 3}, kPane.r, kPane.g, kPane.b);
+    text(uiBold, title, a.x + 13, a.y - uiBold->charHeight * 0.5f, kAccent.r, kAccent.g, kAccent.b);
+}
+
+bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, const char* hint) {
+    const uint32_t id = idOf(idText);
+    const bool inside = a.contains(in.mx, in.my);
+    bool entered = false;
+    const float tx = a.x + 6, ty = a.y + (a.h - ui->charHeight) * 0.5f;
+    if (in.pressed && inside) {
+        pressClaimed = true;
+        if (focusId != id) { focusId = id; Engine::instance().platform().startTextInput(); }
+        // Put the caret at the click.
+        caret = (int)value.size();
+        for (size_t i = 0; i <= value.size(); ++i) {
+            if (tx + textWidth(ui, value.substr(0, i)) >= in.mx) { caret = (int)i; break; }
+        }
+        caretTime = in.time;
+    }
+    const bool focused = focusId == id;
+    if (focused) {
+        caret = std::clamp(caret, 0, (int)value.size());
+        for (char c : in.text) {
+            if (c >= 0x20 && c <= 0x7e && value.size() < 1000) { value.insert(value.begin() + caret, c); ++caret; }
+        }
+        if (!in.text.empty()) caretTime = in.time;
+        for (int key : in.keys) {
+            caretTime = in.time;
+            if (key == SCANCODE_BACKSPACE && caret > 0) { value.erase(caret - 1, 1); --caret; }
+            else if (key == SCANCODE_DELETE && caret < (int)value.size()) value.erase(caret, 1);
+            else if (key == SCANCODE_LEFT) caret = std::max(0, caret - 1);
+            else if (key == SCANCODE_RIGHT) caret = std::min((int)value.size(), caret + 1);
+            else if (key == SCANCODE_HOME) caret = 0;
+            else if (key == SCANCODE_END) caret = (int)value.size();
+            else if (key == SCANCODE_RETURN) entered = true;
+            else if (key == SCANCODE_ESCAPE) focusId = 0;
+            else if (key == ScancodeV && in.ctrl) {
+                if (char* clip = SDL_GetClipboardText()) {
+                    for (const char* p = clip; *p; ++p)
+                        if (*p >= 0x20 && *p <= 0x7e) { value.insert(value.begin() + caret, *p); ++caret; }
+                    SDL_free(clip);
+                }
+            }
+        }
+    }
+    fill(a, kField.r, kField.g, kField.b);
+    outline(a, focused ? kAccent.r : inside ? kDim.r : kBorder.r, focused ? kAccent.g : inside ? kDim.g : kBorder.g,
+            focused ? kAccent.b : inside ? kDim.b : kBorder.b);
+    clipBegin({a.x + 1, a.y + 1, a.w - 2, a.h - 2});
+    if (value.empty() && !focused) text(ui, hint, tx, ty, kDim.r, kDim.g, kDim.b, 0.8f);
+    // Keep the caret in view for long values.
+    float scrollX = 0;
+    if (focused) {
+        const float cw = textWidth(ui, value.substr(0, caret));
+        scrollX = std::max(0.0f, cw - (a.w - 16));
+    }
+    text(ui, value, tx - scrollX, ty, kText.r, kText.g, kText.b);
+    if (focused && std::fmod(in.time - caretTime, 1.0) < 0.6) {
+        const float cx = tx - scrollX + textWidth(ui, value.substr(0, caret));
+        fill({std::floor(cx), a.y + 4, 1, a.h - 8}, kText.r, kText.g, kText.b);
+    }
+    clipEnd();
+    return entered;
+}
+
+void DevPanel::scrollBar(const Rect& track, float total, float visible, float& offset, const char* idText) {
+    const float maxOff = std::max(0.0f, total - visible);
+    offset = std::clamp(offset, 0.0f, maxOff);
+    if (maxOff <= 0) return;
+    const uint32_t id = idOf(idText);
+    const Rect tr{track.right() - 10, track.y, 10, track.h};
+    const float thumbH = std::max(28.0f, track.h * visible / total);
+    const float travel = std::max(1.0f, track.h - thumbH);
+    float thumbY = track.y + travel * offset / maxOff;
+    if (in.pressed && tr.contains(in.mx, in.my)) {
+        if (in.my >= thumbY && in.my < thumbY + thumbH) {
+            dragBar = id;
+            dragOffset = in.my - thumbY;
+        } else {
+            offset = std::clamp((in.my - thumbH * 0.5f - track.y) / travel * maxOff, 0.0f, maxOff);
+            dragBar = id;
+            dragOffset = thumbH * 0.5f;
+        }
+    }
+    if (dragBar == id) {
+        if (in.down) offset = std::clamp((in.my - dragOffset - track.y) / travel * maxOff, 0.0f, maxOff);
+        else dragBar = 0;
+    }
+    thumbY = track.y + travel * offset / maxOff;
+    fill(tr, kField.r, kField.g, kField.b, 0.6f);
+    const bool hot = dragBar == id || Rect{tr.x, thumbY, tr.w, thumbH}.contains(in.mx, in.my);
+    fill({tr.x + 2, thumbY, tr.w - 4, thumbH}, hot ? kAccent.r : kDim.r, hot ? kAccent.g : kDim.g,
+         hot ? kAccent.b : kDim.b, hot ? 0.9f : 0.55f);
+}
+
+void DevPanel::keyValueRow(const Rect& a, const std::string& key, const std::string& value, bool stripe,
+                           float keyW) {
+    if (stripe) fill(a, 1, 1, 1, 0.025f);
+    const float ty = a.y + (a.h - ui->charHeight) * 0.5f;
+    text(ui, fit(ui, key, keyW - 12), a.x + 8, ty, kDim.r, kDim.g, kDim.b);
+    text(ui, fit(ui, value, a.w - keyW - 12), a.x + keyW, ty, kText.r, kText.g, kText.b);
+}
+
+// ─── Object tree ─────────────────────────────────────────────────────────────
+
+void DevPanel::buildTree() {
+    auto& scr = Engine::instance().script();
+    if (treeRevision != scr.objectTreeRevision) {
+        treeRevision = scr.objectTreeRevision;
+        treeDirty = true;
+    }
+    if (!treeDirty) return;
+    treeChildren.clear();
+    treeRoots.clear();
+    treeMembers.clear();
+    std::vector<std::string> allNames;
+    for (auto& kv : scr.objects)
+        if (kv.second && !kv.second->name.empty()) allNames.push_back(kv.first);
+    // SimGroup membership is stored as __childN object ids.
+    for (auto& kv : scr.objects) {
+        if (!kv.second || kv.second->className != "SimGroup") continue;
+        auto countIt = kv.second->internals.find("__childCount");
+        if (countIt == kv.second->internals.end()) continue;
+        const int childCount = std::max(0, countIt->second.toInt());
+        for (int i = 0; i < childCount; ++i) {
+            auto childIt = kv.second->internals.find("__child" + std::to_string(i));
+            if (childIt == kv.second->internals.end()) continue;
+            const std::string childKey = childIt->second.toString();
+            if (!scr.objects.count(childKey)) continue;
+            auto& children = treeChildren[kv.first];
+            if (std::find(children.begin(), children.end(), childKey) == children.end()) children.push_back(childKey);
+            treeMembers.insert(childKey);
+        }
+    }
+    // GUI controls point at their parent.
+    for (auto& kv : scr.objects) {
+        if (!kv.second) continue;
+        auto it = kv.second->internals.find("parent");
+        if (it != kv.second->internals.end() && !it->second.toString().empty()) {
+            const std::string parentName = it->second.toString();
+            auto parent = scr.objects.find(parentName);
+            if (parent != scr.objects.end() && parent->second) {
+                auto& children = treeChildren[parentName];
+                if (std::find(children.begin(), children.end(), kv.first) == children.end()) children.push_back(kv.first);
+                treeMembers.insert(kv.first);
+            }
+        } else if (!treeMembers.count(kv.first) &&
+                   (kv.second->className == "SimGroup" || kv.second->className.find("Sim") == 0)) {
+            treeRoots.push_back(kv.first);
+        }
+    }
+    // Any named object that is nobody's child is a root.
+    for (auto& n : allNames) {
+        auto it = scr.objects.find(n);
+        if (it == scr.objects.end() || !it->second) continue;
+        bool hasParent = false;
+        auto pit = it->second->internals.find("parent");
+        if (pit != it->second->internals.end() && !pit->second.toString().empty()) {
+            auto parent = scr.objects.find(pit->second.toString());
+            hasParent = parent != scr.objects.end() && parent->second;
+        }
+        if (!hasParent && !treeMembers.count(n) && std::find(treeRoots.begin(), treeRoots.end(), n) == treeRoots.end())
+            treeRoots.push_back(n);
+    }
+    treeDirty = false;
+}
+
+void DevPanel::layoutRows() {
+    auto& scr = Engine::instance().script();
+    rows.clear();
+    auto label = [&](ScriptObject* o) { return o->name + " " + o->className; };
+    if (!treeFilter.empty()) {
+        // A filter flattens the tree to the matching objects.
+        std::string needle = treeFilter;
+        std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+        std::vector<std::string> hits;
+        for (auto& kv : scr.objects) {
+            if (!kv.second) continue;
+            std::string hay = label(kv.second);
+            std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
+            if (hay.find(needle) != std::string::npos) hits.push_back(kv.first);
+        }
+        std::sort(hits.begin(), hits.end());
+        if (hits.size() > 2000) hits.resize(2000);
+        for (auto& h : hits) rows.push_back({h, 0, false, false});
+        return;
+    }
+    std::function<void(const std::string&, int)> add = [&](const std::string& key, int depth) {
+        if (depth > 12) return;
+        auto it = scr.objects.find(key);
+        if (it == scr.objects.end() || !it->second) return;
+        auto kids = treeChildren.find(key);
+        const bool hasKids = kids != treeChildren.end() && !kids->second.empty();
+        const bool open = hasKids && expanded.count(key);
+        rows.push_back({key, depth, hasKids, open});
+        if (open) for (auto& child : kids->second) add(child, depth + 1);
+    };
+    std::vector<std::string> roots = treeRoots;
+    std::sort(roots.begin(), roots.end());
+    for (auto& root : roots) add(root, 0);
+}
+
+// ─── Tabs ────────────────────────────────────────────────────────────────────
+
+void DevPanel::drawObjectsTab(const Rect& area) {
+    buildTree();
+    layoutRows();
+    auto& scr = Engine::instance().script();
+    const float fieldH = rowH + 2;
+    textField({area.x + pad, area.y + pad, area.w - pad * 2, fieldH}, "tree-filter", treeFilter, "Filter objects");
+    const Rect list{area.x + pad, area.y + pad * 2 + fieldH, area.w - pad * 2, area.h - pad * 3 - fieldH};
+    fill(list, kField.r, kField.g, kField.b);
+    outline(list, kBorder.r, kBorder.g, kBorder.b);
+    const float total = rows.size() * rowH;
+    if (in.wheel && list.contains(in.mx, in.my)) treeScroll -= in.wheel * rowH * 3;
+    scrollBar(list, total, list.h, treeScroll, "tree-scroll");
+    const int first = std::max(0, (int)(treeScroll / rowH));
+    clipBegin({list.x + 1, list.y + 1, list.w - 2, list.h - 2});
+    static std::string lastClickKey;
+    static double lastClickTime = 0;
+    for (int i = first; i < (int)rows.size(); ++i) {
+        const TreeRow& row = rows[i];
+        const float y = list.y + i * rowH - treeScroll;
+        if (y > list.bottom()) break;
+        auto it = scr.objects.find(row.key);
+        if (it == scr.objects.end() || !it->second) continue;
+        ScriptObject* obj = it->second;
+        const Rect line{list.x + 1, y, list.w - 12, rowH};
+        const bool hot = line.contains(in.mx, in.my) && list.contains(in.mx, in.my);
+        if (row.key == selected) fill(line, kSelect.r, kSelect.g, kSelect.b);
+        else if (hot) fill(line, kHover.r, kHover.g, kHover.b);
+        const float indent = 8 + row.depth * 16.0f;
+        const float ty = y + (rowH - ui->charHeight) * 0.5f;
+        const Rect arrow{list.x + indent - 2, y, 16, rowH};
+        if (row.hasKids) {
+            // Disclosure triangle: pointing down when open, right when closed.
+            const float cx = arrow.x + 8, cy = y + rowH * 0.5f;
+            for (int k = 0; k < 5; ++k) {
+                const float len = 9.0f - 2.0f * k;
+                if (row.open) fill({cx - len * 0.5f, cy - 2 + k, len, 1}, kText.r, kText.g, kText.b, 0.9f);
+                else fill({cx - 2 + k, cy - len * 0.5f, 1, len}, kText.r, kText.g, kText.b, 0.9f);
+            }
+        }
+        const std::string name = obj->name.empty() ? "<unnamed>" : obj->name;
+        const float nx = list.x + indent + 16;
+        text(ui, fit(ui, name, list.w - indent - 30), nx, ty, kText.r, kText.g, kText.b);
+        if (!obj->className.empty()) {
+            const float nw = textWidth(ui, name) + 8;
+            if (nx + nw < list.right() - 24)
+                text(ui, fit(ui, obj->className, list.right() - 24 - nx - nw), nx + nw, ty, kDim.r, kDim.g, kDim.b);
+        }
+        if (in.pressed && hot) {
+            if (row.hasKids && arrow.contains(in.mx, in.my)) {
+                if (expanded.count(row.key)) expanded.erase(row.key); else expanded.insert(row.key);
+            } else {
+                selected = row.key;
+                bottomTab = 1;
+                inspectScroll = 0;
+                if (lastClickKey == row.key && in.time - lastClickTime < 0.35 && row.hasKids) {
+                    if (expanded.count(row.key)) expanded.erase(row.key); else expanded.insert(row.key);
+                }
+                lastClickKey = row.key;
+                lastClickTime = in.time;
+            }
+        }
+    }
+    clipEnd();
+}
+
+void DevPanel::drawSessionTab(const Rect& area) {
+    const float fieldH = rowH + 2;
+    float y = area.y + pad * 2;
+    // Launch
+    const float launchH = pad * 3 + fieldH * 2 + rowH + 4;
+    group({area.x + pad, y, area.w - pad * 2, launchH}, "Launch");
+    float iy = y + pad + 4;
+    const float labelW = std::max(textWidth(ui, "Init script"), textWidth(ui, "Arguments")) + 12;
+    const float fx = area.x + pad * 2 + labelW, fw = area.w - pad * 4 - labelW;
+    if (focusId != idOf("init-path")) initPath = Console::instance().getStringVariable("initScript", "");
+    text(ui, "Init script", area.x + pad * 2, iy + (fieldH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+    const bool enter = textField({fx, iy, fw, fieldH}, "init-path", initPath, "scripts/startup.cs");
+    iy += fieldH + pad;
+    if (focusId != idOf("init-args") && hooks.cmdArgs) argsText = *hooks.cmdArgs;
+    text(ui, "Arguments", area.x + pad * 2, iy + (fieldH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+    textField({fx, iy, fw, fieldH}, "init-args", argsText, "launch arguments");
+    if (hooks.cmdArgs && focusId == idOf("init-args")) *hooks.cmdArgs = argsText;
+    iy += fieldH + pad;
+    const bool launch = button({fx, iy, 96, rowH + 4}, "Launch", !initPath.empty());
+    if (launch || (enter && focusId == idOf("init-path"))) {
+        Console::instance().setVariable("initScript", initPath.c_str());
+        if (hooks.launchScript) hooks.launchScript(initPath);
+    }
+    y += launchH + pad * 2;
+
+    // Status
+    const Stats& s = stats;
+    std::vector<std::pair<std::string, std::string>> items;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%d  (%.1f ms)", s.fps, s.frameMs);
+    items.push_back({"Frame rate", buf});
+    items.push_back({"GUI dialogs", std::to_string(s.guiDialogs)});
+    items.push_back({"Game state", std::to_string(s.gameState)});
+    items.push_back({"Demo", s.demoPlaying ? "playing" : "idle"});
+    if (s.demoPlaying) {
+        snprintf(buf, sizeof(buf), "%d / %d", s.demoBlocksDone, s.demoBlocksTotal);
+        items.push_back({"Demo blocks", buf});
+    }
+    if (!s.protocol.empty()) items.push_back({"Protocol", s.protocol});
+    if (!s.mission.empty()) items.push_back({"Mission", s.mission});
+    items.push_back({"Data dir", Console::instance().getStringVariable("dataDir", ".")});
+    const float statusH = pad * 2 + items.size() * rowH;
+    group({area.x + pad, y, area.w - pad * 2, statusH}, "Status");
+    float ry = y + pad;
+    const float keyW = std::min(120.0f, area.w * 0.35f);
+    bool stripe = false;
+    for (auto& kv : items) {
+        keyValueRow({area.x + pad + 1, ry, area.w - pad * 2 - 2, rowH}, kv.first, kv.second, stripe, keyW);
+        ry += rowH;
+        stripe = !stripe;
+    }
+}
+
+void DevPanel::drawSettingsTab(const Rect& area) {
+    float y = area.y + pad * 2;
+    const float groupW = area.w - pad * 2;
+    // Display
+    group({area.x + pad, y, groupW, pad * 2 + rowH * 3}, "Display");
+    float ry = y + pad;
+    auto& renderer = Engine::instance().renderer();
+    if (hooks.showMinimap) checkbox({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Show minimap", *hooks.showMinimap);
+    ry += rowH;
+    bool vsync = renderer.config().vsync;
+    if (checkbox({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Vertical sync", vsync))
+        Console::instance().execute(vsync ? "setVerticalSync(1);" : "setVerticalSync(0);");
+    ry += rowH;
+    bool timing = FrameTelemetry::get().enabled();
+    if (checkbox({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Frame timing log", timing))
+        Console::instance().execute(timing ? "frametiming(\"on\");" : "frametiming(\"off\");");
+    y += pad * 2 + rowH * 3 + pad * 2;
+    // Panel text size
+    group({area.x + pad, y, groupW, pad * 2 + rowH * 3}, "Panel text size");
+    ry = y + pad;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Automatic", uiSizeMode, 0);
+    ry += rowH;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Small", uiSizeMode, 1);
+    ry += rowH;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Large", uiSizeMode, 2);
+    y += pad * 2 + rowH * 3 + pad * 2;
+    // Hint
+    text(ui, "Pause closes the panel. Hold Alt in game to use the pointer here.", area.x + pad + 2, y,
+         kDim.r, kDim.g, kDim.b, 0.9f);
+}
+
+void DevPanel::drawConsoleTab(const Rect& area) {
+    auto& console = Console::instance();
+    const auto& log = console.getLog();
+    // Toolbar
+    const float barH = rowH + pad;
+    float x = area.x + pad;
+    const float cy = area.y + (barH - rowH) * 0.5f + 2;
+    checkbox({x, cy, textWidth(ui, "Error") + 30, rowH}, "Error", showError);
+    x += textWidth(ui, "Error") + 40;
+    checkbox({x, cy, textWidth(ui, "Warn") + 30, rowH}, "Warn", showWarn);
+    x += textWidth(ui, "Warn") + 40;
+    checkbox({x, cy, textWidth(ui, "Info") + 30, rowH}, "Info", showInfo);
+    x += textWidth(ui, "Info") + 40;
+    checkbox({x, cy, textWidth(ui, "Debug") + 30, rowH}, "Debug", showDebug);
+    if (button({area.right() - pad - 72, cy, 72, rowH}, "Clear")) {
+        logBase = log.size();
+        scanned = logBase;
+        filtered.clear();
+    }
+    fill({area.x, area.y + barH, area.w, 1}, kBorder.r, kBorder.g, kBorder.b);
+
+    // Input line
+    const float inputH = rowH + 6;
+    const Rect input{area.x + pad, area.bottom() - pad - inputH, area.w - pad * 2, inputH};
+    text(uiBold, ">", input.x + 2, input.y + (inputH - uiBold->charHeight) * 0.5f, kAccent.r, kAccent.g, kAccent.b);
+    Rect field{input.x + 16, input.y, input.w - 16, inputH};
+    const bool entered = textField(field, "console-input", consoleInput, "Type a console command (@ asks the AI helper)");
+    if (focusId == idOf("console-input")) {
+        for (int key : in.keys) {
+            if (key == SCANCODE_UP && !history.empty()) {
+                historyPos = historyPos < 0 ? (int)history.size() - 1 : std::max(0, historyPos - 1);
+                consoleInput = history[historyPos];
+                caret = (int)consoleInput.size();
+            } else if (key == SCANCODE_DOWN && historyPos >= 0) {
+                ++historyPos;
+                if (historyPos >= (int)history.size()) { historyPos = -1; consoleInput.clear(); }
+                else consoleInput = history[historyPos];
+                caret = (int)consoleInput.size();
+            }
+        }
+    }
+    if (entered && !consoleInput.empty()) {
+        const std::string cmd = consoleInput;
+        consoleInput.clear();
+        caret = 0;
+        history.push_back(cmd);
+        historyPos = -1;
+        console.printf(LogLevel::Info, "==> %s", cmd.c_str());
+        if (cmd[0] == '@') {
+            std::string query = cmd.substr(1);
+            while (!query.empty() && query[0] == ' ') query.erase(0, 1);
+            if (!query.empty()) {
+                std::ofstream qf(torchTempDir() + "/torch_ai_query.txt");
+                if (qf) qf << query;
+                console.printf(LogLevel::Info, "[AI] %s", query.c_str());
+            }
+        } else {
+            console.execute(cmd.c_str());
+        }
+        consoleFollow = true;
+    }
+
+    // Log
+    const Rect list{area.x + pad, area.y + barH + pad * 0.5f, area.w - pad * 2,
+                    input.y - pad * 0.5f - (area.y + barH + pad * 0.5f)};
+    fill(list, kField.r, kField.g, kField.b);
+    outline(list, kBorder.r, kBorder.g, kBorder.b);
+    const int bits = (showError ? 1 : 0) | (showWarn ? 2 : 0) | (showInfo ? 4 : 0) | (showDebug ? 8 : 0);
+    if (bits != filterBits || scanned > log.size()) {
+        filterBits = bits;
+        filtered.clear();
+        scanned = logBase;
+    }
+    auto levelOf = [](const std::string& l) {
+        if (startsWith(l, "[ERROR]")) return 0;
+        if (startsWith(l, "[WARN]")) return 1;
+        if (startsWith(l, "[DEBUG]")) return 3;
+        return 2;
+    };
+    for (; scanned < log.size(); ++scanned) {
+        const int lv = levelOf(log[scanned]);
+        if ((bits >> lv) & 1) filtered.push_back((uint32_t)scanned);
+    }
+    const float lineH = std::floor(mono->charHeight * monoScale) + 2;
+    const float total = filtered.size() * lineH;
+    const float maxOff = std::max(0.0f, total - list.h + 4);
+    if (in.wheel && list.contains(in.mx, in.my)) {
+        consoleScroll -= in.wheel * lineH * 3;
+        consoleFollow = false;
+    }
+    if (consoleFollow) consoleScroll = maxOff;
+    float before = consoleScroll;
+    scrollBar(list, total + 4, list.h, consoleScroll, "console-scroll");
+    if (consoleScroll != before) consoleFollow = false;
+    if (consoleScroll >= maxOff - 1) consoleFollow = true;
+    clipBegin({list.x + 1, list.y + 1, list.w - 2, list.h - 2});
+    const int firstLine = std::max(0, (int)(consoleScroll / lineH));
+    for (int i = firstLine; i < (int)filtered.size(); ++i) {
+        const float y = list.y + 2 + i * lineH - consoleScroll;
+        if (y > list.bottom()) break;
+        const std::string& line = log[filtered[i]];
+        const int lv = levelOf(line);
+        Col c = lv == 0 ? Col{1.0f, 0.42f, 0.42f, 1} : lv == 1 ? Col{1.0f, 0.80f, 0.35f, 1}
+                : lv == 3 ? Col{0.50f, 0.53f, 0.60f, 1} : Col{0.74f, 0.82f, 0.94f, 1};
+        text(mono, line, list.x + 6, y, c.r, c.g, c.b, 1.0f, monoScale);
+    }
+    clipEnd();
+}
+
+void DevPanel::drawInspectorTab(const Rect& area) {
+    auto& scr = Engine::instance().script();
+    auto it = selected.empty() ? scr.objects.end() : scr.objects.find(selected);
+    if (it == scr.objects.end() || !it->second) {
+        text(ui, selected.empty() ? "Select an object in the Objects tab to inspect it."
+                                  : "That object no longer exists.",
+             area.x + pad + 2, area.y + pad + 2, kDim.r, kDim.g, kDim.b);
+        return;
+    }
+    ScriptObject* obj = it->second;
+    const float barH = rowH + pad;
+    text(uiBold, (obj->name.empty() ? "<unnamed>" : obj->name) + "  " + obj->className, area.x + pad + 2,
+         area.y + (barH - uiBold->charHeight) * 0.5f + 1, kText.r, kText.g, kText.b);
+    checkbox({area.right() - pad - textWidth(ui, "Internals") - 30, area.y + (barH - rowH) * 0.5f + 2,
+              textWidth(ui, "Internals") + 30, rowH}, "Internals", showInternals);
+    fill({area.x, area.y + barH, area.w, 1}, kBorder.r, kBorder.g, kBorder.b);
+
+    std::vector<std::pair<std::string, std::string>> items;
+    items.push_back({"className", obj->className});
+    items.push_back({"name", obj->name});
+    if (showInternals)
+        for (auto& f : obj->internals) items.push_back({f.first, f.second.toString()});
+    for (auto& f : obj->fields) items.push_back({f.first, f.second.toString()});
+
+    const Rect list{area.x + pad, area.y + barH + pad * 0.5f, area.w - pad * 2, area.h - barH - pad * 1.5f};
+    fill(list, kField.r, kField.g, kField.b);
+    outline(list, kBorder.r, kBorder.g, kBorder.b);
+    // Header
+    const float keyW = std::min(list.w * 0.35f, 260.0f);
+    fill({list.x + 1, list.y + 1, list.w - 2, rowH}, kBg.r, kBg.g, kBg.b);
+    text(uiBold, "Property", list.x + 8, list.y + 1 + (rowH - uiBold->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+    text(uiBold, "Value", list.x + keyW, list.y + 1 + (rowH - uiBold->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+    const Rect body{list.x, list.y + rowH + 1, list.w, list.h - rowH - 1};
+    const float total = items.size() * rowH;
+    if (in.wheel && list.contains(in.mx, in.my)) inspectScroll -= in.wheel * rowH * 3;
+    scrollBar(body, total, body.h, inspectScroll, "inspect-scroll");
+    clipBegin({body.x + 1, body.y, body.w - 2, body.h - 1});
+    const int first = std::max(0, (int)(inspectScroll / rowH));
+    for (int i = first; i < (int)items.size(); ++i) {
+        const float y = body.y + i * rowH - inspectScroll;
+        if (y > body.bottom()) break;
+        keyValueRow({body.x + 1, y, body.w - 14, rowH}, items[i].first, items[i].second, i % 2 == 1, keyW);
+    }
+    clipEnd();
+}
+
+void DevPanel::drawLinkOptions(const Rect& area, int which) {
+    const char* what = which == 0 ? "telnet" : "debugger";
+    const float fieldH = rowH + 2;
+    const float groupW = area.w - pad * 2;
+    float y = area.y + pad * 2;
+    // Mode
+    group({area.x + pad, y, groupW, pad * 2 + rowH * 2}, "Mode");
+    float ry = y + pad;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH},
+          which == 0 ? "Listen: open a port for Torch's telnet interface"
+                     : "Listen: open a port for Torch's debugger interface",
+          linkMode[which], 0);
+    ry += rowH;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH},
+          which == 0 ? "Connect: attach to a Tribes 2 server's telnet interface"
+                     : "Connect: attach to a Tribes 2 server's debugger",
+          linkMode[which], 1);
+    y += pad * 2 + rowH * 2 + pad * 2;
+
+    // Settings for the chosen mode
+    const bool connect = linkMode[which] == 1;
+    const int fields = connect ? 3 : 2;
+    const float boxH = pad * 2 + fields * (fieldH + pad) + rowH + 4;
+    group({area.x + pad, y, groupW, boxH}, connect ? "Connect" : "Listen");
+    const float labelW = textWidth(ui, "Password") + 12;
+    const float fx = area.x + pad * 2 + labelW, fw = groupW - pad * 2 - labelW;
+    float iy = y + pad + 4;
+    char id[48];
+    auto row = [&](const char* label, const char* key, std::string& value, const char* hint) {
+        text(ui, label, area.x + pad * 2, iy + (fieldH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+        snprintf(id, sizeof(id), "link%d-%s", which, key);
+        textField({fx, iy, fw, fieldH}, id, value, hint);
+        iy += fieldH + pad;
+    };
+    if (connect) row("Host", "host", linkHost[which], "address of the Tribes 2 server");
+    row("Port", "port", linkPort[which], "port");
+    row("Password", "pass", linkPass[which], std::string(which == 0 ? "telnet" : "debugger").c_str());
+    // The link code is not written yet, so the action stays disabled.
+    button({fx, iy, 150, rowH + 4}, connect ? "Connect" : "Start listening", false);
+    y += boxH + pad * 2;
+    text(ui, "Status: idle", area.x + pad + 2, y, kText.r, kText.g, kText.b);
+    y += rowH;
+    text(ui, std::string("The ") + what + " link is not implemented yet; these settings are kept for it.",
+         area.x + pad + 2, y, kDim.r, kDim.g, kDim.b, 0.9f);
+}
+
+void DevPanel::drawLinkView(const Rect& area, int which) {
+    const float barH = rowH + pad;
+    text(uiBold, "Status: not connected", area.x + pad + 2, area.y + (barH - uiBold->charHeight) * 0.5f + 1,
+         kText.r, kText.g, kText.b);
+    fill({area.x, area.y + barH, area.w, 1}, kBorder.r, kBorder.g, kBorder.b);
+    if (which == 0) {
+        // Remote console output above, a command line below.
+        const float inputH = rowH + 6;
+        const Rect input{area.x + pad, area.bottom() - pad - inputH, area.w - pad * 2, inputH};
+        const Rect list{area.x + pad, area.y + barH + pad * 0.5f, area.w - pad * 2,
+                        input.y - pad * 0.5f - (area.y + barH + pad * 0.5f)};
+        fill(list, kField.r, kField.g, kField.b);
+        outline(list, kBorder.r, kBorder.g, kBorder.b);
+        text(ui, "Output from the remote console will appear here.", list.x + 8, list.y + 8, kDim.r, kDim.g, kDim.b, 0.8f);
+        fill(input, kPane.r, kPane.g, kPane.b);
+        outline(input, kBorder.r, kBorder.g, kBorder.b);
+        text(uiBold, ">", input.x + 6, input.y + (inputH - uiBold->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+        text(ui, "Commands for the remote console", input.x + 22, input.y + (inputH - ui->charHeight) * 0.5f,
+             kDim.r, kDim.g, kDim.b, 0.7f);
+    } else {
+        // Stack trace of the attached debugger session.
+        const Rect list{area.x + pad, area.y + barH + pad * 0.5f, area.w - pad * 2,
+                        area.h - barH - pad * 1.5f};
+        fill(list, kField.r, kField.g, kField.b);
+        outline(list, kBorder.r, kBorder.g, kBorder.b);
+        fill({list.x + 1, list.y + 1, list.w - 2, rowH}, kBg.r, kBg.g, kBg.b);
+        const float yText = list.y + 1 + (rowH - uiBold->charHeight) * 0.5f;
+        text(uiBold, "Frame", list.x + 8, yText, kDim.r, kDim.g, kDim.b);
+        text(uiBold, "Function", list.x + 70, yText, kDim.r, kDim.g, kDim.b);
+        text(uiBold, "File : Line", list.x + std::min(list.w * 0.5f, 420.0f), yText, kDim.r, kDim.g, kDim.b);
+        text(ui, "Not attached. The call stack of the paused script appears here.", list.x + 8, list.y + rowH + 10,
+             kDim.r, kDim.g, kDim.b, 0.8f);
+    }
+}
+
+// The bottom tab pages this view: Console shows the session and settings,
+// Inspector the object tree, Telnet and Debugger their link options.
+void DevPanel::drawRight(const Rect& area) {
+    fill(area, kPane.r, kPane.g, kPane.b);
+    const float barH = rowH + 8;
+    switch (bottomTab) {
+        case 0:
+            rightTab = std::clamp(rightTab, 0, 2);
+            rightTab = tabBar({area.x, area.y, area.w, barH}, {"Session", "Settings", "WON"}, rightTab);
+            break;
+        case 1: tabBar({area.x, area.y, area.w, barH}, {"Objects"}, 0); break;
+        case 2: tabBar({area.x, area.y, area.w, barH}, {"Telnet"}, 0); break;
+        default: tabBar({area.x, area.y, area.w, barH}, {"Debugger"}, 0); break;
+    }
+    const Rect body{area.x, area.y + barH, area.w, area.h - barH};
+    clipBegin(body);
+    switch (bottomTab) {
+        case 0:
+            if (rightTab == 0) drawSessionTab(body);
+            else if (rightTab == 1) drawSettingsTab(body);
+            else drawWonTab(body);
+            break;
+        case 1: drawObjectsTab(body); break;
+        case 2: drawLinkOptions(body, 0); break;
+        default: drawLinkOptions(body, 1); break;
+    }
+    clipEnd();
+}
+
+void DevPanel::drawBottom(const Rect& area) {
+    fill(area, kPane.r, kPane.g, kPane.b);
+    const float barH = rowH + 8;
+    bottomTab = tabBar({area.x, area.y, area.w, barH}, {"Console", "Inspector", "Telnet", "Debugger"}, bottomTab);
+    const Rect body{area.x, area.y + barH, area.w, area.h - barH};
+    clipBegin(body);
+    if (bottomTab == 0) drawConsoleTab(body);
+    else if (bottomTab == 1) drawInspectorTab(body);
+    else drawLinkView(body, bottomTab == 2 ? 0 : 1);
+    clipEnd();
+}
+
+// ─── WON tab ─────────────────────────────────────────────────────────────────
+
+constexpr Col kOk{0.36f, 0.78f, 0.46f, 1};
+constexpr Col kBad{0.92f, 0.42f, 0.40f, 1};
+
+struct DevPanel::WonUi {
+    bool init = false;
+    int mode = 0;      // 0 off, 1 local, 2 remote
+    int policy = 1;    // 0 strict, 1 optional, 2 off
+    bool autoEnroll = true, refreshTn = true, allowCreate = false, serverAuth = false;
+    std::string storeDirs, endpoint, verifier, bind, advertise, basePort, sources, tnUrl, product, motdEditors;
+    std::string build, demoTag, dsoMarker;
+    std::string cdKey, message;
+    float scroll = 0;
+};
+
+DevPanel::DevPanel() = default;
+DevPanel::~DevPanel() = default;
+
+static std::string hex32(uint32_t v) {
+    char b[16];
+    snprintf(b, sizeof b, "0x%x", (unsigned)v);
+    return b;
+}
+
+void DevPanel::drawWonTab(const Rect& area) {
+    if (!won) won = std::make_unique<WonUi>();
+    WonUi& u = *won;
+    won::WonRuntime& rt = won::WonRuntime::instance();
+    if (!u.init) {
+        const won::WonSettings& s = rt.settings();
+        u.mode = s.mode == won::WonSettings::Mode::Local ? 1 : s.mode == won::WonSettings::Mode::Remote ? 2 : 0;
+        u.policy = s.cdKeyPolicy == won::CdKeyPolicy::Strict ? 0 : s.cdKeyPolicy == won::CdKeyPolicy::Off ? 2 : 1;
+        u.autoEnroll = s.autoEnroll;
+        u.refreshTn = s.refreshTribesnext;
+        u.serverAuth = s.tribesnextServerAuth;
+        for (size_t i = 1; i < s.storeDirs.size(); ++i) u.storeDirs += (i > 1 ? ", " : "") + s.storeDirs[i];
+        u.allowCreate = s.accountCreation;
+        u.endpoint = s.directoryHost + ":" + std::to_string(s.directoryPort);
+        u.verifier = s.verifierPath;
+        u.bind = s.bind;
+        u.advertise = s.advertise;
+        u.basePort = std::to_string(s.basePort);
+        u.sources = s.masterSources;
+        u.tnUrl = s.tribesnextMasterUrl;
+        u.product = s.cdKeyProduct;
+        for (const std::string& e : s.motdEditors) u.motdEditors += (u.motdEditors.empty() ? "" : ",") + e;
+        u.build = std::to_string(T2Version::build());
+        u.demoTag = hex32(T2Version::demoTag());
+        u.dsoMarker = hex32(T2Version::dsoMarker());
+        u.init = true;
+    }
+    if (in.wheel && area.contains(in.mx, in.my)) u.scroll -= in.wheel * rowH * 3;
+
+    const float fieldH = rowH + 2, fieldStep = fieldH + 4, radioStep = rowH + 8;
+    const float gx = area.x + pad, gw = area.w - pad * 2 - 12;
+    const float top = area.y + pad * 2 - u.scroll;
+    float y = top;
+
+    auto field = [&](float& cy, const char* label, const char* id, std::string& value, const char* hint,
+                     float labelW) {
+        text(ui, label, gx + pad, cy + (fieldH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+        textField({gx + pad + labelW, cy, gw - pad * 2 - labelW, fieldH}, id, value, hint);
+        cy += fieldStep;
+    };
+    auto persist = [&](const char* key, const std::string& value) {
+        if (hooks.saveConfig) hooks.saveConfig(key, value);
+    };
+
+    // ---- Emulator ----
+    {
+        const float labelW = 112;
+        const float h = pad * 2 + radioStep * 7 + fieldStep * 10 + 6;  // mode, 4 checkboxes, CD key, Apply row
+        group({gx, y, gw, h}, "WON emulator");
+        float cy = y + pad + 6;
+        const float third = (gw - pad * 2) / 3.0f;
+        radio({gx + pad, cy, third, rowH}, "Off", u.mode, 0);
+        radio({gx + pad + third, cy, third, rowH}, "Local", u.mode, 1);
+        radio({gx + pad + third * 2, cy, third, rowH}, "Remote", u.mode, 2);
+        cy += radioStep;
+        field(cy, "Directory", "won-endpoint", u.endpoint, "host:port (remote)", labelW);
+        field(cy, "Verifier file", "won-verifier", u.verifier, "verifier.der (remote)", labelW);
+        field(cy, "Bind address", "won-bind", u.bind, "127.0.0.1", labelW);
+        field(cy, "Advertise", "won-advertise", u.advertise, "address clients are told", labelW);
+        field(cy, "Base port", "won-baseport", u.basePort, "15104", labelW);
+        field(cy, "Master sources", "won-sources", u.sources, "tribesnext,lan,torque=host:port", labelW);
+        field(cy, "TribesNext URL", "won-tnurl", u.tnUrl, "http://master.tribesnext.com", labelW);
+        field(cy, "CD key product", "won-product", u.product, "Tribes2", labelW);
+        field(cy, "MOTD editors", "won-motd", u.motdEditors, "names, comma separated", labelW);
+        field(cy, "Store folders", "won-stores", u.storeDirs, "more folders with public/private.store", labelW);
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Enroll unknown logins (local mode)", u.autoEnroll);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Fetch/refresh TribesNext accounts on login", u.refreshTn);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Allow Create Account (TribesNext creations are permanent)", u.allowCreate);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Hosted servers require a TribesNext login (T2CSRI)", u.serverAuth);
+        cy += radioStep;
+        text(ui, "CD key", gx + pad, cy + (rowH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+        const float pw = (gw - pad * 2 - labelW) / 3.0f;
+        radio({gx + pad + labelW, cy, pw, rowH}, "Strict", u.policy, 0);
+        radio({gx + pad + labelW + pw, cy, pw, rowH}, "Optional", u.policy, 1);
+        radio({gx + pad + labelW + pw * 2, cy, pw, rowH}, "Off", u.policy, 2);
+        cy += radioStep;
+        if (button({gx + pad, cy, 130, rowH + 4}, "Apply and save")) {
+            won::WonSettings s = rt.settings();
+            s.mode = u.mode == 1 ? won::WonSettings::Mode::Local : u.mode == 2 ? won::WonSettings::Mode::Remote
+                                                                              : won::WonSettings::Mode::Off;
+            const size_t colon = u.endpoint.rfind(':');
+            s.directoryHost = colon == std::string::npos ? u.endpoint : u.endpoint.substr(0, colon);
+            s.directoryPort = colon == std::string::npos ? 15104 : atoi(u.endpoint.c_str() + colon + 1);
+            s.verifierPath = u.verifier;
+            s.stateDir = std::string(Console::instance().getStringVariable("outputDir", "")) + "/won";
+            s.bind = u.bind.empty() ? "127.0.0.1" : u.bind;
+            s.advertise = u.advertise.empty() ? s.bind : u.advertise;
+            s.basePort = atoi(u.basePort.c_str());
+            s.masterSources = u.sources.empty() ? "lan" : u.sources;
+            s.tribesnextMasterUrl = u.tnUrl.empty() ? won::kTribesNextMasterUrl : u.tnUrl;
+            s.cdKeyProduct = u.product.empty() ? "Tribes2" : u.product;
+            s.cdKeyPolicy = u.policy == 0 ? won::CdKeyPolicy::Strict : u.policy == 2 ? won::CdKeyPolicy::Off
+                                                                                    : won::CdKeyPolicy::Optional;
+            s.autoEnroll = u.autoEnroll;
+            if (s.storeDirs.size() > 1) s.storeDirs.resize(1);  // the first is the output folder's mod folder
+            for (size_t q = 0; q <= u.storeDirs.size() && !u.storeDirs.empty();) {
+                size_t c = u.storeDirs.find(',', q);
+                std::string dir = u.storeDirs.substr(q, c == std::string::npos ? std::string::npos : c - q);
+                while (!dir.empty() && dir.front() == ' ') dir.erase(dir.begin());
+                while (!dir.empty() && dir.back() == ' ') dir.pop_back();
+                if (!dir.empty()) s.storeDirs.push_back(dir);
+                if (c == std::string::npos) break;
+                q = c + 1;
+            }
+            s.refreshTribesnext = u.refreshTn;
+            s.tribesnextServerAuth = u.serverAuth;
+            s.accountCreation = u.allowCreate;
+            s.motdEditors.clear();
+            for (size_t p = 0; p <= u.motdEditors.size();) {
+                size_t c = u.motdEditors.find(',', p);
+                std::string name = u.motdEditors.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+                while (!name.empty() && name.back() == ' ') name.pop_back();
+                if (!name.empty()) s.motdEditors.push_back(name);
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            std::string err;
+            u.message = rt.configure(s, &err) ? (u.mode == 0 ? "WON emulator off" : "Applied") : "Failed: " + err;
+            persist("wonMode", u.mode == 1 ? "local" : u.mode == 2 ? "remote" : "off");
+            persist("wonEndpoint", u.endpoint);
+            if (!u.verifier.empty()) persist("wonVerifier", u.verifier);
+            persist("wonBind", s.bind);
+            persist("wonAdvertise", s.advertise);
+            persist("wonBasePort", u.basePort);
+            persist("wonMasterSources", s.masterSources);
+            persist("wonTribesNextMasterUrl", s.tribesnextMasterUrl);
+            persist("wonCdKeyProduct", s.cdKeyProduct);
+            persist("wonCdKeyPolicy", won::cdKeyPolicyName(s.cdKeyPolicy));
+            persist("wonAutoEnroll", u.autoEnroll ? "1" : "0");
+            persist("wonRefreshTribesnext", u.refreshTn ? "1" : "0");
+            persist("wonServerTribesNextAuth", u.serverAuth ? "1" : "0");
+            persist("wonAccountCreation", u.allowCreate ? "1" : "0");
+            persist("wonMotdEditors", u.motdEditors);
+            persist("wonStoreDirs", u.storeDirs);
+        }
+        if (!u.message.empty()) {
+            const bool failed = u.message.rfind("Failed", 0) == 0;
+            text(ui, fit(ui, u.message, gw - pad * 2 - 150), gx + pad + 140, cy + (rowH - ui->charHeight) * 0.5f + 2,
+                 failed ? kBad.r : kOk.r, failed ? kBad.g : kOk.g, failed ? kBad.b : kOk.b);
+        }
+        y += h + pad;
+    }
+
+    // ---- CD key tools: only while the policy checks keys (Strict or Optional) ----
+    if (u.policy != 2) {
+        const std::string product = u.product.empty() ? "Tribes2" : u.product;
+        const float h = pad * 2 + fieldStep + rowH + 6 + radioStep + 6;
+        group({gx, y, gw, h}, "CD key");
+        float cy = y + pad + 6;
+        textField({gx + pad, cy, gw - pad * 2, fieldH}, "won-cdkey", u.cdKey, "XXXX-XXXX-XXXX-XXXX-XXXX");
+        cy += fieldStep;
+        if (u.cdKey.empty()) {
+            text(ui, "Type a key to check it, or generate one.", gx + pad, cy, kDim.r, kDim.g, kDim.b);
+        } else {
+            const won::CdKeyCheck c = won::checkCdKey(u.cdKey, product);
+            text(ui, c.valid ? "Valid for " + product : "Invalid: " + c.reason, gx + pad, cy,
+                 c.valid ? kOk.r : kBad.r, c.valid ? kOk.g : kBad.g, c.valid ? kOk.b : kBad.b);
+        }
+        cy += rowH + 6;
+        if (button({gx + pad, cy, 90, rowH + 4}, "Generate")) u.cdKey = won::generateCdKey(product);
+        if (button({gx + pad + 98, cy, 70, rowH + 4}, "Copy", !u.cdKey.empty() && hooks.copyText)) hooks.copyText(u.cdKey);
+        cy += radioStep;
+        y += h + pad;
+    }
+
+    // ---- Targeted release ----
+    {
+        const float labelW = 128;
+        const float h = pad * 2 + fieldStep * 3 + radioStep + 6;
+        group({gx, y, gw, h}, "Targeted Tribes 2 release");
+        float cy = y + pad + 6;
+        field(cy, "Build identifier", "t2-build", u.build, "25034", labelW);
+        field(cy, "Demo header tag", "t2-demotag", u.demoTag, "0x00330004", labelW);
+        field(cy, "DSO marker", "t2-dso", u.dsoMarker, "0xae", labelW);
+        float bx = gx + pad;
+        for (const T2Version::Target& t : T2Version::kPresets) {
+            const std::string label = std::to_string(t.build);
+            if (button({bx, cy, 70, rowH + 4}, label.c_str())) {
+                u.build = std::to_string(t.build);
+                u.demoTag = hex32(t.demoTag);
+                u.dsoMarker = hex32(t.dsoMarker);
+            }
+            bx += 78;
+        }
+        if (button({bx + 8, cy, 120, rowH + 4}, "Apply and save")) {
+            char* end = nullptr;
+            const unsigned long b = strtoul(u.build.c_str(), &end, 0);
+            const bool okBuild = !u.build.empty() && !*end;
+            const unsigned long tag = strtoul(u.demoTag.c_str(), &end, 0);
+            const bool okTag = !u.demoTag.empty() && !*end;
+            const unsigned long marker = strtoul(u.dsoMarker.c_str(), &end, 0);
+            const bool okMarker = !u.dsoMarker.empty() && !*end;
+            if (okBuild && okTag && okMarker) {
+                T2Version::set((uint32_t)b, (uint32_t)tag, (uint32_t)marker);
+                persist("t2Build", std::to_string(b));
+                persist("t2DemoTag", hex32((uint32_t)tag));
+                persist("t2DsoMarker", hex32((uint32_t)marker));
+                u.message = "Targeting build " + std::to_string(b);
+            } else {
+                u.message = "Failed: build, tag and marker must be numbers";
+            }
+        }
+        y += h + pad;
+        text(ui, fit(ui, "Sets what Torch reports and checks; other builds' formats are not parsed.", gw - pad),
+             gx + pad, y - pad + 2, kDim.r, kDim.g, kDim.b);
+        y += rowH;
+    }
+
+    // ---- Services ----
+    won::Emulator* emu = rt.emulator();
+    {
+        std::vector<std::pair<std::string, std::string>> items;
+        items.push_back({"Mode", rt.mode() == won::WonSettings::Mode::Local    ? "local (embedded emulator)"
+                                 : rt.mode() == won::WonSettings::Mode::Remote ? "remote"
+                                                                               : "off"});
+        if (rt.enabled()) {
+            items.push_back({"Directory", rt.settings().directoryHost + ":" + std::to_string(rt.settings().directoryPort)});
+            items.push_back({"Logged in", rt.loggedIn() ? rt.lastLogin().name : "no"});
+        }
+        if (emu) {
+            const won::ServicePorts p = emu->ports();
+            const std::string host = emu->config().bind;
+            items.push_back({"Auth", host + ":" + std::to_string(p.auth)});
+            items.push_back({"DBProxy", host + ":" + std::to_string(p.dbproxy)});
+            items.push_back({"IRC", host + ":" + std::to_string(p.irc) + "  (" + std::to_string(emu->irc().clientCount()) + " online)"});
+            items.push_back({"Master (UDP)", host + ":" + std::to_string(p.master)});
+            items.push_back({"Master sources", won::formatMasterSources(emu->master().sources())});
+            items.push_back({"Accounts", std::to_string(emu->community()->localAccountUsernames().size())});
+        }
+        const float h = pad * 2 + items.size() * rowH + 4;
+        group({gx, y, gw, h}, "Status");
+        float ry = y + pad + 4;
+        bool stripe = false;
+        for (auto& kv : items) {
+            keyValueRow({gx + 1, ry, gw - 2, rowH}, kv.first, kv.second, stripe, std::min(120.0f, gw * 0.35f));
+            ry += rowH;
+            stripe = !stripe;
+        }
+        y += h + pad;
+    }
+    if (emu) {
+        const auto servers = emu->master().liveServers();
+        const auto sessions = emu->authSessions();
+        const size_t nServers = std::min<size_t>(servers.size(), 8), nSessions = std::min<size_t>(sessions.size(), 6);
+        {
+            const float h = pad * 2 + std::max<size_t>(nServers, 1) * rowH + 4;
+            group({gx, y, gw, h}, "Game servers heartbeating to this master");
+            float ry = y + pad + 4;
+            if (servers.empty()) text(ui, "none", gx + pad, ry + (rowH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+            bool stripe = false;
+            for (size_t i = 0; i < nServers; ++i) {
+                char buf[128];
+                snprintf(buf, sizeof buf, "%s  %u/%u  %.0fs", servers[i].info.missionType.c_str(),
+                         (unsigned)servers[i].info.playerCount, (unsigned)servers[i].info.maxPlayers, servers[i].ageSeconds);
+                keyValueRow({gx + 1, ry, gw - 2, rowH}, servers[i].address.toString(), buf, stripe, std::min(150.0f, gw * 0.4f));
+                ry += rowH;
+                stripe = !stripe;
+            }
+            y += h + pad;
+        }
+        {
+            const float h = pad * 2 + std::max<size_t>(nSessions, 1) * rowH + 4;
+            group({gx, y, gw, h}, "Auth sessions");
+            float ry = y + pad + 4;
+            if (sessions.empty()) text(ui, "none", gx + pad, ry + (rowH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+            bool stripe = false;
+            for (size_t i = 0; i < nSessions; ++i) {
+                const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - sessions[i].second.created).count();
+                char buf[96];
+                snprintf(buf, sizeof buf, "%s  %.0fs", sessions[i].second.provider.c_str(), age);
+                keyValueRow({gx + 1, ry, gw - 2, rowH}, sessions[i].second.username + " @ " + sessions[i].first, buf, stripe,
+                            std::min(190.0f, gw * 0.55f));
+                ry += rowH;
+                stripe = !stripe;
+            }
+            y += h + pad;
+        }
+    }
+
+    scrollBar({area.x, area.y, area.w, area.h}, y - top + pad, area.h, u.scroll, "won-scroll");
+}
+
+// ─── Frame hooks ─────────────────────────────────────────────────────────────
+
+void DevPanel::toggle(Platform& plat) {
+    if (!shown) {
+        plat.setDevPanelEnabled(true);
+        shown = plat.devPanelEnabled();
+    } else {
+        plat.setDevPanelEnabled(false);
+        plat.setDevPanelPointerFree(false);
+        shown = false;
+        focusId = 0;
+        activeId = 0;
+    }
+}
+
+void DevPanel::update(Platform& plat) {
+    InputState& is = plat.input();
+    Input n;
+    n.time = Timer::now();
+    // Poll the AI helper's reply file.
+    if (n.time - lastAiCheck > 1.0) {
+        lastAiCheck = n.time;
+        const std::string path = torchTempDir() + "/torch_ai_response.txt";
+        struct stat st;
+        if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
+            std::ifstream rf(path);
+            std::string resp;
+            if (rf) {
+                std::getline(rf, resp, '\0');
+                if (!resp.empty()) Console::instance().printf(LogLevel::Info, "[AI] %s", resp.c_str());
+            }
+            rf.close();
+            unlink(path.c_str());
+        }
+    }
+    if (!shown) {
+        in = n;
+        prevLeft = is.mouseButtons[1];
+        return;
+    }
+    const bool alt = is.keysDown[ScancodeLAlt] || is.keysDown[ScancodeRAlt];
+    plat.setDevPanelPointerFree(alt);
+    const int glW = plat.width(), glH = plat.height();
+    const int winW = plat.windowWidth(), winH = plat.windowHeight();
+    n.mx = (float)is.mouseX;
+    n.my = (float)is.mouseY;
+    n.over = n.mx >= glW && n.mx < winW && n.my >= 0 && n.my < winH;
+    n.over = n.over || (n.my >= glH && n.my < winH && n.mx >= 0 && n.mx < winW);
+    plat.setDevPanelPointerOver(n.over);
+    n.ctrl = is.keysDown[ScancodeLCtrl] || is.keysDown[ScancodeRCtrl];
+    const bool left = is.mouseButtons[1];
+    const bool edge = left && !prevLeft;
+    prevLeft = left;
+    n.pressed = edge && n.over;
+    if (n.pressed) pointerHeld = true;
+    n.down = pointerHeld && left;
+    n.released = pointerHeld && !left;
+    if (!left) pointerHeld = false;
+    n.wheel = n.over ? is.mouseWheel : 0;
+    if (n.over || pointerHeld || n.released) {
+        for (int b = 1; b < 8; ++b) is.mouseButtons[b] = false;
+        is.mouseWheel = 0;
+    }
+    if (n.over || pointerHeld || alt) {
+        is.mouseDeltaX = 0;
+        is.mouseDeltaY = 0;
+    }
+    if (focusId) {
+        // A focused text field owns the keyboard.
+        n.text = is.textInput;
+        n.keys = is.keyPressQueue;
+        is.textInput.clear();
+        is.keyPressQueue.clear();
+        std::fill(std::begin(is.keysDown), std::end(is.keysDown), false);
+    }
+    in = std::move(n);
+}
+
+void DevPanel::draw(Renderer& rend, Platform& plat, int32_t winW, int32_t winH, int32_t pxW, int32_t pxH) {
+    if (!shown) return;
+    r = &rend;
+    winPxH = pxH;
+    pxScale = winW > 0 ? (float)pxW / (float)winW : 1.0f;
+    pressClaimed = false;
+
+    // Fonts
+    int sz = pxH < 900 ? 12 : pxH < 1200 ? 13 : pxH < 1500 ? 14 : 16;
+    if (uiSizeMode == 1) sz = 12;
+    else if (uiSizeMode == 2) sz = 16;
+    Font* fallback = rend.getFont();
+    ui = rend.getFont("Verdana", sz);
+    uiBold = rend.getFont("Verdana Bold", sz);
+    mono = rend.getFont("Lucida Console", 12);
+    if (!ui) ui = fallback;
+    if (!uiBold) uiBold = ui;
+    if (!mono) mono = ui;
+    if (!ui) return;
+    monoScale = mono->fontSize > 0 ? (float)(sz + 1) / 12.0f : 1.0f;
+    if (mono == ui) monoScale = 1.0f;
+    rowH = std::floor(ui->charHeight * 1.0f) + 8;
+    pad = std::floor(rowH * 0.45f);
+
+    // 2D state in window units.
+    MatrixF ortho;
+    ortho.identity();
+    ortho.m[0][0] = 2.0f / winW;
+    ortho.m[1][1] = -2.0f / winH;
+    ortho.m[0][3] = -1.0f;
+    ortho.m[1][3] = 1.0f;
+    rend.setViewport(0, 0, pxW, pxH);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_SCISSOR_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    rend.setProjection(ortho);
+    rend.setView(MatrixF{});
+
+    const float glW = (float)plat.width(), glH = (float)plat.height();
+    drawRight({glW, 0, winW - glW, glH});
+    drawBottom({0, glH, (float)winW, winH - glH});
+    // Frame around the game view.
+    fill({glW - 1, 0, 1, glH}, kAccent.r, kAccent.g, kAccent.b, 0.8f);
+    fill({0, glH, glW + 1, 1}, kAccent.r, kAccent.g, kAccent.b, 0.8f);
+    rend.flushSpriteBatch();
+
+    if (in.pressed && !pressClaimed) focusId = 0;
+    if (in.released) activeId = 0;
+}

@@ -1,0 +1,1743 @@
+{
+ "answers": [
+  {
+   "status": "0\tMail sent",
+   "result": "2",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found: Zed",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid mail request",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "1\tAlice\t\t0\t1000000001\tBob\t\t0\t1000000002\t11/04/2026 16:11\t0\t0\t0\tBob\tCarol\tHello there\t2\tLine one\nLine two"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "2\tAlice\t\t0\t1000000001\tCarol\t\t0\t1000000003\t11/04/2026 16:11\t1\t0\t0\tBob\tCarol\tHello there\t2\tLine one\nLine two"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'x'",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tMail message not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "1\tAlice\t\t0\t1000000001\tBob\t\t0\t1000000002\t11/04/2026 16:11\t0\t0\t1\tBob\tCarol\tHello there\t2\tLine one\nLine two"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "1\tAlice\t\t0\t1000000001\tBob\t\t0\t1000000002\t11/04/2026 16:11\t0\t1\t1\tBob\tCarol\tHello there\t2\tLine one\nLine two"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tSender blocked",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Alice\t\t0\t1000000001\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tMail sent",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tBlock removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tBlocked sender not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy added",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy added",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Bob\t\t0\t1000000002\t",
+    "Carol\t\t0\t1000000003\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Bob\t\t0\t1000000002\t",
+    "Carol\t\t0\t1000000003\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tBuddy not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Bob\t\t0\t1000000002\t"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tBuddy list cleared",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Local community profile first seen on 11/04/2026 16:11."
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Local community profile first seen on 11/04/2026 16:11."
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\tTribes 2 Home Page\twww.tribes2.com",
+    "0\tT2 Technical Information\tsierrastudios.com/games/tribes2/support"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tTribes 2 Home Page\twww.tribes2.com"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tAlice\t\t0\t1000000001\t11/04/2026\t1\t\ttexticons/twb/twb_Laserrifle.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tBob\t\t0\t1000000002\t11/04/2026\t1\t\ttexticons/twb/twb_Laserrifle.jpg",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\tAlicia\t\t0\t1000000001\t11/04/2026\t1\thttp://example.org\ttexticons/x.jpg",
+   "result": "My description",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\tAlicia\t\t\t1000000001",
+    "1\tCarol\t\t\t1000000003"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\tBob\t\t\t1000000002",
+    "1\tCarol\t\t\t1000000003"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "0\tAlicia\t\t\t1000000001",
+    "1\tBob\t\t\t1000000002",
+    "2\tCarol\t\t\t1000000003"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\tAlicia\t\t\t1000000001",
+    "1\tBob\t\t\t1000000002"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tCreated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe already exists",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid tribe creation request",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe name and tag are required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tTribe One\tT1\t1"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tTribe One\tT1\t1"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\tTribe One\tT1\t1"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\tTribe One\tT1\t1\t1\t",
+   "result": "A great tribe",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Alicia\t\t\t1000000001\tFounder\t4\t1793830290\t\t1\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Tribe One\tT1\t1\t4\t1\tFounder"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "Tribe One\tT1\t1\t4\t1\tFounder"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation sent",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe administrator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tPlayer not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe administrator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "1\t11/04/2026 16:11\tAlice\t1000000001\t\t0\tBob\t1000000002\t\t0\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe administrator access required",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "accepted",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe invitation not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Alicia\t\t\t1000000001\tFounder\t4\t1793830290\t\t1\t0",
+    "Bob\t\t\t1000000002\tMember\t1\t1793830290\t\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tMember profile updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe rank must be between 0 and 4",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'x'",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe administrator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "Alicia\t\t\t1000000001\tFounder\t4\t1793830290\t\t1\t0",
+    "Bob\t\t\t1000000002\tScout\t2\t1793830290\t\t1\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tUnknown tribe setting",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid tribe description update",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tUpdated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'zz'",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\tTribe One\tNEW\t1\t0\tg.jpg",
+   "result": "new desc",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPrimary tribe updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPrimary tribe updated",
+   "result": "Tribe One",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe membership not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation request sent",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tAn invitation or request already exists",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "2\t11/04/2026 16:11\t\t0\t\t0\tCarol\t1000000003\t\t0\t1\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "accepted",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe invitation not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tMember removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tCannot remove an equal- or higher-ranked tribe member",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe member not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation sent",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tInvitation updated",
+   "result": "cancelled",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe invitation not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tMembership removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe membership not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe administrator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tTribe deleted",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe administrator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "1\tGeneral\t0\t0"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost created",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost created",
+   "result": "2",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost created",
+   "result": "3",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum topic not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tParent forum post not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum subject cannot be empty",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid forum post request",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "\t2\tOrphan\t1\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t3",
+    "\t1\tHello topic\t2\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t2"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'x'",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "1\t\t1\t0\t1\tAlice\t1000000001\t\t0\t\t11/04/2026 16:11\t\t0\tHello topic\tFirst body line",
+    "0\t\t2\t1\t2\tBob\t1000000002\t\t0\t\t11/04/2026 16:11\t\t0\tRe: Hello\treply\tbody"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "0\t\t2\t1\t2\tBob\t1000000002\t\t0\t\t11/04/2026 16:11\t\t0\tRe: Hello\treply\tbody"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum topic not found",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'x'",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tPost updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum post not found or not owned by this account",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum post not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum post not found or not owned by this account",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "0\t\t2\t1\t2\tBob\t1000000002\t\t0\t\t11/04/2026 16:11\t\t0\tRe: Hello\treply\tbody",
+    "1\t\t1\t0\t4\tAlice\t1000000001\t\t0\t\t11/04/2026 16:11\t\t0\tEdited subject\tnew body"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost removed",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum post not found or not owned by this account",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum post not found",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "1\t\t1\t0\t6\tAlice\t1000000001\t\t0\t\t11/04/2026 16:11\t\t1\tEdited subject\tnew body",
+    "0\t\t2\t1\t7\tBob\t1000000002\t\t0\t\t11/04/2026 16:11\t\t1\tRe: Hello\treply\tbody"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tCreated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "2",
+   "rows": [
+    "1\tGeneral\t0\t0",
+    "-2\tTribe Two\t1\t2"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost created",
+   "result": "4",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe membership required for this forum",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe membership required for this forum",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "\t3\tTribe topic\t1\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t9"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tTopic locked",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum moderator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tTribe membership required for this forum",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum topic is locked",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "1",
+   "rows": [
+    "\t3\tTribe topic\t1\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t1\t10"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tTopic unlocked",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tPost created",
+   "result": "5",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tTopic moved",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tForum moderator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tlist index out of range",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "\t3\tTribe topic\t2\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t13",
+    "\t1\tEdited subject\t0\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t7",
+    "\t2\tOrphan\t1\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t3"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tUnsupported topic moderation action",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum moderator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum moderator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tForum moderator access required",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "3",
+   "rows": [
+    "\t3\tTribe topic\t2\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t13",
+    "\t1\tEdited subject\t0\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t7",
+    "\t2\tOrphan\t1\t\t\t11/04/2026 16:11\t\tAlice\t\t\t\t0\t0\t3"
+   ],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "Welcome to the local Tribes 2 community server.",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tOnly T2Launch MOTD editors can change the message of the day",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tMessage of the day updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "Alice sets the MOTD\nsecond line",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle submitted",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle submitted",
+   "result": "2",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tUnknown news category",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tNews title cannot be empty",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tInvalid news post request",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\t0",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\t0",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\t0",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'x'",
+   "result": "0",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\t0",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle updated",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tArticle not found or not owned by this account",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\t1\t0",
+   "result": "1",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tArticle not found or not owned by this account",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle deleted",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\tArticle deleted",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "1\tArticle not found or not owned by this account",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "1\tinvalid literal for int() with base 10: 'x'",
+   "result": "",
+   "rows": [],
+   "code": 1,
+   "supported": true
+  },
+  {
+   "status": "0\t\t0\t0",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t\t0\t0",
+   "result": "0",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "000",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  },
+  {
+   "status": "0\t",
+   "result": "",
+   "rows": [],
+   "code": 0,
+   "supported": true
+  }
+ ],
+ "local_handler_keys": [
+  [
+   0,
+   false
+  ],
+  [
+   0,
+   true
+  ],
+  [
+   1,
+   false
+  ],
+  [
+   1,
+   true
+  ],
+  [
+   2,
+   false
+  ],
+  [
+   2,
+   true
+  ],
+  [
+   3,
+   false
+  ],
+  [
+   3,
+   true
+  ],
+  [
+   4,
+   false
+  ],
+  [
+   4,
+   true
+  ],
+  [
+   5,
+   false
+  ],
+  [
+   5,
+   true
+  ],
+  [
+   6,
+   false
+  ],
+  [
+   6,
+   true
+  ],
+  [
+   7,
+   false
+  ],
+  [
+   7,
+   true
+  ],
+  [
+   8,
+   false
+  ],
+  [
+   8,
+   true
+  ],
+  [
+   9,
+   false
+  ],
+  [
+   9,
+   true
+  ],
+  [
+   10,
+   false
+  ],
+  [
+   10,
+   true
+  ],
+  [
+   11,
+   false
+  ],
+  [
+   11,
+   true
+  ],
+  [
+   12,
+   false
+  ],
+  [
+   12,
+   true
+  ],
+  [
+   13,
+   false
+  ],
+  [
+   13,
+   true
+  ],
+  [
+   14,
+   false
+  ],
+  [
+   14,
+   true
+  ],
+  [
+   15,
+   false
+  ],
+  [
+   15,
+   true
+  ],
+  [
+   16,
+   false
+  ],
+  [
+   16,
+   true
+  ],
+  [
+   17,
+   false
+  ],
+  [
+   17,
+   true
+  ],
+  [
+   18,
+   false
+  ],
+  [
+   18,
+   true
+  ],
+  [
+   19,
+   false
+  ],
+  [
+   19,
+   true
+  ],
+  [
+   20,
+   false
+  ],
+  [
+   20,
+   true
+  ],
+  [
+   21,
+   false
+  ],
+  [
+   21,
+   true
+  ],
+  [
+   22,
+   false
+  ],
+  [
+   22,
+   true
+  ],
+  [
+   23,
+   false
+  ],
+  [
+   23,
+   true
+  ],
+  [
+   24,
+   false
+  ],
+  [
+   24,
+   true
+  ],
+  [
+   25,
+   false
+  ],
+  [
+   25,
+   true
+  ],
+  [
+   26,
+   false
+  ],
+  [
+   27,
+   false
+  ],
+  [
+   27,
+   true
+  ],
+  [
+   28,
+   false
+  ],
+  [
+   28,
+   true
+  ],
+  [
+   29,
+   false
+  ],
+  [
+   29,
+   true
+  ],
+  [
+   30,
+   false
+  ],
+  [
+   30,
+   true
+  ],
+  [
+   31,
+   false
+  ],
+  [
+   31,
+   true
+  ],
+  [
+   32,
+   false
+  ],
+  [
+   32,
+   true
+  ],
+  [
+   33,
+   false
+  ],
+  [
+   33,
+   true
+  ],
+  [
+   34,
+   false
+  ],
+  [
+   62,
+   false
+  ],
+  [
+   66,
+   false
+  ],
+  [
+   67,
+   false
+  ],
+  [
+   68,
+   false
+  ],
+  [
+   69,
+   false
+  ],
+  [
+   69,
+   true
+  ],
+  [
+   100,
+   true
+  ]
+ ]
+}

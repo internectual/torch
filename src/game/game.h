@@ -590,6 +590,10 @@ private:
     };
     struct EffectEmitter {
         Point3F pos{};
+        // Where the emitter was at the previous update: ParticleEmitter::emitParticles(start, end)
+        // places each particle due this frame along start -> end by its emission time.
+        Point3F lastEmitPos{};
+        bool hasLastEmitPos = false;
         V12::DecodedDataBlock::ParticleEmitterData emitter;
         V12::DecodedDataBlock::ParticleData particle;
         std::vector<EffectParticle> particles;
@@ -919,7 +923,18 @@ public:
     // Every frame, in menus too: the client's move ticks, and before the
     // world the stream's packets.
     void tickLiveClient(float dt);
+    // GameConnection::getNextMove: one move per whole tick on the move clock, built from the
+    // input already applied this frame.
+    void generateLiveMoves();
+    bool liveTrigger[2] = {false, false}; // the latest move's fire / alt-fire, for the own weapon images
     bool isLiveClient() const { return demoLive; }
+    // Ghost count and the most common classes, for the network trace.
+    std::string ghostSummary() const;
+    void syncInterpolationVariables();
+    void preloadDemoShapes();
+    // Player/Item::unpackUpdate: the connection's round trip in 1/64 s units, capped at the class's
+    // maxLatencyTicks variable (0 by default: no compensation).
+    int latencyTicks(const char* maxTicksVariable) const;
     void disconnectedCleanup();
 
     GameConfig& config() { return cfg; }
@@ -998,6 +1013,7 @@ public:
     void clearProjectileAudio();
 
     bool isDemoPlaying() const { return demoPlaying; }
+    float telemetryViewYaw() const { return renderViewYaw(); }
     bool isDemoPaused() const { return demoPaused; }
     bool isDemoFastForward() const { return demoFastForward || demoJetHeld; }
     float getDemoSpeed() const { return isDemoFastForward() ? std::max(demoPlaybackRate, 4.0f) : demoPlaybackRate; }
@@ -1011,6 +1027,11 @@ public:
         return serverPlayerGhostSynced ? (int)serverPlayerGhostIndex : -1;
     }
     int getSpectateGhostIndex() const { return spectateGhostIndex; }
+    // The ghost an observer Camera control object orbits (OrbitObjectMode),
+    // or -1: the player whose health and energy the HUD bars follow.
+    int getObservedGhostIndex() const {
+        return demoCameraMode == 3 && demoOrbitGhost >= 0 ? demoOrbitGhost : -1;
+    }
     // The world-box centre (Torque space) of the ghost that owns a target.
     bool targetBoxCenter(int targetId, float out[3]) const;
     // The world-box centre (Torque space) of a live ghost as last drawn.
@@ -1258,6 +1279,7 @@ private:
     T2Demo::MissionReplacementState demoMissionState;
     bool demoPlaying = false;
     bool demoLive = false;
+    bool liveControlSet = false; // GameConnection::initialControlSet done for this mission
     class GameConnection* liveConnection{};
     std::string liveMissionName;
     float liveMoveClock = 0.0f;
@@ -1267,6 +1289,7 @@ private:
     void pumpLiveClient();
     bool startLiveWorld();
     void forwardLiveEvents(const PacketData& pd);
+    void answerCrcChallenge(uint32_t seed, uint32_t sequence, bool textures);
     bool gamePaused = false;
     bool demoPaused = false;
     bool demoStepRequest = false;
@@ -1293,6 +1316,20 @@ private:
     bool demoHasOrientation = false;
     float demoViewYaw = 0.0f;
     float demoViewPitch = 0.0f;
+    // The view (and a Camera control object's position) as it was before the latest move was
+    // applied, and that move's tick time: rendering interpolates between the two ticks like
+    // Torque's interpolateTick instead of turning in 32 ms steps.
+    struct ViewTick {
+        float yaw = 0.0f, pitch = 0.0f, headZ = 0.0f;
+        Point3F cameraPos{0, 5, 0};
+        bool valid = false;
+    } demoViewPrevTick;
+    float demoLastViewTick = 0.0f;
+    float viewBackDelta() const;
+    float renderViewYaw() const;
+    float renderViewPitch() const;
+    float renderHeadZ() const;
+    Point3F renderCameraPos() const; // Torque space
     int controlGhostIndex = -1;  // control object ghost index during demo
     int spectateGhostIndex = -1; // spectating a specific ghost (-1 = follow control object)
     bool targetFinderShown = false;

@@ -6,6 +6,11 @@ enable_testing()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+# A plain `cmake -B build` must not give an unoptimized (-O0) engine: that runs
+# the renderer at a fraction of its speed. Pass -DCMAKE_BUILD_TYPE=Debug for debugging.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas -Wno-missing-field-initializers")
 
 find_package(PkgConfig REQUIRED)
@@ -34,6 +39,7 @@ add_executable(torch
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
     src/core/platform.cpp
+    src/core/dev_panel.cpp
     src/core/console.cpp
     src/core/math.cpp
     src/core/timer.cpp
@@ -123,6 +129,7 @@ add_executable(torch
     src/game/game.cpp
     src/render/projected_shadows.cpp
     src/game/hud.cpp
+    src/game/radar_hud.cpp
     src/game/menu.cpp
     src/game/demo.cpp
 )
@@ -131,6 +138,7 @@ target_include_directories(torch PRIVATE src)
 target_include_directories(torch PRIVATE ${GSM_INCLUDE_DIR})
 
 target_link_libraries(torch PRIVATE
+    torch_won
     OpenGL::GL
     ZLIB::ZLIB
     PkgConfig::SDL3
@@ -159,6 +167,7 @@ add_executable(torch_server
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
     src/core/platform.cpp
+    src/core/dev_panel.cpp
     src/core/console.cpp
     src/core/math.cpp
     src/core/timer.cpp
@@ -246,6 +255,7 @@ add_executable(torch_server
     src/game/game.cpp
     src/render/projected_shadows.cpp
     src/game/hud.cpp
+    src/game/radar_hud.cpp
     src/game/menu.cpp
     src/game/demo.cpp
 )
@@ -253,6 +263,7 @@ add_executable(torch_server
 target_include_directories(torch_server PRIVATE src ${GSM_INCLUDE_DIR})
 
 target_link_libraries(torch_server PRIVATE
+    torch_won
     OpenGL::GL
     ZLIB::ZLIB
     PkgConfig::SDL3
@@ -302,6 +313,140 @@ add_executable(torch_asset_policy_test
 target_include_directories(torch_asset_policy_test PRIVATE src)
 target_compile_options(torch_asset_policy_test PRIVATE -UNDEBUG)
 add_test(NAME torch_asset_policy COMMAND torch_asset_policy_test)
+
+add_library(torch_won STATIC
+    src/won/hash.cpp
+    src/won/bignum.cpp
+    src/won/blowfish.cpp
+    src/won/won_crypto.cpp
+    src/won/cd_key.cpp
+    src/won/won_wire.cpp
+    src/won/community_store.cpp
+    src/won/won_accounts.cpp
+    src/won/won_directory.cpp
+    src/won/won_emulator.cpp
+    src/won/won_auth.cpp
+    src/won/won_client.cpp
+    src/won/won_master.cpp
+    src/won/won_json.cpp
+    src/won/won_backends.cpp
+    src/won/won_traffic.cpp
+    src/won/tribesnext.cpp
+    src/won/tribesnext_native.cpp
+    src/won/tribesnext_robot.cpp
+    src/won/won_dbquery.cpp
+    src/won/won_irc.cpp
+    src/won/won_dbproxy.cpp
+    src/won/won_runtime.cpp
+    src/won/won_natives.cpp)
+target_include_directories(torch_won PUBLIC src)
+find_package(Threads REQUIRED)
+find_package(SQLite3 REQUIRED)
+if(TARGET SQLite3::SQLite3)
+    set(TORCH_SQLITE_TARGET SQLite3::SQLite3)
+else()
+    set(TORCH_SQLITE_TARGET SQLite::SQLite3)
+endif()
+target_link_libraries(torch_won PUBLIC Threads::Threads CURL::libcurl ${TORCH_SQLITE_TARGET})
+
+add_executable(torch_wonemu src/won/wonemu_main.cpp)
+target_link_libraries(torch_wonemu PRIVATE torch_won)
+
+add_test(NAME torch_wonemu_cli
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/wonemu_cli_test.sh $<TARGET_FILE:torch_wonemu>)
+
+add_executable(torch_won_crypto_test tests/won_crypto_test.cpp)
+target_link_libraries(torch_won_crypto_test PRIVATE torch_won)
+target_include_directories(torch_won_crypto_test PRIVATE tests)
+target_compile_options(torch_won_crypto_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_crypto COMMAND torch_won_crypto_test)
+
+add_executable(torch_won_auth_test tests/won_auth_test.cpp)
+target_link_libraries(torch_won_auth_test PRIVATE torch_won)
+target_compile_options(torch_won_auth_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_auth COMMAND torch_won_auth_test)
+
+add_executable(torch_won_community_test tests/won_community_test.cpp)
+target_link_libraries(torch_won_community_test PRIVATE torch_won)
+target_compile_options(torch_won_community_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_community COMMAND torch_won_community_test)
+
+add_executable(torch_won_services_test tests/won_services_test.cpp)
+target_link_libraries(torch_won_services_test PRIVATE torch_won)
+target_compile_options(torch_won_services_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_services COMMAND torch_won_services_test)
+
+add_executable(torch_won_tribesnext_test tests/won_tribesnext_test.cpp)
+target_link_libraries(torch_won_tribesnext_test PRIVATE torch_won)
+target_include_directories(torch_won_tribesnext_test PRIVATE tests)
+target_compile_options(torch_won_tribesnext_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_tribesnext COMMAND torch_won_tribesnext_test)
+
+add_executable(torch_won_backends_test tests/won_backends_test.cpp)
+target_link_libraries(torch_won_backends_test PRIVATE torch_won)
+target_include_directories(torch_won_backends_test PRIVATE tests)
+target_compile_options(torch_won_backends_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_backends COMMAND torch_won_backends_test)
+
+add_executable(torch_won_dbquery_test tests/won_dbquery_test.cpp)
+target_link_libraries(torch_won_dbquery_test PRIVATE torch_won)
+target_compile_definitions(torch_won_dbquery_test PRIVATE WON_TEST_DIR="${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(torch_won_dbquery_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_dbquery COMMAND torch_won_dbquery_test)
+
+add_executable(torch_won_dbquery_tn_test tests/won_dbquery_tn_test.cpp)
+target_link_libraries(torch_won_dbquery_tn_test PRIVATE torch_won)
+target_compile_definitions(torch_won_dbquery_tn_test PRIVATE WON_TEST_DIR="${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(torch_won_dbquery_tn_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_dbquery_tn COMMAND torch_won_dbquery_tn_test)
+
+add_executable(torch_won_tribesnext_account_test tests/won_tribesnext_account_test.cpp)
+target_link_libraries(torch_won_tribesnext_account_test PRIVATE torch_won)
+target_compile_options(torch_won_tribesnext_account_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_tribesnext_account COMMAND torch_won_tribesnext_account_test)
+
+add_executable(torch_won_irc_relay_test tests/won_irc_relay_test.cpp)
+target_link_libraries(torch_won_irc_relay_test PRIVATE torch_won)
+target_compile_options(torch_won_irc_relay_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_irc_relay COMMAND torch_won_irc_relay_test)
+
+add_executable(torch_won_native_auth_test tests/won_native_auth_test.cpp)
+target_link_libraries(torch_won_native_auth_test PRIVATE torch_won)
+target_compile_options(torch_won_native_auth_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_native_auth COMMAND torch_won_native_auth_test)
+
+add_executable(torch_won_robot_test tests/won_robot_test.cpp)
+target_link_libraries(torch_won_robot_test PRIVATE torch_won)
+target_compile_definitions(torch_won_robot_test PRIVATE WON_TEST_DIR="${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(torch_won_robot_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_robot COMMAND torch_won_robot_test)
+
+add_executable(torch_won_master_test tests/won_master_test.cpp)
+target_link_libraries(torch_won_master_test PRIVATE torch_won)
+target_compile_options(torch_won_master_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_master COMMAND torch_won_master_test)
+
+add_executable(torch_won_runtime_test tests/won_runtime_test.cpp)
+target_link_libraries(torch_won_runtime_test PRIVATE torch_won)
+target_compile_options(torch_won_runtime_test PRIVATE -UNDEBUG)
+add_test(NAME torch_won_runtime COMMAND torch_won_runtime_test)
+
+add_executable(torch_won_interop_probe tests/won_interop_probe.cpp)
+target_link_libraries(torch_won_interop_probe PRIVATE torch_won)
+
+add_test(NAME torch_won_interop
+         COMMAND ${CMAKE_SOURCE_DIR}/tests/won_interop_test.sh $<TARGET_FILE:torch_won_interop_probe>)
+set_tests_properties(torch_won_interop PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(torch_t2_version_test tests/t2_version_test.cpp)
+target_include_directories(torch_t2_version_test PRIVATE src)
+target_compile_options(torch_t2_version_test PRIVATE -UNDEBUG)
+add_test(NAME torch_t2_version COMMAND torch_t2_version_test)
+
+add_executable(torch_cursor_policy_test tests/cursor_policy_test.cpp)
+target_include_directories(torch_cursor_policy_test PRIVATE src)
+target_compile_options(torch_cursor_policy_test PRIVATE -UNDEBUG)
+add_test(NAME torch_cursor_policy COMMAND torch_cursor_policy_test)
 
 add_executable(torch_transform_test
     tests/transform_test.cpp
@@ -396,6 +541,26 @@ target_include_directories(torch_gui_input_test PRIVATE src)
 target_compile_options(torch_gui_input_test PRIVATE -UNDEBUG)
 add_test(NAME torch_gui_input COMMAND torch_gui_input_test)
 
+add_executable(torch_ima_adpcm_test tests/ima_adpcm_test.cpp)
+target_include_directories(torch_ima_adpcm_test PRIVATE src)
+target_compile_options(torch_ima_adpcm_test PRIVATE -UNDEBUG)
+add_test(NAME torch_ima_adpcm COMMAND torch_ima_adpcm_test)
+
+add_executable(torch_action_map_owner_test tests/action_map_owner_test.cpp)
+target_include_directories(torch_action_map_owner_test PRIVATE src)
+target_compile_options(torch_action_map_owner_test PRIVATE -UNDEBUG)
+add_test(NAME torch_action_map_owner COMMAND torch_action_map_owner_test)
+
+add_executable(torch_frame_telemetry_test tests/frame_telemetry_test.cpp)
+target_include_directories(torch_frame_telemetry_test PRIVATE src)
+target_compile_options(torch_frame_telemetry_test PRIVATE -UNDEBUG)
+add_test(NAME torch_frame_telemetry COMMAND torch_frame_telemetry_test)
+
+add_executable(torch_crc_challenge_test tests/crc_challenge_test.cpp)
+target_include_directories(torch_crc_challenge_test PRIVATE src)
+target_compile_options(torch_crc_challenge_test PRIVATE -UNDEBUG)
+add_test(NAME torch_crc_challenge COMMAND torch_crc_challenge_test)
+
 add_executable(torch_gui_geometry_test tests/gui_geometry_test.cpp)
 target_include_directories(torch_gui_geometry_test PRIVATE src)
 target_compile_options(torch_gui_geometry_test PRIVATE -UNDEBUG)
@@ -479,6 +644,7 @@ add_executable(torch_parity_test
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
     src/core/platform.cpp
+    src/core/dev_panel.cpp
     src/core/console.cpp
     src/core/math.cpp
     src/core/timer.cpp
@@ -542,6 +708,7 @@ add_executable(torch_parity_test
     src/render/dif_loader.cpp
     src/render/dif_lighting.cpp
     src/render/gui_renderer.cpp
+    src/game/radar_hud.cpp
     src/render/commander_map.cpp
     src/render/commander_tree.cpp
     src/audio/audio_system.cpp
@@ -569,6 +736,7 @@ add_executable(torch_parity_test
 )
 target_include_directories(torch_parity_test PRIVATE src ${GSM_INCLUDE_DIR})
 target_link_libraries(torch_parity_test PRIVATE
+    torch_won
     OpenGL::GL ZLIB::ZLIB PkgConfig::SDL3 PkgConfig::GLEW PkgConfig::OpenAL
     PkgConfig::GLU CURL::libcurl vorbisfile vorbis PkgConfig::MPG123 PkgConfig::LIBZIP ${GSM_LIBRARY} m dl)
 target_compile_definitions(torch_parity_test PRIVATE GLEW_STATIC)
@@ -582,6 +750,7 @@ add_executable(torch_network_loopback_test
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
     src/core/platform.cpp
+    src/core/dev_panel.cpp
     src/core/console.cpp
     src/core/math.cpp
     src/core/timer.cpp
@@ -669,11 +838,13 @@ add_executable(torch_network_loopback_test
     src/game/game.cpp
     src/render/projected_shadows.cpp
     src/game/hud.cpp
+    src/game/radar_hud.cpp
     src/game/menu.cpp
     src/game/demo.cpp
 )
 target_include_directories(torch_network_loopback_test PRIVATE src ${GSM_INCLUDE_DIR})
 target_link_libraries(torch_network_loopback_test PRIVATE
+    torch_won
     OpenGL::GL ZLIB::ZLIB PkgConfig::SDL3 PkgConfig::GLEW PkgConfig::OpenAL
     PkgConfig::GLU CURL::libcurl vorbisfile vorbis PkgConfig::MPG123 PkgConfig::LIBZIP ${GSM_LIBRARY} m dl)
 target_compile_definitions(torch_network_loopback_test PRIVATE GLEW_STATIC)
@@ -686,6 +857,7 @@ add_executable(torch_nav_graph_test
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
     src/core/platform.cpp
+    src/core/dev_panel.cpp
     src/core/console.cpp
     src/core/math.cpp
     src/core/timer.cpp
@@ -773,11 +945,13 @@ add_executable(torch_nav_graph_test
     src/game/game.cpp
     src/render/projected_shadows.cpp
     src/game/hud.cpp
+    src/game/radar_hud.cpp
     src/game/menu.cpp
     src/game/demo.cpp
 )
 target_include_directories(torch_nav_graph_test PRIVATE src ${GSM_INCLUDE_DIR})
 target_link_libraries(torch_nav_graph_test PRIVATE
+    torch_won
     OpenGL::GL ZLIB::ZLIB PkgConfig::SDL3 PkgConfig::GLEW PkgConfig::OpenAL
     PkgConfig::GLU CURL::libcurl vorbisfile vorbis PkgConfig::MPG123 PkgConfig::LIBZIP ${GSM_LIBRARY} m dl)
 target_compile_definitions(torch_nav_graph_test PRIVATE GLEW_STATIC)
@@ -791,6 +965,7 @@ add_executable(torch_target_manager_test
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
     src/core/platform.cpp
+    src/core/dev_panel.cpp
     src/core/console.cpp
     src/core/math.cpp
     src/core/timer.cpp
@@ -878,11 +1053,13 @@ add_executable(torch_target_manager_test
     src/game/game.cpp
     src/render/projected_shadows.cpp
     src/game/hud.cpp
+    src/game/radar_hud.cpp
     src/game/menu.cpp
     src/game/demo.cpp
 )
 target_include_directories(torch_target_manager_test PRIVATE src ${GSM_INCLUDE_DIR})
 target_link_libraries(torch_target_manager_test PRIVATE
+    torch_won
     OpenGL::GL ZLIB::ZLIB PkgConfig::SDL3 PkgConfig::GLEW PkgConfig::OpenAL
     PkgConfig::GLU CURL::libcurl vorbisfile vorbis PkgConfig::MPG123 PkgConfig::LIBZIP ${GSM_LIBRARY} m dl)
 target_compile_definitions(torch_target_manager_test PRIVATE GLEW_STATIC)
@@ -1253,3 +1430,8 @@ add_executable(torch_remote_command_test tests/remote_command_test.cpp)
 target_include_directories(torch_remote_command_test PRIVATE src)
 target_compile_options(torch_remote_command_test PRIVATE -UNDEBUG)
 add_test(NAME torch_remote_command COMMAND torch_remote_command_test)
+
+add_executable(torch_eye_candy_test tests/eye_candy_test.cpp)
+target_include_directories(torch_eye_candy_test PRIVATE src)
+target_compile_options(torch_eye_candy_test PRIVATE -UNDEBUG)
+add_test(NAME torch_eye_candy COMMAND torch_eye_candy_test)

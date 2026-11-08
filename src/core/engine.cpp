@@ -1,4 +1,8 @@
 #include "core/engine.h"
+#include "core/t2_version.h"
+#include "won/won_runtime.h"
+#include "core/frame_telemetry.h"
+#include "core/action_map_owner.h"
 #include "game/live_move.h"
 #include "sim/sim_state.h"
 #include "sim/game_connection.h"
@@ -6,6 +10,7 @@
 #include "core/console_args.h"
 #include "core/input_parity.h"
 #include "core/config.h"
+#include <tuple>
 #include <GL/glew.h>
 #include "fs/vol_archive.h"
 #include "fs/vl2_archive.h"
@@ -146,13 +151,6 @@ void Engine::syncBindsFromActionMap() {
 static char s_lockPath[256];
 
 // Object Tree state (file-scope for click handling access)
-static std::unordered_set<std::string> g_expandedNodes;
-static std::string g_selectedObject;
-static int g_treeScroll = 0;
-static bool g_treeDirty = true;
-static std::vector<std::pair<std::string, int>> g_displayList;
-static int g_treeY = 0;
-static int g_debugTab = 0;
 static std::string g_configPath = "torch.cfg";
 
 static bool persistConfigValue(const std::string& configPath, const std::string& key,
@@ -220,6 +218,13 @@ bool Engine::init(int argc, char* argv[]) {
              fprintf(stdout, "  -playdemo <file.rec> Alias for -demo\n");
              fprintf(stdout, "  -demo-mode         Run stock scripts in Tribes 2 Demo mode (not playback)\n");
              fprintf(stdout, "  -demo-master-server <url>  Override demo-mode master URL (empty = LAN)\n");
+             fprintf(stdout, "  -won <off|local|remote>  WON emulator: host one here (default), use another, or off (torch.cfg wonMode)\n");
+             fprintf(stdout, "  -won-server <host:port>  Use the WON directory at host:port (implies -won remote)\n");
+             fprintf(stdout, "  -won-verifier <file>     Root key (verifier.der) a remote WON server's key block is checked against\n");
+             fprintf(stdout, "  -won-master-sources <list>  Master sources, e.g. tribesnext,lan,torque=host:port\n");
+             fprintf(stdout, "  -won-base-port <n>       First port of a local emulator (directory; default 15104)\n");
+             fprintf(stdout, "  -won-bind <address>      Address a local emulator listens on (0.0.0.0 for every interface)\n");
+             fprintf(stdout, "  -t2-build <n>            Tribes 2 build to target: 25034, 24834 or a custom id (torch.cfg t2Build)\n");
              fprintf(stdout, "  demoMasterServer  Config: demo-mode master URL (default: empty = LAN)\n");
              fprintf(stdout, "  demoAllowConnect  Config: allow player connects in demo mode (default: 0)\n");
              fprintf(stdout, "  demoAllowWatch    Config: allow observer connects in demo mode (default: 1)\n");
@@ -240,6 +245,7 @@ bool Engine::init(int argc, char* argv[]) {
             fprintf(stdout, "  -watermark,-w <path> Preview PNG in bottom-right corner\n");
             fprintf(stdout, "  -canvasBg <path>   Background image for GUI canvas\n");
             fprintf(stdout, "  -quit-after-frames <n> Stop after n rendered frames (0 = unlimited)\n");
+            fprintf(stdout, "  -frametiming       Record per-frame/net pacing to <output>/frametimes.csv and print a summary at exit\n");
             fprintf(stdout, "  -debug             Enable debug logging and diagnostics\n");
             fprintf(stdout, "  -help              Show this help\n\n");
             fprintf(stdout, "Console commands:\n");
@@ -266,7 +272,7 @@ bool Engine::init(int argc, char* argv[]) {
             fprintf(stdout, "  .                  Step demo frame\n");
             fprintf(stdout, "  Tab                Scoreboard\n");
             fprintf(stdout, "  ~                  Console\n");
-            fprintf(stdout, "  Pause              Debug overlay\n");
+            fprintf(stdout, "  Pause              Developer panel\n");
             fprintf(stdout, "  ESC                Pause / Quit\n");
             fprintf(stdout, "  1-0                Select weapon\n");
             fprintf(stdout, "  -mapper mode:\n");
@@ -289,7 +295,9 @@ bool Engine::init(int argc, char* argv[]) {
         "-data", "-preview", "-mapper", "-mapper-camera", "-demo", "--demo",
                  "-playdemo", "-demo-master-server", "-testshape", "-testdif", "-exec", "-e", "-compile", "-c",
         "-init", "-i", "-quit-after-frames", "-output", "-mod", "-preload", "-p",
-        "-previewImg", "-w", "-watermark", "-canvasBg", "-width", "-height", nullptr
+        "-previewImg", "-w", "-watermark", "-canvasBg", "-width", "-height",
+        "-won", "-won-server", "-won-verifier", "-won-master-sources", "-won-base-port", "-won-bind",
+        "-t2-build", nullptr
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-campos") == 0 || strcmp(argv[i], "-camtarget") == 0) {
@@ -359,6 +367,7 @@ bool Engine::init(int argc, char* argv[]) {
     std::string outputDir = "";
     std::string modPath = "base";
     std::string exeDir = ".";
+    std::map<std::string, std::string> wonCfg, t2Cfg, wonCli, t2Cli;
     std::string initScriptSetting;  // from torch.cfg; empty = no init script
     std::string configPath = "torch.cfg";
     g_configPath = configPath;
@@ -403,6 +412,32 @@ bool Engine::init(int argc, char* argv[]) {
                     Console::instance().setVariable("demoAllowConnect", val.c_str());
                 if (key == "demoAllowWatch")
                     Console::instance().setVariable("demoAllowWatch", val.c_str());
+                // WON emulator (src/won): off | local | remote, and its options.
+                // The targeted Tribes 2 release: build identifier, demo header tag, DSO marker.
+                if (key == "t2Build") t2Cfg["build"] = val;
+                if (key == "t2DemoTag") t2Cfg["demoTag"] = val;
+                if (key == "t2DsoMarker") t2Cfg["dsoMarker"] = val;
+                if (key == "wonMode") wonCfg["mode"] = val;
+                if (key == "wonEndpoint") wonCfg["endpoint"] = val;
+                if (key == "wonVerifier") wonCfg["verifier"] = val;
+                if (key == "wonBind") wonCfg["bind"] = val;
+                if (key == "wonAdvertise") wonCfg["advertise"] = val;
+                if (key == "wonBasePort") wonCfg["basePort"] = val;
+                if (key == "wonCdKeyPolicy") wonCfg["cdKeyPolicy"] = val;
+                if (key == "wonAutoEnroll") wonCfg["autoEnroll"] = val;
+                if (key == "wonRefreshTribesnext") wonCfg["refreshTribesnext"] = val;
+                if (key == "wonAccountCreation") wonCfg["accountCreation"] = val;
+                if (key == "wonCdKeyProduct") wonCfg["cdKeyProduct"] = val;
+                if (key == "wonMotdEditors") wonCfg["motdEditors"] = val;
+                if (key == "wonTribesNext") wonCfg["tribesnext"] = val;
+                // netTrace = 1: log each remote command a connection carries (the TORCH_NET_TRACE switch), to see
+                // where a join stops.
+                if (key == "netTrace" && val != "0" && val != "false") setenv("TORCH_NET_TRACE", "1", 0);
+                if (key == "wonStoreDirs") wonCfg["storeDirs"] = val;
+                if (key == "wonServerTribesNextAuth") wonCfg["serverTribesnextAuth"] = val;
+                if (key == "wonPublicAddress") wonCfg["publicAddress"] = val;
+                if (key == "wonMasterSources") wonCfg["masterSources"] = val;
+                if (key == "wonTribesNextMasterUrl") wonCfg["tribesnextMasterUrl"] = val;
                 // New rendering configuration options
                 if (key == "terrainLightmapResolution") {
                     Console::instance().setVariable("terrainLightmapResolution", val.c_str());
@@ -445,6 +480,7 @@ bool Engine::init(int argc, char* argv[]) {
 
     // Parse args
     bool noLogin = false;
+    bool frameTimingRequested = false;
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "-data") == 0) && i + 1 < argc) dataDir = argv[i + 1];
         if ((strcmp(argv[i], "-width") == 0) && i + 1 < argc)
@@ -465,7 +501,19 @@ bool Engine::init(int argc, char* argv[]) {
         }
         if (strcmp(argv[i], "-demo-master-server") == 0 && i + 1 < argc)
             Console::instance().setVariable("demoMasterServer", argv[i + 1]);
+        // Emulator and targeted release; these win over the environment and torch.cfg.
+        if (i + 1 < argc) {
+            const char* v = argv[i + 1];
+            if (strcmp(argv[i], "-won") == 0) wonCli["mode"] = v;
+            else if (strcmp(argv[i], "-won-server") == 0) { wonCli["mode"] = "remote"; wonCli["endpoint"] = v; }
+            else if (strcmp(argv[i], "-won-verifier") == 0) wonCli["verifier"] = v;
+            else if (strcmp(argv[i], "-won-master-sources") == 0) wonCli["masterSources"] = v;
+            else if (strcmp(argv[i], "-won-base-port") == 0) wonCli["basePort"] = v;
+            else if (strcmp(argv[i], "-won-bind") == 0) wonCli["bind"] = v;
+            else if (strcmp(argv[i], "-t2-build") == 0) t2Cli["build"] = v;
+        }
         if (strcmp(argv[i], "-nologin") == 0) noLogin = true;
+        if (strcmp(argv[i], "-frametiming") == 0) frameTimingRequested = true;
         if (strcmp(argv[i], "-debug") == 0) Console::instance().setLogLevel(LogLevel::Debug);
         if (strcmp(argv[i], "-preview") == 0 && i + 1 < argc) previewMap = argv[i + 1];
         if (strcmp(argv[i], "-mapper") == 0 && i + 1 < argc) { mapperMap = argv[i + 1]; mapperMode = true; noLogin = true; }
@@ -576,6 +624,141 @@ bool Engine::init(int argc, char* argv[]) {
         Console::instance().setLogFile((outputDir + "/console.log").c_str());
         Console::instance().setVariable("$ConsoleLogPath", (outputDir + "/console.log").c_str());
     }
+    // Targeted Tribes 2 release (core/t2_version.h): t2Build picks a preset (25034, 24834) or a custom
+    // build identifier; t2DemoTag / t2DsoMarker then override the preset's tags. Numbers take 0x hex.
+    {
+        auto pick = [&](const char* key, const char* env) {
+            if (auto c = t2Cli.find(key); c != t2Cli.end()) return c->second;
+            const char* e = getenv(env);
+            if (e && *e) return std::string(e);
+            auto it = t2Cfg.find(key);
+            return it == t2Cfg.end() ? std::string() : it->second;
+        };
+        auto number = [](const std::string& s, uint32_t& out) {
+            char* end = nullptr;
+            unsigned long v = strtoul(s.c_str(), &end, 0);
+            if (s.empty() || *end) return false;
+            out = (uint32_t)v;
+            return true;
+        };
+        uint32_t v = 0;
+        const std::string build = pick("build", "TORCH_T2_BUILD");
+        if (!build.empty()) {
+            if (number(build, v)) T2Version::selectBuild(v);
+            else Console::instance().printf(LogLevel::Warn, "t2Build '%s' is not a number", build.c_str());
+        }
+        const std::string tag = pick("demoTag", "TORCH_T2_DEMO_TAG");
+        if (!tag.empty() && number(tag, v)) T2Version::state().demoTag = v;
+        const std::string marker = pick("dsoMarker", "TORCH_T2_DSO_MARKER");
+        if (!marker.empty() && number(marker, v)) T2Version::state().dsoMarker = v;
+        Console::instance().printf(LogLevel::Info, "Targeting Tribes 2 build %u (demo tag 0x%08X, DSO marker 0x%x)",
+                                   (unsigned)T2Version::build(), (unsigned)T2Version::demoTag(),
+                                   (unsigned)T2Version::dsoMarker());
+    }
+    // WON emulator: cfg keys, overridden by TORCH_WON_* environment variables.
+    {
+        auto pick = [&](const char* key, const char* env) {
+            if (auto c = wonCli.find(key); c != wonCli.end()) return c->second;
+            const char* e = getenv(env);
+            if (e && *e) return std::string(e);
+            auto it = wonCfg.find(key);
+            return it == wonCfg.end() ? std::string() : it->second;
+        };
+        // The defaults are written to torch.cfg the first time, so they stay on (the TribesNext .store
+        // and online play need them) and show up there to edit.
+        if (!g_configPath.empty()) {
+            for (const auto& [cfgKey, key, value] : {std::tuple<const char*, const char*, const char*>{"wonMode", "mode", "local"},
+                                                     {"wonRefreshTribesnext", "refreshTribesnext", "1"},
+                                                     {"wonAccountCreation", "accountCreation", "0"},
+                                                     {"wonMasterSources", "masterSources", "tribesnext,lan"}})
+                if (!wonCfg.count(key)) {
+                    persistConfigValue(g_configPath, cfgKey, value);
+                    wonCfg[key] = value;
+                }
+        }
+        won::WonSettings ws;
+        const std::string mode = pick("mode", "TORCH_WON_MODE");
+        // On by default: a local emulator, unless torch.cfg, the environment or -won says otherwise.
+        ws.mode = mode == "remote" ? won::WonSettings::Mode::Remote
+                : mode == "off" ? won::WonSettings::Mode::Off : won::WonSettings::Mode::Local;
+        if (ws.mode != won::WonSettings::Mode::Off) {
+            ws.stateDir = outputDir + "/won";
+            const std::string endpoint = pick("endpoint", "TORCH_WON_ENDPOINT");
+            if (!endpoint.empty()) {
+                size_t colon = endpoint.rfind(':');
+                ws.directoryHost = colon == std::string::npos ? endpoint : endpoint.substr(0, colon);
+                if (colon != std::string::npos) ws.directoryPort = atoi(endpoint.c_str() + colon + 1);
+            }
+            ws.verifierPath = pick("verifier", "TORCH_WON_VERIFIER");
+            const std::string bind = pick("bind", "TORCH_WON_BIND");
+            if (!bind.empty()) ws.bind = ws.advertise = bind;
+            const std::string adv = pick("advertise", "TORCH_WON_ADVERTISE");
+            if (!adv.empty()) ws.advertise = adv;
+            const std::string bp = pick("basePort", "TORCH_WON_BASE_PORT");
+            if (!bp.empty()) ws.basePort = atoi(bp.c_str());
+            ws.cdKeyPolicy = won::parseCdKeyPolicy(pick("cdKeyPolicy", "TORCH_WON_CDKEY_POLICY"));
+            const std::string ms = pick("masterSources", "TORCH_WON_MASTER_SOURCES");
+            if (!ms.empty()) ws.masterSources = ms;
+            const std::string tnUrl = pick("tribesnextMasterUrl", "TORCH_WON_TRIBESNEXT_MASTER_URL");
+            if (!tnUrl.empty()) ws.tribesnextMasterUrl = tnUrl;
+            const std::string product = pick("cdKeyProduct", "TORCH_WON_CDKEY_PRODUCT");
+            if (!product.empty()) ws.cdKeyProduct = product;
+            const std::string editors = pick("motdEditors", "TORCH_WON_MOTD_EDITORS");
+            for (size_t p = 0; p <= editors.size() && !editors.empty();) {
+                size_t c = editors.find(',', p);
+                std::string name = editors.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+                while (!name.empty() && name.back() == ' ') name.pop_back();
+                if (!name.empty()) ws.motdEditors.push_back(name);
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            const std::string tn = pick("tribesnext", "TORCH_WON_TRIBESNEXT");
+            if (!tn.empty()) ws.tribesnext = tn != "0" && tn != "false";
+            ws.publicAddress = pick("publicAddress", "TORCH_WON_PUBLIC_ADDRESS");
+            // TribesNext keeps public.store / private.store in the game's mod folder.
+            ws.storeDirs.push_back(outputDir + "/" + modPath);
+            // More folders holding public.store / private.store (a retail install's base folder, say),
+            // comma separated; the first folder above is where a fetched account key is saved.
+            {
+                const std::string extra = pick("storeDirs", "TORCH_WON_STORE_DIRS");
+                for (size_t p = 0; p <= extra.size() && !extra.empty();) {
+                    size_t c = extra.find(',', p);
+                    std::string dir = extra.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                    while (!dir.empty() && dir.front() == ' ') dir.erase(dir.begin());
+                    while (!dir.empty() && dir.back() == ' ') dir.pop_back();
+                    if (!dir.empty()) ws.storeDirs.push_back(dir);
+                    if (c == std::string::npos) break;
+                    p = c + 1;
+                }
+            }
+            if (std::filesystem::is_directory(std::filesystem::path(dataDir) / modPath))
+                ws.storeDirs.push_back((std::filesystem::path(dataDir) / modPath).string());
+            const std::string enroll = pick("autoEnroll", "TORCH_WON_AUTOENROLL");
+            if (!enroll.empty()) ws.autoEnroll = enroll != "0" && enroll != "false";
+            const std::string refresh = pick("refreshTribesnext", "TORCH_WON_REFRESH_TRIBESNEXT");
+            if (!refresh.empty()) ws.refreshTribesnext = refresh != "0" && refresh != "false";
+            const std::string serverAuth = pick("serverTribesnextAuth", "TORCH_WON_SERVER_TRIBESNEXT_AUTH");
+            if (!serverAuth.empty()) ws.tribesnextServerAuth = serverAuth != "0" && serverAuth != "false";
+            const std::string create = pick("accountCreation", "TORCH_WON_ACCOUNT_CREATION");
+            if (!create.empty()) ws.accountCreation = create != "0" && create != "false";
+            std::string err;
+            const char* modeName = ws.mode == won::WonSettings::Mode::Remote ? "remote" : "local";
+            if (won::WonRuntime::instance().configure(ws, &err)) {
+                Console::instance().printf(LogLevel::Info, "WON: %s mode, directory %s:%d", modeName,
+                                           won::WonRuntime::instance().settings().directoryHost.c_str(),
+                                           won::WonRuntime::instance().settings().directoryPort);
+                if (!won::WonRuntime::instance().note().empty())
+                    Console::instance().printf(LogLevel::Info, "WON: %s", won::WonRuntime::instance().note().c_str());
+            } else {
+                Console::instance().printf(LogLevel::Error, "WON: %s mode unavailable: %s", modeName, err.c_str());
+            }
+        }
+    }
+    if (frameTimingRequested || getenv("TORCH_FRAMETIMING")) {
+        FrameTelemetry::get().enable(outputDir + "/frametimes.csv");
+        Console::instance().printf(LogLevel::Info, "Frame timing on: %s/frametimes.csv", outputDir.c_str());
+    }
 
     // Store command-line args for passthrough to init scripts (exclude engine-only flags)
     {
@@ -597,6 +780,8 @@ bool Engine::init(int argc, char* argv[]) {
                 "-testdif", "-preload", "-p", "-previewImg", "-w", "-watermark", "-canvasBg",
                  "-exec", "-e", "-compile", "-c", "-init", "-i", "-quit-after-frames", "-output", "-mod",
                  "-demo-master-server",
+                "-won", "-won-server", "-won-verifier", "-won-master-sources", "-won-base-port", "-won-bind",
+                "-t2-build",
                 "-width", "-height",
                 nullptr
             };
@@ -638,6 +823,7 @@ bool Engine::init(int argc, char* argv[]) {
     pconfig.height = Console::instance().getIntVariable("videoHeight", 1080);
 #ifndef TORCH_DEDICATED
     if (!plat->init(pconfig)) { releaseLock(); return false; }
+    plat->onToggleFullscreen = [] { Console::instance().execute("toggleFullscreen();"); };
 #endif
 
     // File System - only the configured stock Tribes 2 installation is a
@@ -778,6 +964,26 @@ bool Engine::init(int argc, char* argv[]) {
         }
     }
 
+    // Map packs and other add-on archives dropped in the output directory's
+    // mod folder (<output>/<mod>/*.vl2, where export() already writes) mount
+    // last, as a mod folder would. This is how a pack the data source lacks
+    // (a zip cannot be extended) supplies its terrain, e.g. TWL_Damnation.
+    if (!outputDir.empty()) {
+        const std::string addOnRoot = (std::filesystem::path(outputDir) / modPath).string();
+        for (const std::string& archive : scanArchives(addOnRoot)) {
+            std::string extension = std::filesystem::path(archive).extension().string();
+            for (char& c : extension) c = (char)std::tolower((unsigned char)c);
+            if (extension != ".vl2") continue;
+            auto* vl2 = new Vl2Archive;
+            if (vl2->open(archive.c_str())) {
+                fs.addArchive(vl2);
+                Console::instance().printf(LogLevel::Info, "Mounted add-on VL2: %s", archive.c_str());
+            } else {
+                delete vl2;
+            }
+        }
+    }
+
     if (!testDifPath.empty()) {
         std::string sourceName = testDifPath;
         std::vector<uint8_t> data = fs.read(testDifPath.c_str());
@@ -827,11 +1033,37 @@ bool Engine::init(int argc, char* argv[]) {
     ren->config().width = plat->drawableWidth();
     ren->config().height = plat->drawableHeight();
     plat->setResizeCallback([this](int w, int h) { ren->onResize(w, h); });
+    plat->onDevPanelDraw = [this](int32_t w, int32_t h, int32_t pw, int32_t ph) {
+        devPanel.draw(*ren, *plat, w, h, pw, ph);
+    };
+    plat->onFrameComposed = [this] { ren->flushQueuedScreenshots(); };
+    {
+        DevPanel::Hooks hooks;
+        hooks.cmdArgs = &cmdArgs;
+        hooks.showMinimap = &showMinimap;
+        hooks.launchScript = [this](const std::string& path) {
+            if (path.empty() || !scr->ts()) return;
+            auto data = Engine::instance().fs().read(path.c_str());
+            if (data.empty()) {
+                Console::instance().printf(LogLevel::Warn, "Script not found: %s", path.c_str());
+                return;
+            }
+            Console::instance().printf(LogLevel::Info, "Launching script: %s (%zu bytes)", path.c_str(), data.size());
+            scr->ts()->execute(std::string((const char*)data.data(), data.size()), path);
+            if (gui) gui->refresh();
+            persistConfigValue(g_configPath, "initScript", path);
+        };
+        hooks.saveConfig = [](const std::string& key, const std::string& value) {
+            if (!g_configPath.empty()) persistConfigValue(g_configPath, key, value);
+        };
+        hooks.copyText = [this](const std::string& text) { plat->setClipboardText(text); };
+        devPanel.setHooks(std::move(hooks));
+    }
 
     // Load GFT fonts from data directory
     Font* lucidaFont = nullptr;
     {
-        auto fontFiles = {"fonts/Arial_12.gft", "fonts/Arial_13.gft", "fonts/Arial_14.gft",
+        std::vector<std::string> fontFiles = {"fonts/Arial_12.gft", "fonts/Arial_13.gft", "fonts/Arial_14.gft",
                           "fonts/Arial_16.gft", "fonts/Arial_18.gft", "fonts/Arial_20.gft",
                           "fonts/Arial Bold_10.gft", "fonts/Arial Bold_12.gft", "fonts/Arial Bold_13.gft",
                           "fonts/Arial Bold_14.gft", "fonts/Arial Bold_16.gft", "fonts/Arial Bold_18.gft",
@@ -849,7 +1081,20 @@ bool Engine::init(int argc, char* argv[]) {
                           "fonts/Univers Condensed_22.gft", "fonts/Univers condensed_28.gft", "fonts/Univers condensed_30.gft",
                           "fonts/Univers Condensed Bold_20.gft", "fonts/Univers italic_16.gft",
                           "fonts/times_24.gft", "fonts/times_36.gft"};
-        for (const char* f : fontFiles) {
+        // Retail ships more sizes than any hardcoded list (Sui Generis 20/22,
+        // Verdana Bold/Italic 12/16 ...): load every stock .gft, skipping
+        // names already listed (file names differ only in case).
+        {
+            auto lower = [](std::string v) { for (char& c : v) c = (char)tolower((unsigned char)c); return v; };
+            std::set<std::string> seen;
+            for (auto& f : fontFiles) seen.insert(lower(f));
+            std::vector<std::string> listed;
+            fs.listFiles("fonts/*.gft", listed);
+            for (auto& f : listed)
+                if (seen.insert(lower(f)).second) fontFiles.push_back(f);
+        }
+        for (const std::string& fontFile : fontFiles) {
+            const char* f = fontFile.c_str();
             auto fdata = fs.read(f);
             if (fdata.empty()) continue;
             auto* ft = new Font;
@@ -1189,6 +1434,48 @@ bool Engine::init(int argc, char* argv[]) {
         }
     });
 
+    con->addCommand("testkey", [](int32_t argc, const char* const* argv) {
+        if (argc < 2) return;
+        const int sc = GuiRenderer::keyNameToScancode(argv[1]);
+        if (sc >= 0 && sc < 512) Engine::instance().testKeyTaps.push_back(sc);
+    }, "testkey <name>: tap a key as if pressed (for scripted tests)");
+
+    con->addCommand("devpanel", [](int32_t argc, const char* const* argv) {
+        auto& engine = Engine::instance();
+        const std::string action = argc > 1 ? argv[1] : "toggle";
+        const bool want = action == "on" ? true : action == "off" ? false : !engine.overlayActive();
+        if (want != engine.overlayActive()) engine.toggleOverlay();
+        if (argc > 3) engine.devPanel.setTabs(atoi(argv[2]), atoi(argv[3]));
+    }, "devpanel [on|off|toggle] [rightTab bottomTab]: show or hide the developer panel (Pause)");
+
+    con->addCommand("frametiming", [](int32_t argc, const char* const* argv) {
+        auto& telemetry = FrameTelemetry::get();
+        const std::string action = argc > 1 ? argv[1] : "report";
+        if (action == "on") {
+            const std::string outputDir = Console::instance().getStringVariable("outputDir", "");
+            const std::string name = argc > 2 ? argv[2] : "frametimes.csv";
+            std::string path;
+            if (!TorchPath::safeOutputPath(outputDir.c_str(), name.c_str(), path)) {
+                Console::instance().printf(LogLevel::Error, "Unsafe frametiming path: %s", name.c_str());
+                return;
+            }
+            telemetry.enable(path);
+            Console::instance().printf(LogLevel::Info, "Frame timing on: %s", path.c_str());
+        } else if (action == "off") {
+            telemetry.disable();
+        } else {
+            std::string text = telemetry.summary();
+            for (size_t start = 0; start < text.size();) {
+                size_t end = text.find('\n', start);
+                if (end == std::string::npos) end = text.size();
+                Console::instance().printf(LogLevel::Info, "%s", text.substr(start, end - start).c_str());
+                start = end + 1;
+            }
+            if (telemetry.writeCsv(telemetry.path()))
+                Console::instance().printf(LogLevel::Info, "Frame timing written: %s", telemetry.path().c_str());
+        }
+    }, "frametiming [on [file]|off|report] - per-frame pacing telemetry (CSV + percentile summary)");
+
     con->addCommand("screenshot", [this](int32_t argc, const char* const* argv) {
         const char* requested = argc > 1 ? argv[1] : "screenshot.png";
         const std::string outputDir = Console::instance().getStringVariable("outputDir", "");
@@ -1208,9 +1495,10 @@ bool Engine::init(int argc, char* argv[]) {
         std::function<void(GuiControl*)> walk = [&](GuiControl* c) {
             if (!c) return;
             if (c->className == "ShellLaunchMenu" || c->name.find("Launch") != std::string::npos)
-                Console::instance().printf(LogLevel::Info, "[LM] %s [%s] kids=%d items=%d open=%d vis=%d",
+                Console::instance().printf(LogLevel::Info, "[LM] %s [%s] kids=%d items=%d open=%d vis=%d pos=%g,%g ext=%g,%g",
                     c->name.c_str(), c->className.c_str(), (int)c->children.size(),
-                    (int)c->menuItems.size(), c->menuOpen, (int)c->visible);
+                    (int)c->menuItems.size(), c->menuOpen, (int)c->visible,
+                    c->posX, c->posY, c->extentX, c->extentY);
             for (auto* ch : c->children) walk(ch);
         };
         for (auto* d : gui->dialogStackForDebug()) walk(d);
@@ -1221,9 +1509,29 @@ bool Engine::init(int argc, char* argv[]) {
         // Accept "x,y" (scheduler-safe) or separate args
         std::string a = argv[1];
         int x = 0, y = 0;
+        if (!a.empty() && !isdigit((unsigned char)a[0])) {
+            // control name: click its absolute center (screen layout independent)
+            GuiControl* found = nullptr;
+            std::function<void(GuiControl*)> walk = [&](GuiControl* c) {
+                if (!c || found) return;
+                if (c->name == a) { found = c; return; }
+                for (auto* ch : c->children) walk(ch);
+            };
+            for (auto* d : gui->dialogStackForDebug()) walk(d);
+            if (!found && gui->getCanvas()) walk(gui->getCanvas());
+            if (!found) { Console::instance().printf(LogLevel::Info, "testclickXY: no control %s", a.c_str()); return; }
+            float ax = found->posX, ay = found->posY;
+            for (auto* p = found->parent; p && p != gui->getCanvas(); p = p->parent) { ax += p->posX; ay += p->posY; }
+            x = (int)(ax + found->extentX * 0.5f); y = (int)(ay + found->extentY * 0.5f);
+            Console::instance().printf(LogLevel::Info, "testclickXY: %s -> %d,%d", a.c_str(), x, y);
+            bool r = gui->handleInput(x, y, true);
+            Console::instance().printf(LogLevel::Info, "testclickXY(%d,%d) -> %d", x, y, (int)r);
+            return;
+        }
         if (argc >= 3) { x = atoi(argv[1]); y = atoi(argv[2]); }
         else { size_t c = a.find(','); if (c != std::string::npos) { x = atoi(a.substr(0,c).c_str()); y = atoi(a.substr(c+1).c_str()); } }
         bool r = gui->handleInput(x, y, true);
+        gui->handleDragRelease();  // a click is a press and its release (header sorts and drags finish there)
         Console::instance().printf(LogLevel::Info, "testclickXY(%d,%d) -> %d argc=%d a1=[%s] a2=[%s]", x, y, (int)r, argc, argc>1?argv[1]:"?", argc>2?argv[2]:"?");
     }, "testclickXY x,y - click at position");
     con->addCommand("testclick", [this](int32_t, const char* const*) {
@@ -1737,12 +2045,12 @@ bool Engine::init(int argc, char* argv[]) {
             usePreviewCam = true;
         }
     } else if (noLogin) {
-        Console::instance().printf(LogLevel::Info, "-nologin: dev panel (F1 overlay, ~ console, Pause debug)");
+        Console::instance().printf(LogLevel::Info, "-nologin: dev panel (Pause), ~ console");
         // Do not fabricate a warrior or dismiss stock dialogs here. The
         // original scripts own profile creation and shell transitions.
 #ifndef TORCH_DEDICATED
         plat->processEvents();
-        // In mapper mode, skip the dev panel render — we render the 3D world only
+        // In mapper mode, skip the shell render — we render the 3D world only
         if (!mapperMode) {
             ren->beginFrame({0.15f, 0.15f, 0.2f, 1.0f});
             if (gui) gui->render();
@@ -1850,6 +2158,7 @@ void Engine::runDedicated() {
         }
         clearerr(stdin);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        FrameTelemetry::get().frameEnd(Timer::now(), 0.0);
     }
     if (stdinFlags >= 0) fcntl(STDIN_FILENO, F_SETFL, stdinFlags);
     running = false;
@@ -1994,6 +2303,7 @@ void Engine::run() {
     fprintf(stderr, "TORCH-RUN-START\n");
     double lastTime = Timer::now();
     double fpsTimer = 0;
+    int devFps = 0;
     int frameCount = 0;
 
     bool loopFrameRan = false;
@@ -2017,7 +2327,18 @@ void Engine::run() {
         // which swap and continue early, update $FPS::Real too.
         frameCount++;
         fpsTimer += dt;
+        static float worstFrame = 0;
+        worstFrame = std::max(worstFrame, dt);
         if (fpsTimer >= 1.0f) {
+            if (g && (g->isLiveClient() || g->isDemoPlaying()) && getenv("TORCH_NET_TRACE")) {
+                // The trace carries the per-stage cost too (the telemetry samples behind it).
+                if (!FrameTelemetry::get().enabled())
+                    FrameTelemetry::get().enable(std::string(Console::instance().getStringVariable("outputDir", "")) + "/frametimes.csv");
+                Console::instance().printf(LogLevel::Info, "NET frames: %d fps, worst frame %.1f ms; %s", frameCount,
+                                           worstFrame * 1000.0f, FrameTelemetry::get().takeWindow().c_str());
+                Console::instance().printf(LogLevel::Info, "NET %s", g->ghostSummary().c_str());
+            }
+            worstFrame = 0;
             Console::instance().setVariable("$FPS::Real", std::to_string(frameCount).c_str());
             Console::instance().setVariable("$OpenGL::triCount3",
                                              std::to_string(ren->stats.triangles).c_str());
@@ -2029,9 +2350,10 @@ void Engine::run() {
                          g->getLiveMissionName().empty() ? "Connecting" : g->getLiveMissionName().c_str(),
                          frameCount);
             else
-                snprintf(title, sizeof(title), "Torch - %d FPS tab=%d", frameCount, g_debugTab);
+                snprintf(title, sizeof(title), "Torch - %d FPS", frameCount);
             plat->setTitle(title);
             //Console::instance().printf(LogLevel::Debug, "Heartbeat: %d FPS, dialogs=%zu", frameCount, gui ? gui->dialogCount() : 0);
+            devFps = frameCount;
             frameCount = 0;
             fpsTimer = 0;
         }
@@ -2040,8 +2362,18 @@ void Engine::run() {
         if (dt > 0.1f) dt = 0.1f;
 
         // Process events
+        const double telEventsStart = Timer::now();
         if (!plat->processEvents()) break;
+        FrameTelemetry::get().stage(FrameTelemetry::Events, (Timer::now() - telEventsStart) * 1000.0);
         if (aud) aud->updateStreams();
+        for (int sc : testKeyReleases) plat->input().keysDown[sc] = false;
+        testKeyReleases.clear();
+        for (int sc : testKeyTaps) {
+            plat->input().keysDown[sc] = true;
+            plat->input().keyPressQueue.push_back(sc);
+            testKeyReleases.push_back(sc);
+        }
+        testKeyTaps.clear();
         if (plat->input().focusLost) {
             g->resetInputState();
             // SDL may omit button-up events when focus changes. Release GUI
@@ -2049,12 +2381,30 @@ void Engine::run() {
             if (gui) gui->handleDragRelease();
         }
 
-        // Pause key toggles TORCH overlay
+        // Pause key toggles the developer panel
         {
             static bool prevPause = false;
             bool pauseDown = plat->input().keysDown[SCANCODE_PAUSE];
             if (pauseDown && !prevPause) toggleOverlay();
             prevPause = pauseDown;
+        }
+        {
+            DevPanel::Stats st;
+            st.fps = devFps;
+            st.frameMs = dt * 1000.0f;
+            st.guiDialogs = gui ? gui->dialogCount() : 0;
+            st.gameState = (int)g->state();
+            st.demoPlaying = g->isDemoPlaying();
+            st.demoBlocksDone = g->getDemoBlocksDone();
+            st.demoBlocksTotal = g->getDemoBlocksTotal();
+            if (const auto* parser = g->getDemoParser()) {
+                st.mission = parser->currentMission();
+                char pv[64];
+                snprintf(pv, sizeof(pv), "0x%08X", (unsigned)parser->getHeader().protocolVersion);
+                st.protocol = pv;
+            }
+            devPanel.setStats(st);
+            devPanel.update(*plat);
         }
 
         // M key toggles minimap
@@ -2295,6 +2645,22 @@ void Engine::run() {
         }
 
         // Update subsystems
+        // The stock video init applies setVerticalSync(!$pref::Video::disableVerticalSync), and the
+        // Options dialog changes it while running (clientDefaults: vsync off). Follow the pref.
+        if (scr && scr->ts()) {
+            static int appliedVSync = -1;
+            const VMValue pref = scr->ts()->getGlobal("$pref::Video::disableVerticalSync");
+            if (!pref.toString().empty()) {
+                const bool wantVSync = !pref.toBool();
+                if ((int)wantVSync != appliedVSync) {
+                    appliedVSync = wantVSync;
+                    ren->config().vsync = wantVSync;
+                    plat->setVSync(wantVSync);
+                    Console::instance().printf(LogLevel::Info, "Vertical sync %s", wantVSync ? "on" : "off");
+                }
+            }
+        }
+        const double telNetStart = Timer::now();
         net->update();
         // Update active game connection (receive packets, handle timeouts)
         if (g && g->activeConnection()) g->activeConnection()->update();
@@ -2310,12 +2676,14 @@ void Engine::run() {
         serverNetProcess(now);
         if (g) g->tickLiveClient((float)dt);
         clientNetProcess(now);
+        FrameTelemetry::get().stage(FrameTelemetry::Net, (Timer::now() - telNetStart) * 1000.0);
 
         // Process GUI events
         if (gui) gui->update(dt);
 
-        // GUI mouse input
-        if (gui && gui->getCanvas()) {
+        // GUI mouse input. Not while the mouse is captured for look: SDL keeps a virtual
+        // pointer moving, and hit-testing it against hidden controls fires hover sounds.
+        if (gui && gui->getCanvas() && !plat->isRelativeMouse()) {
             int mx = 0, my = 0;
             gui->mapMouse(plat->input().mouseX, plat->input().mouseY, mx, my);
             // Hover detection: set hovered state on control under mouse
@@ -2384,6 +2752,10 @@ void Engine::run() {
             if (secondaryPressed && !prevSecondaryPressed) {
                 if (gui->handleSecondaryInput(mx, my))
                     plat->input().consumedMouse[3] = true;
+            } else if (secondaryPressed && !pressed) {
+                gui->handleDrag(mx, my); // right-drag zooms the GuiPlayerView
+            } else if (!secondaryPressed && prevSecondaryPressed && !pressed) {
+                gui->handleDragRelease();
             }
             prevPressed = pressed;
             prevSecondaryPressed = secondaryPressed;
@@ -2402,7 +2774,7 @@ void Engine::run() {
                     int mx = 0, my = 0;
                     gui->mapMouse(plat->input().mouseX, plat->input().mouseY, mx, my);
                     if (gui->handleScroll(mx, my, wheel)) {
-                        // Consume the wheel so the dev panel console does not also scroll
+                        // Consume the wheel so nothing else also scrolls
                         plat->input().mouseWheel = 0;
                     }
                 }
@@ -2414,6 +2786,86 @@ void Engine::run() {
             g->state() == Game::MenuScreen, g->isLiveClient(), g->isDemoPlaying());
         if (liveShell) g->update(dt);
         bool isPlaying = (g->state() != Game::MenuScreen || g->isTestShapeLoaded() || g->isShapeViewerActive());
+        // Shell screens (credits...) push their own ActionMaps; the play loop
+        // below only dispatches them in play, so run the pushed maps here.
+        if (!isPlaying && scr && scr->ts()) {
+            auto* ts = scr->ts();
+            const auto bindings = actionBindingStore();
+            std::set<std::string> pushedMaps;
+            for (const auto& [binding, action] : bindings) {
+                const std::string& mapName = std::get<0>(binding);
+                if (mapName == "GlobalActionMap" || pushedMaps.count(mapName)) continue;
+                if (auto* map = ScriptEngine::instance().findObject(mapName.c_str()))
+                    if (map->internals["__pushed"].toBool()) pushedMaps.insert(mapName);
+            }
+            if (!pushedMaps.empty()) {
+                static std::map<std::tuple<std::string, int, std::string>, bool> previousShellBindings;
+                const auto& keys = plat->input().keysDown;
+                const std::vector<int> pressed = plat->input().keyPressQueue;
+                std::set<int> taken;
+                auto isDown = [&](int scancode) {
+                    return keys[scancode] || std::find(pressed.begin(), pressed.end(), scancode) != pressed.end();
+                };
+                for (const auto& [binding, action] : bindings) {
+                    const auto& [mapName, device, keyName] = binding;
+                    if (!pushedMaps.count(mapName) || (device != 0 && device != 1)) continue;
+                    if (strcasecmp(keyName.c_str(), "anykey") == 0) continue;
+                    const uint8_t required = bindingModifierMask(keyName);
+                    const uint8_t active =
+                        ((keys[SCANCODE_LSHIFT] || keys[SCANCODE_RSHIFT]) ? modifierShift : 0) |
+                        ((keys[SCANCODE_LCTRL] || keys[SCANCODE_RCTRL]) ? modifierCtrl : 0) |
+                        ((keys[SCANCODE_LALT] || keys[SCANCODE_RALT]) ? modifierAlt : 0);
+                    std::string key = keyName;
+                    const auto space = key.rfind(' ');
+                    if (space != std::string::npos) key = key.substr(space + 1);
+                    int scancode = -1;
+                    bool down = false;
+                    if (device == 0) {
+                        scancode = GuiRenderer::keyNameToScancode(key);
+                        if (scancode < 0 || scancode >= 512) continue;
+                        down = modifiedBindingDown(isDown(scancode), required, active);
+                    } else {
+                        if (key.rfind("button", 0) != 0) continue;
+                        const int button = atoi(key.c_str() + 6);
+                        const int platformButton = button == 0 ? 1 : button == 1 ? 3 : button;
+                        if (platformButton < 0 || platformButton >= 8) continue;
+                        down = modifiedBindingDown(plat->input().mouseButtons[platformButton], required, active);
+                    }
+                    const auto id = std::make_tuple(mapName, device, keyName);
+                    const bool previous = previousShellBindings[id];
+                    if (down == previous) continue;
+                    previousShellBindings[id] = down;
+                    const std::string& command = action.isCmd ? (down ? action.cmdOn : action.cmdOff) : action.cmdOn;
+                    if (command.empty()) continue;
+                    if (down && device == 0) taken.insert(scancode);
+                    if (action.isCmd) ts->execute(command);
+                    else if (ts->hasFunction(command)) ts->callFunction(command, {VMValue(down ? 1 : 0)});
+                    if (!ScriptEngine::instance().findObject(mapName.c_str()) ||
+                        !ScriptEngine::instance().findObject(mapName.c_str())->internals["__pushed"].toBool())
+                        break; // the command popped its own map
+                }
+                // "anykey": one press no specific binding took.
+                int anyPressed = -1;
+                for (int scancode : pressed) {
+                    if (scancode == SCANCODE_LSHIFT || scancode == SCANCODE_RSHIFT || scancode == SCANCODE_LCTRL ||
+                        scancode == SCANCODE_RCTRL || scancode == SCANCODE_LALT || scancode == SCANCODE_RALT) continue;
+                    if (taken.count(scancode)) continue;
+                    anyPressed = scancode;
+                    break;
+                }
+                if (anyPressed >= 0) {
+                    for (const auto& [binding, action] : bindings) {
+                        const auto& [mapName, device, keyName] = binding;
+                        if (device != 0 || strcasecmp(keyName.c_str(), "anykey") != 0 || !pushedMaps.count(mapName) ||
+                            action.cmdOn.empty()) continue;
+                        auto* map = ScriptEngine::instance().findObject(mapName.c_str());
+                        if (!map || !map->internals["__pushed"].toBool()) continue;
+                        if (action.isCmd) ts->execute(action.cmdOn);
+                        else if (ts->hasFunction(action.cmdOn)) ts->callFunction(action.cmdOn, {VMValue(1)});
+                    }
+                }
+            }
+        }
         if (isPlaying) {
             if (!gui->isDialogActive("ConsoleDlg") && !g->isGamePaused()) {
                 static bool previousTargetFinderKey = false;
@@ -2441,6 +2893,46 @@ void Engine::run() {
                     // unbinds the demo keys from inside the escape binding), so
                     // walk a copy of the bindings.
                     const auto bindingsSnapshot = actionBindingStore();
+                    // ActionMap "anykey" bindings (the voice menu's cancel) fire for a
+                    // key press no specific binding of an already-active map took.
+                    std::set<std::string> mapsActiveAtStart;
+                    std::set<int> keysTakenByBindings;
+                    for (const auto& [binding, action] : bindingsSnapshot) {
+                        const std::string& mapName = std::get<0>(binding);
+                        if (mapName == "GlobalActionMap") { mapsActiveAtStart.insert(mapName); continue; }
+                        if (tsInput->getGlobal("$globalActionMapOnly").toBool()) continue;
+                        if (auto* map = ScriptEngine::instance().findObject(mapName.c_str()))
+                            if (map->internals["__pushed"].toBool()) mapsActiveAtStart.insert(mapName);
+                    }
+                    // Which pushed map takes each key (see action_map_owner.h).
+                    std::vector<ActionMapKeys> pushedMapKeys;
+                    {
+                        std::map<std::string, ActionMapKeys> byMap;
+                        for (const auto& [binding, action] : bindingsSnapshot) {
+                            const auto& [mapName, device, keyName] = binding;
+                            if (device != 0 || mapName == "GlobalActionMap" || !mapsActiveAtStart.count(mapName)) continue;
+                            ActionMapKeys& entry = byMap[mapName];
+                            if (entry.name.empty()) {
+                                entry.name = mapName;
+                                if (auto* map = ScriptEngine::instance().findObject(mapName.c_str()))
+                                    entry.pushSeq = map->internals["__pushSeq"].toInt();
+                            }
+                            if (strcasecmp(keyName.c_str(), "anykey") == 0) { entry.anyKey = true; continue; }
+                            std::string key = keyName;
+                            const auto space = key.rfind(' ');
+                            if (space != std::string::npos) key = key.substr(space + 1);
+                            const int sc = GuiRenderer::keyNameToScancode(key);
+                            if (sc >= 0 && sc < 512) entry.scancodes.insert(sc);
+                        }
+                        for (auto& [name, entry] : byMap) pushedMapKeys.push_back(std::move(entry));
+                    }
+                    // A tap shorter than a frame is down and up within one event poll;
+                    // keyPressQueue still has it, so a binding sees the press.
+                    const auto& pressedThisFrame = plat->input().keyPressQueue;
+                    auto keyIsDown = [&](int scancode) {
+                        return keys[scancode] ||
+                               std::find(pressedThisFrame.begin(), pressedThisFrame.end(), scancode) != pressedThisFrame.end();
+                    };
                     for (const auto& [binding, action] : bindingsSnapshot) {
                         const auto& [mapName, device, keyName] = binding;
                         // ActionMap stack: the global map always, others while
@@ -2522,7 +3014,7 @@ void Engine::run() {
                                 if (space != std::string::npos) key = key.substr(space + 1);
                                 inputIndex = GuiRenderer::keyNameToScancode(key);
                                 if (inputIndex < 0 || inputIndex >= 512) continue;
-                                down = modifiedBindingDown(keys[inputIndex], requiredModifiers,
+                                down = modifiedBindingDown(keyIsDown(inputIndex), requiredModifiers,
                                                            activeModifiers);
                             } else if (device == 1) {
                                 std::string key = keyName;
@@ -2545,10 +3037,16 @@ void Engine::run() {
                         const bool previous = previousActionBindings[bindingId];
                         if (down == previous) continue;
                         previousActionBindings[bindingId] = down;
+                        // A map nearer the top of the stack took this key.
+                        if (device == 0 && inputIndex >= 0 && mapName != "GlobalActionMap") {
+                            const std::string owner = actionMapKeyOwner(pushedMapKeys, inputIndex);
+                            if (!owner.empty() && owner != mapName) continue;
+                        }
                         const std::string& command = action.isCmd
                             ? (down ? action.cmdOn : action.cmdOff)
                             : action.cmdOn;
                         if (command.empty()) continue;
+                        if (down && device == 0 && inputIndex >= 0) keysTakenByBindings.insert(inputIndex);
                         if (command == "nextWeapon" || command == "prevWeapon") {
                             if (down && LiveMovePolicy::shouldMutateLocalWeaponState(
                                     g->isLiveClient())) {
@@ -2575,6 +3073,28 @@ void Engine::run() {
                         // A command that left play (escape: stopDemoPlayback)
                         // ends this frame's game input.
                         if (g->state() == Game::MenuScreen) break;
+                    }
+                    // "anykey": one cancel per frame with an untaken, non-modifier press.
+                    if (g->state() != Game::MenuScreen) {
+                        int anyPressed = -1;
+                        for (int scancode : pressedThisFrame) {
+                            if (scancode == SCANCODE_LSHIFT || scancode == SCANCODE_RSHIFT ||
+                                scancode == SCANCODE_LCTRL || scancode == SCANCODE_RCTRL ||
+                                scancode == SCANCODE_LALT || scancode == SCANCODE_RALT) continue;
+                            if (keysTakenByBindings.count(scancode)) continue;
+                            anyPressed = scancode;
+                            break;
+                        }
+                        if (anyPressed >= 0) {
+                            for (const auto& [binding, action] : bindingsSnapshot) {
+                                const auto& [mapName, device, keyName] = binding;
+                                if (device != 0 || strcasecmp(keyName.c_str(), "anykey") != 0 ||
+                                    !mapsActiveAtStart.count(mapName) || action.cmdOn.empty()) continue;
+                                if (action.isCmd) tsInput->execute(action.cmdOn);
+                                else if (tsInput->hasFunction(action.cmdOn))
+                                    tsInput->callFunction(action.cmdOn, {VMValue(1)});
+                            }
+                        }
                     }
                 }
                 const bool scriptInput = false;
@@ -2664,6 +3184,14 @@ void Engine::run() {
                 g->update(dt);
                 double t1 = Timer::now();
                 g->render(dt);  // 3D render with own beginFrame/endFrame
+                if (FrameTelemetry::get().enabled()) {
+                    auto& telemetry = FrameTelemetry::get();
+                    telemetry.stage(FrameTelemetry::Update, (t1 - t0) * 1000.0);
+                    telemetry.stage(FrameTelemetry::Render, (Timer::now() - t1) * 1000.0);
+                    if (g->isLiveClient())
+                        telemetry.playheadLag((double)(g->getDemoTotalTime() - g->getDemoTime()) * 1000.0);
+                    if (g->isDemoPlaying()) telemetry.view(g->getDemoTime(), g->telemetryViewYaw());
+                }
                 const bool cursorOn = gui && gui->isCursorOn();
                 if (LiveMovePolicy::shouldCaptureMouse(
                         g->state() == Game::Playing, g->targetFinderOpen(), cursorOn)) {
@@ -2716,7 +3244,7 @@ void Engine::run() {
             }
         }
 
-        // Special 3D modes own the full window; the dev panel is disabled there.
+        // Special 3D modes draw their own frame.
         if (g->isTestShapeLoaded() || g->isShapeViewerActive() || mapperStage == 3) {
             // Auto-screenshot on first frame in mapper mode
             static bool mapperScreenshotTaken = false;
@@ -2791,8 +3319,7 @@ void Engine::run() {
             continue;
         }
 
-        // Gameplay owns the 3D frame and PlayGui HUD. Do not draw the legacy
-        // dev panel/menu over it; those controls belong to the shell only.
+        // Gameplay owns the 3D frame and PlayGui HUD.
         if (isPlaying) {
             g->menu().setActive(false);
             if (gui) gui->render();
@@ -2800,7 +3327,7 @@ void Engine::run() {
             continue;
         }
 
-        // ─── Dev panel (always rendered) ───────────────────────────────────
+        // ─── Shell frame ───────────────────────────────────────────────────
         plat->setRelativeMouse(false);
         plat->showMouse(true);
         {
@@ -2824,399 +3351,6 @@ void Engine::run() {
                 r.setProjection(ortho);
                 r.setView(MatrixF{});
                 ren->setViewport(0, 0, w, h);
-            }
-
-            // Poll AI response file
-            {
-                struct stat st;
-                static time_t lastRespCheck = 0;
-                time_t now = time(nullptr);
-                std::string aiRespPath = torchTempDir() + "/torch_ai_response.txt";
-                if (now != lastRespCheck && stat(aiRespPath.c_str(), &st) == 0 && st.st_size > 0) {
-                    std::ifstream rf(aiRespPath);
-                    std::string resp;
-                    if (rf) {
-                        std::getline(rf, resp, '\0'); // read all
-                        if (!resp.empty()) {
-                            Console::instance().printf(LogLevel::Info, "[AI] %s", resp.c_str());
-                        }
-                    }
-                    rf.close();
-                    // Remove response file after reading
-                    std::ofstream clr(aiRespPath, std::ios::trunc);
-                    clr.close();
-                    unlink(aiRespPath.c_str());
-                }
-                lastRespCheck = now;
-            }
-
-            // Per-section font scales for ctrl+wheel
-            static float treeFontScale = 1.0f;
-            static float consoleFontScale = 1.0f;
-            static float inspectorFontScale = 1.0f;
-            static int bottomActiveTab = 0; // shared with bottom tab panel below
-            // Ctrl+wheel adjusts font scale for the section under mouse
-            {
-                int wd = plat->input().mouseWheel;
-                if (wd && (plat->input().keysDown[SCANCODE_LCTRL] || plat->input().keysDown[SCANCODE_RCTRL])) {
-                    float mx = (float)plat->input().mouseX, my = (float)plat->input().mouseY;
-                    const int tabBarY = 482;
-                    const int rightX = 650;
-                    float* targetScale = nullptr;
-                    if (mx >= rightX && my < 480) {
-                        targetScale = &treeFontScale;
-                    } else if (my >= tabBarY) {
-                        if (bottomActiveTab == 0) targetScale = &consoleFontScale;
-                        else if (bottomActiveTab == 2) targetScale = &inspectorFontScale;
-                    }
-                    if (targetScale) {
-                        *targetScale += wd * 0.1f;
-                        if (*targetScale < 0.5f) *targetScale = 0.5f;
-                        if (*targetScale > 3.0f) *targetScale = 3.0f;
-                        plat->input().mouseWheel = 0;
-                    }
-                }
-            }
-
-            // Right-side dev info panel (clipped to canvas bottom at y=480)
-            if (overlayFont) {
-                float sc = overlayFont->defaultScale; // match font rendering scale
-                char buf[256];
-                int ly = 4;
-                const int rightX = 650;
-                const int canvasBottom = 480;
-
-                // dataDir
-                std::string cfgDir = Console::instance().getStringVariable("dataDir", ".");
-                overlayFont->render(("dataDir: " + cfgDir).c_str(), rightX, ly, {0.5f, 0.5f, 0.5f, 1}, sc); ly += int(14 * sc);
-
-                // Editable init path
-                static std::string editBuf;
-                static bool pathFocused = false;
-                static int pathCursor = 0;
-                static float blink = 0;
-                if (!pathFocused) editBuf = Console::instance().getStringVariable("initScript", "");
-                std::string sp = editBuf;
-                overlayFont->render("init:", rightX, ly, {0.5f, 0.8f, 1, 1}, sc);
-                float pathX = (float)(rightX + 50);
-                ColorF pathCol = pathFocused ? ColorF{0,1,0.5f,1} : ColorF{1,1,1,1};
-                overlayFont->render(sp.c_str(), pathX, (float)ly, pathCol, sc);
-                if (pathFocused) {
-                    blink += 0.05f;
-                    if ((int)(blink / 0.4f) % 2 == 0)
-                        overlayFont->render("_", pathX + (float)pathCursor * 8.0f, (float)ly, {0,1,0.5f,1}, sc);
-                }
-                float launchX = pathX + std::max((float)sp.size(), 1.0f) * 8.0f + 10;
-                float launchY = (float)ly;
-                overlayFont->render(" [Launch]", launchX, launchY, {0,1,0.5f,1}, sc); ly += int(16 * sc);
-
-                // Editable args field
-                static std::string argsBuf;
-                static bool argsFocused = false;
-                static int argsCursor = 0;
-                static float argsBlink = 0;
-                int argsY = ly;
-                if (!argsFocused) argsBuf = cmdArgs;
-                overlayFont->render("args:", rightX, ly, {0.5f, 0.8f, 1, 1}, sc);
-                float argsX = (float)(rightX + 50);
-                ColorF argsCol = argsFocused ? ColorF{0,1,0.5f,1} : ColorF{1,1,1,1};
-                overlayFont->render(argsBuf.c_str(), argsX, (float)ly, argsCol, sc);
-                if (argsFocused) {
-                    argsBlink += 0.05f;
-                    if ((int)(argsBlink / 0.4f) % 2 == 0)
-                        overlayFont->render("_", argsX + (float)argsCursor * 8.0f, (float)ly, {0,1,0.5f,1}, sc);
-                }
-                ly += int(16 * sc);
-
-                // Launch/Enter handling
-                static bool prevLaunchEnter = false, prevLaunchClick = false;
-                static bool prevPathBS = false, prevPathEsc = false, prevPathDel = false;
-                static bool prevPathLeft = false, prevPathRight = false, prevPathHome = false, prevPathEnd = false;
-                static bool prevArgsBS = false, prevArgsEsc = false, prevArgsDel = false;
-                static bool prevArgsLeft = false, prevArgsRight = false, prevArgsHome = false, prevArgsEnd = false;
-                bool launchEnter = plat->input().keysDown[SCANCODE_RETURN];
-                auto doLaunch = [&]() {
-                    std::string path = pathFocused ? editBuf : Console::instance().getStringVariable("initScript", "");
-                    if (!path.empty() && scr->ts()) {
-                        auto sdata = Engine::instance().fs().read(path.c_str());
-                        if (!sdata.empty()) {
-                            Console::instance().printf(LogLevel::Info, "Launching script: %s (%zu bytes)", path.c_str(), sdata.size());
-                            scr->ts()->execute(std::string((const char*)sdata.data(), sdata.size()), path);
-                            gui->refresh();
-                            Console::instance().setVariable("initScript", path.c_str());
-                             persistConfigValue(g_configPath, "initScript", path);
-                        } else {
-                            Console::instance().printf(LogLevel::Warn, "Script not found: %s", sp.c_str());
-                        }
-                    }
-                };
-                // Only fire doLaunch when no GUI dialogs are active — Enter should be handled by the dialog system
-                if (launchEnter && !prevLaunchEnter && gui->dialogCount() == 0 && !gui->isDialogActive("ConsoleDlg")) doLaunch();
-                prevLaunchEnter = launchEnter;
-
-                // Mouse click handling for path/args/launch
-                if (plat->input().mouseButtons[1] && !prevLaunchClick) {
-                    float mx = (float)plat->input().mouseX, my = (float)plat->input().mouseY;
-                    if (mx >= launchX && mx <= launchX + 72 && my >= launchY && my <= launchY + 14)
-                        doLaunch();
-                    else if (mx >= pathX && mx <= pathX + (float)editBuf.size() * 8.0f + 30 && my >= launchY && my <= launchY + 14)
-                        pathFocused = !pathFocused;
-                    else if (mx >= argsX && mx <= argsX + (float)argsBuf.size() * 8.0f + 30 && my >= argsY && my <= argsY + 14)
-                        argsFocused = !argsFocused;
-                }
-                prevLaunchClick = plat->input().mouseButtons[1];
-
-                // Text input for path field
-                if (pathFocused) {
-                    const std::string& ti = plat->input().textInput;
-                    for (char c : ti) {
-                        if (c >= 0x20 && c <= 0x7e && editBuf.size() < 200) {
-                            editBuf.insert(editBuf.begin() + pathCursor, c);
-                            pathCursor++;
-                        }
-                    }
-                    if (plat->input().keysDown[SCANCODE_BACKSPACE] && !prevPathBS) { if (pathCursor > 0) { editBuf.erase(pathCursor - 1, 1); pathCursor--; } }
-                    prevPathBS = plat->input().keysDown[SCANCODE_BACKSPACE];
-                    if (plat->input().keysDown[SCANCODE_DELETE] && !prevPathDel) { if (pathCursor < (int)editBuf.size()) editBuf.erase(pathCursor, 1); }
-                    prevPathDel = plat->input().keysDown[SCANCODE_DELETE];
-                    if (plat->input().keysDown[SCANCODE_LEFT] && !prevPathLeft) pathCursor--;
-                    if (plat->input().keysDown[SCANCODE_RIGHT] && !prevPathRight) pathCursor++;
-                    prevPathLeft = plat->input().keysDown[SCANCODE_LEFT];
-                    prevPathRight = plat->input().keysDown[SCANCODE_RIGHT];
-                    if (plat->input().keysDown[SCANCODE_HOME] && !prevPathHome) pathCursor = 0;
-                    if (plat->input().keysDown[SCANCODE_END] && !prevPathEnd) pathCursor = (int)editBuf.size();
-                    prevPathHome = plat->input().keysDown[SCANCODE_HOME];
-                    prevPathEnd = plat->input().keysDown[SCANCODE_END];
-                    if (pathCursor < 0) pathCursor = 0;
-                    if (pathCursor > (int)editBuf.size()) pathCursor = (int)editBuf.size();
-                    if (launchEnter && !prevLaunchEnter) { Console::instance().setVariable("initScript", editBuf.c_str()); pathFocused = false; doLaunch(); }
-                    if (plat->input().keysDown[SCANCODE_ESCAPE] && !prevPathEsc) { pathFocused = false; }
-                    prevPathEsc = plat->input().keysDown[SCANCODE_ESCAPE];
-                } else {
-                    prevPathBS = prevPathEsc = prevPathDel = false;
-                    prevPathLeft = prevPathRight = false;
-                    prevPathHome = prevPathEnd = false;
-                    pathCursor = (int)editBuf.size();
-                }
-
-                // Text input for args field
-                if (argsFocused) {
-                    const std::string& ti = plat->input().textInput;
-                    for (char c : ti) {
-                        if (c >= 0x20 && c <= 0x7e && argsBuf.size() < 500) {
-                            argsBuf.insert(argsBuf.begin() + argsCursor, c);
-                            argsCursor++;
-                        }
-                    }
-                    if (plat->input().keysDown[SCANCODE_BACKSPACE] && !prevArgsBS) { if (argsCursor > 0) { argsBuf.erase(argsCursor - 1, 1); argsCursor--; } }
-                    prevArgsBS = plat->input().keysDown[SCANCODE_BACKSPACE];
-                    if (plat->input().keysDown[SCANCODE_DELETE] && !prevArgsDel) { if (argsCursor < (int)argsBuf.size()) argsBuf.erase(argsCursor, 1); }
-                    prevArgsDel = plat->input().keysDown[SCANCODE_DELETE];
-                    if (plat->input().keysDown[SCANCODE_LEFT] && !prevArgsLeft) argsCursor--;
-                    if (plat->input().keysDown[SCANCODE_RIGHT] && !prevArgsRight) argsCursor++;
-                    prevArgsLeft = plat->input().keysDown[SCANCODE_LEFT];
-                    prevArgsRight = plat->input().keysDown[SCANCODE_RIGHT];
-                    if (plat->input().keysDown[SCANCODE_HOME] && !prevArgsHome) argsCursor = 0;
-                    if (plat->input().keysDown[SCANCODE_END] && !prevArgsEnd) argsCursor = (int)argsBuf.size();
-                    prevArgsHome = plat->input().keysDown[SCANCODE_HOME];
-                    prevArgsEnd = plat->input().keysDown[SCANCODE_END];
-                    if (argsCursor < 0) argsCursor = 0;
-                    if (argsCursor > (int)argsBuf.size()) argsCursor = (int)argsBuf.size();
-                    if (plat->input().keysDown[SCANCODE_ESCAPE] && !prevArgsEsc) { argsFocused = false; }
-                    prevArgsEsc = plat->input().keysDown[SCANCODE_ESCAPE];
-                } else {
-                    prevArgsBS = prevArgsEsc = prevArgsDel = false;
-                    prevArgsLeft = prevArgsRight = false;
-                    prevArgsHome = prevArgsEnd = false;
-                    argsCursor = (int)argsBuf.size();
-                }
-
-                ly += 2;
-                if (panelHeaderFont) {
-                    panelHeaderFont->render("=== Torch GUI Dev ===", rightX, ly, {0.3f, 0.8f, 1, 1}, 1.0f);
-                    ly += int(22 * sc);
-                } else {
-                    overlayFont->render("=== Torch GUI Dev ===", rightX, ly, {0.3f, 0.8f, 1, 1}, 1.5f * sc); ly += int(18 * sc);
-                }
-                snprintf(buf, sizeof(buf), "FPS: %d  dt: %.1fms", frameCount, dt * 1000);
-                overlayFont->render(buf, rightX, ly, {0.6f, 0.6f, 0.6f, 1}, sc); ly += int(16 * sc);
-                snprintf(buf, sizeof(buf), "GUI dialogs: %zu", gui ? gui->dialogCount() : 0);
-                overlayFont->render(buf, rightX, ly, {0.6f, 0.6f, 0.6f, 1}, sc); ly += int(16 * sc);
-                overlayFont->render("F1: overlay  ~: console  Enter:launch", rightX, ly, {0.4f, 0.4f, 0.4f, 1}, sc); ly += int(16 * sc);
-                ly += 4;
-                // Object tree view — replaces old console log
-                overlayFont->render("--- Object Tree ---", rightX, ly, {0.3f, 0.8f, 1, 1}, sc); ly += int(18 * sc);
-                {
-                    // Build parent→children map from all script objects
-                    static std::unordered_map<std::string, std::vector<std::string>> treeChildren;
-                    static std::vector<std::string> treeRoots;
-                    static std::unordered_set<std::string> treeMembers;
-                    static uint64_t cachedObjectRevision = std::numeric_limits<uint64_t>::max();
-                    if (cachedObjectRevision != scr->objectTreeRevision) {
-                        cachedObjectRevision = scr->objectTreeRevision;
-                        g_treeDirty = true;
-                    }
-                    if (g_treeDirty) {
-                        treeChildren.clear();
-                        treeRoots.clear();
-                        treeMembers.clear();
-                        // Gather all named objects
-                        std::vector<std::string> allNames;
-                        for (auto& kv : scr->objects)
-                            if (kv.second && !kv.second->name.empty()) allNames.push_back(kv.first);
-                        // SimGroup membership is stored as __childN object IDs,
-                        // not as a "parent" field. Include those relationships
-                        // so groups expose their children in the tree.
-                        for (auto& kv : scr->objects) {
-                            if (!kv.second || kv.second->className != "SimGroup") continue;
-                            auto countIt = kv.second->internals.find("__childCount");
-                            if (countIt == kv.second->internals.end()) continue;
-                            const int childCount = std::max(0, countIt->second.toInt());
-                            for (int i = 0; i < childCount; ++i) {
-                                auto childIt = kv.second->internals.find("__child" + std::to_string(i));
-                                if (childIt == kv.second->internals.end()) continue;
-                                const std::string childKey = childIt->second.toString();
-                                if (!scr->objects.count(childKey)) continue;
-                                auto& children = treeChildren[kv.first];
-                                if (std::find(children.begin(), children.end(), childKey) == children.end())
-                                    children.push_back(childKey);
-                                treeMembers.insert(childKey);
-                            }
-                        }
-                        // Also collect parent-field relationships used by GUI controls.
-                        for (auto& kv : scr->objects) {
-                            if (!kv.second) continue;
-                            // If the object has a parent, link it
-                            auto it = kv.second->internals.find("parent");
-                            if (it != kv.second->internals.end() && !it->second.toString().empty()) {
-                                std::string parentName = it->second.toString();
-                                auto parent = scr->objects.find(parentName);
-                                if (parent != scr->objects.end() && parent->second) {
-                                    auto& children = treeChildren[parentName];
-                                    if (std::find(children.begin(), children.end(), kv.first) == children.end())
-                                        children.push_back(kv.first);
-                                    treeMembers.insert(kv.first);
-                                }
-                            } else {
-                                // No parent, check if it's a SimGroup or root-level object
-                                if (!treeMembers.count(kv.first) &&
-                                    (kv.second->className == "SimGroup" || kv.second->className.find("Sim") == 0))
-                                    treeRoots.push_back(kv.first);
-                            }
-                        }
-                        // Roots that weren't caught: any named object not a child of something else
-                        for (auto& n : allNames) {
-                            auto it = scr->objects.find(n);
-                            if (it == scr->objects.end() || !it->second) continue;
-                            auto pit = it->second->internals.find("parent");
-                            bool hasParent = false;
-                            if (pit != it->second->internals.end() && !pit->second.toString().empty()) {
-                                auto parent = scr->objects.find(pit->second.toString());
-                                hasParent = parent != scr->objects.end() && parent->second;
-                            }
-                            if (!hasParent && !treeMembers.count(n) &&
-                                std::find(treeRoots.begin(), treeRoots.end(), n) == treeRoots.end())
-                                treeRoots.push_back(n);
-                        }
-                        // Let unnamed GuiControls parented to a SimGroup show up via the parent's children field
-                        g_treeDirty = false;
-                    }
-
-                    std::unordered_set<std::string>& expandedNodes = g_expandedNodes;
-                    std::string& selectedObject = g_selectedObject;
-                    int& treeScroll = g_treeScroll;
-
-                    const float treeScale = treeFontScale * (overlayFont ? overlayFont->defaultScale : 1.0f);
-                    const int treeIndent = (int)(14 * treeScale);
-
-                    // Draw tree items in available space
-                    g_treeY = ly;
-                    int treeY = ly;
-                    int maxTreeH = canvasBottom - treeY - 2;
-                    int itemH = (int)(14 * treeScale);
-                    int maxItems = maxTreeH / itemH;
-
-                    // Build flat display list: roots → expanded children recursively
-                    std::vector<std::pair<std::string, int>>& displayList = g_displayList;
-                    // The hierarchy is cached until a script-object mutation,
-                    // but the visible flat rows are frame-local. Keeping old
-                    // rows here leaves blank slots when GUI bootstrap replaces
-                    // or deletes controls while the canvas is loading.
-                    displayList.clear();
-                    std::function<void(const std::string&, int)> addNode = [&](const std::string& nodeName, int depth) {
-                        if (depth > 10) return; // safety
-                        auto it = scr->objects.find(nodeName);
-                        if (it == scr->objects.end() || !it->second) return;
-                        displayList.push_back({nodeName, depth});
-
-                        const auto children = treeChildren.find(nodeName);
-                        if (expandedNodes.count(nodeName) && children != treeChildren.end()) {
-                            for (const auto& child : children->second)
-                                addNode(child, depth + 1);
-                        }
-                    };
-                    for (auto& root : treeRoots) addNode(root, 0);
-
-                    // Scroll with mouse wheel (only when the cursor is over the tree)
-                    int wheel = plat->input().mouseWheel;
-                    const int mx = plat->input().mouseX, my = plat->input().mouseY;
-                    if (wheel != 0 && mx >= rightX - 20 && my >= treeY && my < canvasBottom) {
-                        const int maxScroll = std::max(0, (int)displayList.size() - maxItems);
-                        treeScroll = std::clamp(treeScroll - wheel, 0, maxScroll);
-                        plat->input().mouseWheel = 0;
-                    }
-                    const int maxScroll = std::max(0, (int)displayList.size() - maxItems);
-                    treeScroll = std::clamp(treeScroll, 0, maxScroll);
-
-                    // Render visible items
-                    for (int i = treeScroll; i < (int)displayList.size() && i < treeScroll + maxItems; i++) {
-                        auto& entry = displayList[i];
-                        auto objectIt = scr->objects.find(entry.first);
-                        if (objectIt == scr->objects.end() || !objectIt->second) continue;
-                        auto* obj = objectIt->second;
-                        int yPos = treeY + (i - treeScroll) * itemH;
-                        int xPos = rightX + entry.second * treeIndent;
-
-                        // Expand [+] for objects with children
-                        const auto children = treeChildren.find(entry.first);
-                        const bool hasKids = children != treeChildren.end() && !children->second.empty();
-                        if (hasKids) {
-                            bool isExp = expandedNodes.count(entry.first);
-                            overlayFont->render(isExp ? "[-]" : "[+]", xPos - 14, yPos, {0.5f, 1, 0.5f, 1}, treeFontScale);
-                        }
-
-                        // Object name
-                        ColorF objCol = (entry.first == selectedObject) ? ColorF{0.3f, 1, 0.8f, 1} : ColorF{0.8f, 0.8f, 0.8f, 1};
-                        std::string label = obj->name.empty() ? "<unnamed>" : obj->name;
-                        if (!obj->className.empty()) label += " [" + obj->className + "]";
-                        overlayFont->render(label.c_str(), xPos, yPos, objCol, treeFontScale);
-                    }
-
-                    // Store selected object name for inspector tab
-                    {
-                        static std::string prevSelected;
-                        static std::vector<std::pair<std::string, std::string>> cachedFields;
-                        if (selectedObject != prevSelected) {
-                            prevSelected = selectedObject;
-                            cachedFields.clear();
-                            auto* obj = selectedObject.empty() ? nullptr : scr->objects[selectedObject];
-                            if (obj) {
-                                cachedFields.push_back({"className", obj->className});
-                                cachedFields.push_back({"name", obj->name});
-                                for (auto& f : obj->internals)
-                                    cachedFields.push_back({f.first, f.second.toString()});
-                                for (auto& f : obj->fields)
-                                    cachedFields.push_back({f.first, f.second.toString()});
-                            }
-                        }
-                        // Make cachedFields accessible to the inspector tab
-                        // Use Console variable as a bridge
-                        if (!selectedObject.empty())
-                            Console::instance().setVariable("__selectedObj", selectedObject.c_str());
-                        else
-                            Console::instance().setVariable("__selectedObj", "");
-                    }
-                }
             }
 
             // Canvas background image (if specified)
@@ -3245,332 +3379,6 @@ void Engine::run() {
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_CULL_FACE);
             glEnable(GL_BLEND);
-
-            // Border around GUI canvas
-            {
-                MatrixF borderOrtho;
-                borderOrtho.identity();
-                borderOrtho.m[0][0] = 2.0f / w;
-                borderOrtho.m[1][1] = -2.0f / h;
-                borderOrtho.m[0][3] = -1.0f;
-                borderOrtho.m[1][3] = 1.0f;
-                r.setProjection(borderOrtho);
-                r.setView(MatrixF{});
-                r.drawRectFill({0, 0, 0}, {640, 2, 0}, {1, 1, 0.5f, 1});
-                r.drawRectFill({0, 478, 0}, {640, 480, 0}, {1, 1, 0.5f, 1});
-                r.drawRectFill({0, 0, 0}, {2, 480, 0}, {1, 1, 0.5f, 1});
-                r.drawRectFill({638, 0, 0}, {640, 480, 0}, {1, 1, 0.5f, 1});
-            }
-
-            // Horizontal separator across full width at canvas bottom
-            r.drawRectFill({0, 479, 0}, {(float)w, 480, 0}, {0.3f, 0.6f, 1, 0.6f});
-            r.drawRectFill({0, 480, 0}, {(float)w, 481, 0}, {0.1f, 0.1f, 0.12f, 0.8f});
-
-            // ─── Bottom tabbed panel ─────────────────────────────────────
-            {
-                const int tabBarY = 480 + 2;
-                const int tabH = 22;
-                const int panelH = h - tabBarY;
-                if (panelH > tabH) {
-                    // Tab bar (activeTab shared with ctrl+scroll handler above)
-                    const char* tabNames[] = {"Console", "Telnet", "Inspector", "Stack Trace"};
-                    const int numTabs = 4;
-                    int tabX = 4;
-                    // Handle tab clicks
-                    {
-                        static bool prevTabClick = false;
-                        bool tabClick = plat->input().mouseButtons[1];
-                        if (tabClick && !prevTabClick) {
-                            float mx = (float)plat->input().mouseX, my = (float)plat->input().mouseY;
-                            // Tab clicks for bottom panel
-                            Font* tabF = overlayFont ? overlayFont : r.getFont();
-                            int tx = tabX;
-                            for (int t = 0; t < numTabs; t++) {
-                                float textW = tabF ? tabF->measure(tabNames[t], 1.0f).x : (float)strlen(tabNames[t]) * 9.0f;
-                                int tw = (int)textW + 16;
-                                if (my >= tabBarY && my < tabBarY + tabH && mx >= tx && mx < tx + tw) {
-                                    bottomActiveTab = t;
-                                    Console::instance().printf(LogLevel::Debug, "TAB: click tab=%d '%s'", t, tabNames[t]);
-                                }
-                                tx += tw + 1;
-                            }
-                            // Object Tree click handling (right panel, x >= 650)
-                            if (mx >= 630.0f && my >= g_treeY && my < 480.0f) {
-                                int treeY = g_treeY;
-                                float ts = treeFontScale * (overlayFont ? overlayFont->defaultScale : 1.0f);
-                                int itemH = (int)(14 * ts);
-                                int relY = (int)(my - treeY);
-                                if (relY >= 0) {
-                                    int itemIdx = relY / itemH + g_treeScroll;
-                                    if (itemIdx >= 0 && itemIdx < (int)g_displayList.size()) {
-                                        auto& entry = g_displayList[itemIdx];
-                                        int depth = entry.second;
-                                        int itemX = 650 + depth * (int)(14 * ts); // matches xPos in rendering
-                                        // Measure actual width of "[+]" at current scale
-                                        float bracketW = overlayFont ? overlayFont->measure("[+]", ts).x : 14.0f;
-                                        Console::instance().printf(LogLevel::Debug, "TREE: click item='%s' depth=%d itemX=%d mx=%.0f my=%.0f ts=%.2f bw=%.0f", entry.first.c_str(), depth, itemX, mx, my, ts, bracketW);
-                                        // Check click on [+] / [-] — bracket rendered at (xPos-14, yPos) with measured width
-                                        float bracketLeft = (float)itemX - 14.0f;
-                                        if (mx >= bracketLeft - 6.0f && mx < bracketLeft + bracketW + 6.0f) {
-                                            Console::instance().printf(LogLevel::Debug, "TREE: toggle expand '%s'", entry.first.c_str());
-                                            if (g_expandedNodes.count(entry.first))
-                                                g_expandedNodes.erase(entry.first);
-                                            else
-                                                g_expandedNodes.insert(entry.first);
-                                            g_treeDirty = true;
-                                        } else {
-                                            Console::instance().printf(LogLevel::Debug, "TREE: select '%s'", entry.first.c_str());
-                                            g_selectedObject = entry.first;
-                                            bottomActiveTab = 2;
-                                            g_debugTab = 2;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        prevTabClick = tabClick;
-                    }
-                    // Draw tab bar background
-                    r.drawRectFill({0, (float)tabBarY, 0}, {(float)w, (float)(tabBarY + tabH + 4), 0}, {0.1f, 0.1f, 0.12f, 0.9f});
-                    // Compute tab positions (must be done before any Font::render calls)
-                    int tx = tabX;
-                    Font* tabFont = overlayFont ? overlayFont : r.getFont();
-                    float tabFontSize = tabFont ? (float)tabFont->charHeight : 12.0f;
-                    int tabPositions[4] = {0};
-                    float tabWidths[4] = {0};
-                    for (int t = 0; t < numTabs; t++) {
-                        tabPositions[t] = tx;
-                        float textW = tabFont ? tabFont->measure(tabNames[t]).x : (float)strlen(tabNames[t]) * 9.0f;
-                        float tw = textW + 16;
-                        tabWidths[t] = tw;
-                        tx += (int)(tw + 2);
-                    }
-                    // Draw active tab highlight FIRST (before any Font::render)
-                    if (bottomActiveTab >= 0 && bottomActiveTab < numTabs) {
-                        int hx = tabPositions[bottomActiveTab];
-                        float hw = tabWidths[bottomActiveTab];
-                        //Console::instance().printf(LogLevel::Debug, "TABHL: active=%d hx=%d hw=%.0f", bottomActiveTab, hx, hw);
-                        r.drawRectFill({(float)hx, (float)tabBarY, 0}, {(float)(hx + hw), (float)(tabBarY + tabH + 2), 0}, {0.35f,0.38f,0.55f,1});
-                    }
-                    // Draw tab backgrounds (non-active tabs cover the highlight, active tab's yellow shows through)
-                    for (int t = 0; t < numTabs; t++) {
-                        int tw = (int)tabWidths[t];
-                        if (t != bottomActiveTab)
-                            r.drawRectFill({(float)tabPositions[t], (float)tabBarY, 0}, {(float)(tabPositions[t] + tw), (float)(tabBarY + tabH), 0}, {0.2f, 0.2f, 0.25f, 0.8f});
-                    }
-                    // Draw tab labels (after all rects)
-                    for (int t = 0; t < numTabs; t++) {
-                        int xPos = tabPositions[t];
-                        int tw = (int)tabWidths[t];
-                        bool isAct = (t == bottomActiveTab);
-                        if (isAct) g_debugTab = bottomActiveTab;
-                        if (tabFont) {
-                            float lw = tabFont->measure(tabNames[t], 1.0f).x + 16;
-                            ColorF txtCol = isAct ? ColorF{1,1,1,1} : ColorF{1,1,1,0.9f};
-                            tabFont->render(tabNames[t], (float)(xPos + (tw - lw) * 0.5f + 2), (float)(tabBarY + (tabH - tabFontSize) * 0.5f), txtCol, 1.0f);
-                        }
-                    }
-                    // Tab content area
-                    int contentY = tabBarY + tabH + 4;
-                    int contentH = h - contentY - 2;
-                    if (contentH > 10) {
-                        r.drawRectFill({2, (float)contentY, 0}, {(float)(w - 2), (float)(contentY + contentH), 0}, {0.08f, 0.08f, 0.1f, 0.85f});
-                        if (overlayFont) {
-                            if (bottomActiveTab == 0) {
-                                // Console tab: input line at bottom, log above
-                                const int inputH = 20;
-                                const int inputY = contentY + contentH - inputH;
-                                // Input line background
-                                r.drawRectFill({2, (float)inputY, 0}, {(float)(w - 2), (float)(contentY + contentH), 0}, {0.15f, 0.15f, 0.17f, 0.9f});
-                                // Input line text
-                                static std::string bottomInput;
-                                static int bottomInputCursor = (int)bottomInput.size();
-                                static bool bottomInputActive = false;
-                                // Click to focus
-                                {
-                                    static bool prevBottomClick = false;
-                                    bool click = plat->input().mouseButtons[1];
-                                    if (click && !prevBottomClick) {
-                                        float mx = (float)plat->input().mouseX, my = (float)plat->input().mouseY;
-                                        bottomInputActive = (my >= inputY && my < inputY + inputH && mx >= 4 && mx < w - 4);
-                                    }
-                                    prevBottomClick = click;
-                                }
-                                if (bottomInputActive) {
-                                    // Text input
-                                    const std::string& ti = plat->input().textInput;
-                                    for (char c : ti) {
-                                        if (c >= 0x20 && c <= 0x7e && bottomInput.size() < 500) {
-                                            bottomInput.insert(bottomInput.begin() + bottomInputCursor, c);
-                                            bottomInputCursor++;
-                                        }
-                                    }
-                                    // Backspace
-                                    static bool prevBS = false;
-                                    if (plat->input().keysDown[SCANCODE_BACKSPACE] && !prevBS && bottomInputCursor > 0) {
-                                        bottomInput.erase(bottomInputCursor - 1, 1);
-                                        bottomInputCursor--;
-                                    }
-                                    prevBS = plat->input().keysDown[SCANCODE_BACKSPACE];
-                                    // Delete
-                                    static bool prevDel = false;
-                                    if (plat->input().keysDown[SCANCODE_DELETE] && !prevDel && bottomInputCursor < (int)bottomInput.size())
-                                        bottomInput.erase(bottomInputCursor, 1);
-                                    prevDel = plat->input().keysDown[SCANCODE_DELETE];
-                                    // Left/Right
-                                    static bool prevLeft = false, prevRight = false;
-                                    if (plat->input().keysDown[SCANCODE_LEFT] && !prevLeft) bottomInputCursor--;
-                                    if (plat->input().keysDown[SCANCODE_RIGHT] && !prevRight) bottomInputCursor++;
-                                    prevLeft = plat->input().keysDown[SCANCODE_LEFT];
-                                    prevRight = plat->input().keysDown[SCANCODE_RIGHT];
-                                    // Home/End
-                                    static bool prevHome = false, prevEnd = false;
-                                    if (plat->input().keysDown[SCANCODE_HOME] && !prevHome) bottomInputCursor = 0;
-                                    if (plat->input().keysDown[SCANCODE_END] && !prevEnd) bottomInputCursor = (int)bottomInput.size();
-                                    prevHome = plat->input().keysDown[SCANCODE_HOME];
-                                    prevEnd = plat->input().keysDown[SCANCODE_END];
-                                    // Clamp
-                                    if (bottomInputCursor < 0) bottomInputCursor = 0;
-                                    if (bottomInputCursor > (int)bottomInput.size()) bottomInputCursor = (int)bottomInput.size();
-                                    // Enter executes
-                                    static bool prevEnter = false;
-                                    if (plat->input().keysDown[SCANCODE_RETURN] && !prevEnter) {
-                                        if (!bottomInput.empty()) {
-                                            std::string cmd = bottomInput;
-                                            bottomInput.clear();
-                                            bottomInputCursor = 0;
-                                            Console::instance().printf(LogLevel::Info, "==> %s", cmd.c_str());
-                                            if (!cmd.empty() && cmd[0] == '@') {
-                                                std::string query = cmd.substr(1);
-                                                while (!query.empty() && query[0] == ' ') query.erase(0, 1);
-                                                if (!query.empty()) {
-                                std::string aiQPath = torchTempDir() + "/torch_ai_query.txt";
-                                std::ofstream qf(aiQPath);
-                                                    if (qf) qf << query;
-                                                    Console::instance().printf(LogLevel::Info, "[AI] %s", query.c_str());
-                                                }
-                                            } else {
-                                                Console::instance().execute(cmd.c_str());
-                                            }
-                                        }
-                                    }
-                                    prevEnter = plat->input().keysDown[SCANCODE_RETURN];
-                                    // Cursor blink
-                                    static float blink = 0;
-                                    blink += 0.05f;
-                                    float cursorX = 6 + (float)bottomInputCursor * 8.0f;
-                                    if ((int)(blink / 0.4f) % 2 == 0)
-                                        r.drawRectFill({cursorX, (float)(inputY + 2), 0}, {cursorX + 1, (float)(inputY + inputH - 2), 0}, {0.5f, 1, 0.5f, 0.9f});
-                                }
-                                // Render input text
-                                if (overlayFont) {
-                                    std::string display = "> " + bottomInput;
-                                    overlayFont->render(display.c_str(), 6, inputY + 3, {0.9f, 0.9f, 0.9f, 0.9f}, consoleFontScale);
-                                }
-                                // Console log: absolute line scroll (sticks only at bottom)
-                                static int consoleScroll = INT_MAX; // first visible line, init to follow
-                                auto& log = Console::instance().getLog();
-                                int logH = contentH - inputH - 2;
-                                if (logH > 0) {
-                                    int totalLines = (int)log.size();
-                                    float baseLh = 12.0f * (overlayFont ? overlayFont->defaultScale : 1.0f);
-                                    int lh = std::max(1, (int)(baseLh * consoleFontScale));
-                                    int visibleLines = logH / lh;
-                                    int bottomLine = std::max(0, totalLines - visibleLines);
-                                    // Auto-follow: if we were at the bottom last frame,
-                                    // stick to the new bottom as content grows.
-                                    static int prevBottomLine = -1;
-                                    if (consoleScroll == prevBottomLine && bottomLine > prevBottomLine)
-                                        consoleScroll = bottomLine;
-                                    prevBottomLine = bottomLine;
-                                    // Scroll keys (only when input not focused)
-                                    if (!bottomInputActive) {
-                                        static bool prevPgUp = false, prevPgDn = false;
-                                        static bool prevHome = false, prevEnd = false;
-                                        if (plat->input().keysDown[SCANCODE_PAGEUP] && !prevPgUp) consoleScroll -= visibleLines;
-                                        if (plat->input().keysDown[SCANCODE_PAGEDOWN] && !prevPgDn) consoleScroll += visibleLines;
-                                        if (plat->input().keysDown[SCANCODE_HOME] && !prevHome) consoleScroll = 0;
-                                        if (plat->input().keysDown[SCANCODE_END] && !prevEnd) consoleScroll = bottomLine;
-                                        prevPgUp = plat->input().keysDown[SCANCODE_PAGEUP];
-                                        prevPgDn = plat->input().keysDown[SCANCODE_PAGEDOWN];
-                                        prevHome = plat->input().keysDown[SCANCODE_HOME];
-                                        prevEnd = plat->input().keysDown[SCANCODE_END];
-                                    }
-                                    // Mouse wheel: scroll the console only when the cursor is over the
-                                    // console content (and nothing higher consumed it).
-                                    int mxC = plat->input().mouseX, myC = plat->input().mouseY;
-                                    if (myC >= contentY && myC < inputY + inputH && mxC >= 2 && mxC <= w - 2) {
-                                        int wv = plat->input().mouseWheel;
-                                        if (wv > 0) consoleScroll -= 3;
-                                        else if (wv < 0) consoleScroll += 3;
-                                        if (wv != 0) plat->input().mouseWheel = 0;
-                                    }
-                                    // Clamp; sticks only if already at bottom
-                                    if (consoleScroll < 0) consoleScroll = 0;
-                                    if (consoleScroll > bottomLine) consoleScroll = bottomLine;
-                                    // Render from consoleScroll
-                                    int lY = contentY + 2;
-                                    for (int i = consoleScroll; i < totalLines && lY + lh <= inputY; i++, lY += lh) {
-                                        ColorF col{0.5f, 0.5f, 0.5f, 0.9f};
-                                        const std::string& line = log[i];
-                                        if (line.find("[ERROR]") == 0) col = {1, 0.3f, 0.3f, 0.9f};
-                                        else if (line.find("[WARN]") == 0) col = {1, 0.8f, 0.3f, 0.9f};
-                                        else if (line.find("[INFO]") == 0) col = {0.5f, 0.8f, 1, 0.9f};
-                                        overlayFont->render(line.c_str(), 6, lY, col, consoleFontScale);
-                                    }
-                                    // Scroll bar
-                                    if (totalLines > visibleLines) {
-                                        int sbRight = w - 6;
-                                        int sbTop = contentY + 2;
-                                        int sbH = inputY - sbTop;
-                                        float thumbH = (float)sbH * (float)visibleLines / (float)totalLines;
-                                        if (thumbH < 6) thumbH = 6;
-                                        float thumbPos = (float)sbTop + ((float)sbH - thumbH) * (float)consoleScroll / (float)(totalLines - visibleLines);
-                                        r.drawRectFill({(float)(sbRight - 4), (float)sbTop, 0}, {(float)sbRight, (float)(sbTop + sbH), 0}, {0.2f, 0.2f, 0.22f, 0.6f});
-                                        r.drawRectFill({(float)(sbRight - 4), thumbPos, 0}, {(float)sbRight, thumbPos + thumbH, 0}, {0.4f, 0.6f, 0.8f, 0.8f});
-                                    }
-                                }
-                            } else if (bottomActiveTab == 1) {
-                                overlayFont->render("Telnet console - not connected", 6, contentY + 2, {0.5f,0.5f,0.5f,0.8f}, 1.0f);
-                            } else if (bottomActiveTab == 2) {
-                                // Inspector: show selected object's properties
-                                std::string sel = Console::instance().getStringVariable("__selectedObj", "");
-                                if (sel.empty()) {
-                                    overlayFont->render("Click an object in the tree to inspect it", 6, contentY + 2, {0.5f,0.5f,0.5f,0.8f}, 1.0f);
-                                } else {
-                                    auto it = scr->objects.find(sel);
-                                    if (it == scr->objects.end()) {
-                                        std::string msg = "Object not found: " + sel;
-                                        overlayFont->render(msg.c_str(), 6, contentY + 2, {1,0.3f,0.3f,0.9f}, 1.0f);
-                                    } else if (!it->second) {
-                                        std::string msg = "Object unavailable: " + sel;
-                                        overlayFont->render(msg.c_str(), 6, contentY + 2, {1,0.3f,0.3f,0.9f}, 1.0f);
-                                    } else {
-                                        auto* obj = it->second;
-                                        int iY = contentY + 2;
-                                        float baseILh = 12.0f * (overlayFont ? overlayFont->defaultScale : 1.0f);
-                                        int inspectorLh = (int)(baseILh * inspectorFontScale);
-                                        auto drawLine = [&](const std::string& key, const std::string& val) {
-                                            if (iY + inspectorLh > contentY + contentH) return;
-                                            std::string line = key + ": " + val;
-                                            overlayFont->render(line.c_str(), 6, iY, {0.7f,0.7f,0.7f,0.9f}, inspectorFontScale);
-                                            iY += inspectorLh;
-                                        };
-                                        drawLine("className", obj->className);
-                                        drawLine("name", obj->name);
-                                        for (auto& f : obj->internals)
-                                            drawLine(f.first, f.second.toString());
-                                        for (auto& f : obj->fields)
-                                            drawLine(f.first, f.second.toString());
-                                    }
-                                }
-                            } else if (bottomActiveTab == 3) {
-                                overlayFont->render("Stack trace - not implemented", 6, contentY + 2, {0.5f,0.5f,0.5f,0.8f}, 1.0f);
-                            }
-                        }
-                    }
-                }
-            }
 
             // Preview image in bottom-right corner
             if (!previewImgPath.empty()) {
@@ -3609,7 +3417,6 @@ void Engine::run() {
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
-        if (showOverlay) renderOverlay();
         if (showMinimap && g->isDemoPlaying()) renderMinimap();
 
         ren->flushQueuedScreenshots(); plat->swapBuffers();
@@ -3617,9 +3424,22 @@ void Engine::run() {
 }
 
 void Engine::shutdown() {
+    won::WonRuntime::instance().shutdown();
     if (!plat && !filesys && !ren && !aud && !scr && !net && !g && !gui && !tim)
         return;
     Console::instance().printf(LogLevel::Info, "Shutting down...");
+    if (FrameTelemetry::get().sampleCount() > 0) {
+        auto& telemetry = FrameTelemetry::get();
+        const std::string text = telemetry.summary();
+        for (size_t start = 0; start < text.size();) {
+            size_t end = text.find('\n', start);
+            if (end == std::string::npos) end = text.size();
+            Console::instance().printf(LogLevel::Info, "%s", text.substr(start, end - start).c_str());
+            start = end + 1;
+        }
+        if (!telemetry.path().empty() && telemetry.writeCsv(telemetry.path()))
+            Console::instance().printf(LogLevel::Info, "Frame timing written: %s", telemetry.path().c_str());
+    }
 
     // main.cc: the script onExit() runs as the game exits (console_end.cs
     // exports prefs there). Only when the init script loaded them.
@@ -3657,58 +3477,6 @@ void Engine::shutdown() {
     Console::instance().printf(LogLevel::Info, "Goodbye");
 
     if (lockFd >= 0) { close(lockFd); unlink(s_lockPath); lockFd = -1; }
-}
-
-void Engine::renderOverlay() {
-    if (!overlayFont) return;
-    float sy = 24.0f;
-
-    int line = 0;
-    float lx = 16, ly = 16;
-    ColorF white = {1,1,1,1};
-    ColorF dim = {0.6f, 0.6f, 0.6f, 1};
-    ColorF cyan = {0.3f, 0.8f, 1, 1};
-
-    overlayFont->render("=== TORCH Debug Menu ===", lx, ly + (line++) * sy, cyan, 2.0f);
-    line++;
-
-    std::string emuStr = "Emulation Version: 25034  [1/2 to switch]";
-    overlayFont->render(emuStr.c_str(), lx, ly + (line++) * sy, white, 2.0f);
-    line++;
-
-    if (g->getDemoParser()) {
-        uint32_t pv = g->getDemoParser()->getHeader().protocolVersion;
-        char pvStr[64];
-        snprintf(pvStr, sizeof(pvStr), "Detected Protocol: 0x%08X", (unsigned)pv);
-        overlayFont->render(pvStr, lx, ly + (line++) * sy, dim, 2.0f);
-
-        if (pv == T2Demo::ProtocolV24834)
-            overlayFont->render("  (Tribes 2 v24834 - experimental)", lx, ly + (line++) * sy, dim, 2.0f);
-        else if (pv == T2Demo::ProtocolV25034)
-            overlayFont->render("  (Tribes 2 v25034 - supported)", lx, ly + (line++) * sy, dim, 2.0f);
-        else
-            overlayFont->render("  (unknown version)", lx, ly + (line++) * sy, dim, 2.0f);
-        line++;
-    }
-
-    char buf[256];
-    snprintf(buf, sizeof(buf), "State: %d  Demo: %s  Blocks: %d/%d",
-        (int)g->state(),
-        g->isDemoPlaying() ? "PLAYING" : "idle",
-        g->getDemoBlocksDone(), g->getDemoBlocksTotal());
-    overlayFont->render(buf, lx, ly + (line++) * sy, dim, 2.0f);
-
-    // Current mission (tracks map changes across the demo)
-    if (g->getDemoParser()) {
-        const std::string& mis = g->getDemoParser()->currentMission();
-        if (!mis.empty()) {
-            snprintf(buf, sizeof(buf), "Mission: %s", mis.c_str());
-            overlayFont->render(buf, lx, ly + (line++) * sy, white, 2.0f);
-        }
-    }
-
-    line++;
-    overlayFont->render("ESC to quit | Pause to close", lx, ly + (line++) * sy, dim, 2.0f);
 }
 
 void Engine::renderMinimap() {

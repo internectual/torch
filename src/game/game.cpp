@@ -11,6 +11,8 @@
 #include "game/shape_lighting.h"
 #include "game/collision.h"
 #include "render/dts_loader.h"
+#include "game/crc_challenge.h"
+#include "core/frame_telemetry.h"
 #include "game/precipitation_parity.h"
 #include "game/movement.h"
 #include "game/damage_parity.h"
@@ -82,6 +84,39 @@
 #include <cstdlib>
 #include <chrono>
 #include <utility>
+
+// Skin each cached demo shape already carries (cleared with demoShapeCache).
+static std::unordered_map<const DTSShape*, std::string> s_demoSkinApplied;
+// A looping state sound (chaingun fire, spinfusor idle...) plays until its image leaves that state.
+// Keyed by ghost * 8 + image slot; released on a state change, with its ghost, and with the mission.
+// The render position each ghost's world-box centre was computed at, so the camera can carry that
+// centre to this frame's position (the box is computed while drawing, after the camera is placed).
+static std::unordered_map<int, Vec3> s_boxCenterAnchor;
+// The last two network states of each non-player ghost, for snapshot interpolation.
+struct GhostSnapshot {
+    bool valid = false;
+    Vec3 prev{}, cur{};
+    Vec4 prevRot{}, curRot{};
+    float curTime = 0.0f, interval = 0.032f;
+};
+static std::unordered_map<int, GhostSnapshot> s_ghostSnapshots;
+static std::unordered_map<int64_t, SoundSource*> s_imageStateSounds;
+static std::unordered_map<int64_t, int> s_imageStateIndex;
+
+std::map<std::string, double>& ghostClassCost();
+
+// Mounted weapon shapes, loaded once per path (the first draw of a new weapon used to stall a frame).
+static DTSShape* demoWeaponShape(const char* path) {
+    static std::unordered_map<std::string, DTSShape> weaponCache;
+    auto it = weaponCache.find(path);
+    if (it != weaponCache.end()) return it->second.loaded ? &it->second : nullptr;
+    auto data = Engine::instance().fs().read(path);
+    if (data.empty()) return nullptr;
+    auto& entry = weaponCache[path];
+    entry.name = path;
+    entry.load(data.data(), data.size());
+    return entry.loaded ? &entry : nullptr;
+}
 
 struct Game::VoicePlayback {
     TorchGsm::Decoder decoder;
@@ -6146,6 +6181,16 @@ void World::syncProjectileTrail(int ownerId, const Point3F& pos, const Point3F& 
             emitter.textureDurations.insert(emitter.textureDurations.end(), durations.begin(), durations.end());
         }
         if (!emitter.textures.empty()) emitter.texture = emitter.textures.front();
+        if (getenv("TORCH_PROJ_TRACE")) {
+            const auto& e = emitter.emitter; const auto& pd = emitter.particle;
+            fprintf(stderr, "TRAIL owner=%d period=%d var=%d vel=%d theta=%g-%g orient=%d/%d life=%d inv=%d keys=%zu tex=%s drag=%g grav=%g inh=%g\n",
+                    ownerId, (int)e.ejectionPeriodMS, (int)e.periodVariance, (int)e.ejectionVelocity, (double)e.thetaMin,
+                    (double)e.thetaMax, (int)e.orientParticles, (int)e.orientOnVelocity, (int)pd.lifetimeMS,
+                    (int)pd.useInvAlpha, pd.keys.size(), pd.textures.empty() ? "" : pd.textures[0].c_str(),
+                    (double)pd.dragCoefficient, (double)pd.gravityCoefficient, (double)pd.inheritedVelFactor);
+            for (const auto& k : pd.keys)
+                fprintf(stderr, "  key t=%.2f rgba=%.2f,%.2f,%.2f,%.2f size=%.2f\n", k.time, k.red, k.green, k.blue, k.alpha, k.size * 50.0f);
+        }
         effectEmitters.push_back(std::move(emitter));
         it = std::prev(effectEmitters.end());
     } else {
@@ -6439,10 +6484,18 @@ void World::updateParticles(float dt) {
         } else if (!emitter.burst && !emitter.stopped) {
             // A long frame can cross more than one ejection period. Torque
             // emits each due particle rather than dropping overdue emissions.
+            const Point3F start = emitter.hasLastEmitPos ? emitter.lastEmitPos : emitter.pos;
+            const float span = emitter.age - previousAge;
             while (emitter.age >= emitter.nextEmission &&
                    (emitter.lifetime <= 0.0f || emitter.nextEmission <= emitter.lifetime)) {
                 const float ageOffset = std::max(0.0f, emitter.age - emitter.nextEmission);
-                emitOne(ageOffset, emitter.axis, emitter.pos);
+                // ParticleEmitter::emitParticles(start, end): a particle due part-way
+                // through the frame starts part-way along the emitter's path.
+                const float f = span > 1e-6f ? std::clamp(1.0f - ageOffset / span, 0.0f, 1.0f) : 1.0f;
+                const Point3F base{start.x + (emitter.pos.x - start.x) * f,
+                                   start.y + (emitter.pos.y - start.y) * f,
+                                   start.z + (emitter.pos.z - start.z) * f};
+                emitOne(ageOffset, emitter.axis, base);
                 const float period = std::max(0.001f,
                     ((float)emitter.emitter.ejectionPeriodMS +
                      (random01() * 2.0f - 1.0f) * emitter.emitter.periodVariance) / 1000.0f);
@@ -6451,6 +6504,8 @@ void World::updateParticles(float dt) {
                 if (emitter.particles.size() >= 4096) break;
             }
         }
+        emitter.lastEmitPos = emitter.pos;
+        emitter.hasLastEmitPos = true;
         for (auto& p : emitter.particles) {
             if (!p.active) continue;
             const float particleDt = p.initialAdvance >= 0.0f
@@ -7552,6 +7607,7 @@ void Game::shutdown() {
     shapeViewerShape.destroy();
     for (auto& [key, shape] : demoShapeCache) shape.destroy();
     demoShapeCache.clear();
+    s_demoSkinApplied.clear();
     delete mMenu;
     mMenu = nullptr;
     clearMissionAudio();
@@ -7566,12 +7622,47 @@ void Game::clearMissionAudio() {
     shapeBaseSoundSources.clear();
     for (auto& [ghost, source] : demoJetSoundSources) audio.releaseSource(source);
     demoJetSoundSources.clear();
+    for (auto& [key, source] : s_imageStateSounds) audio.releaseSource(source);
+    s_imageStateSounds.clear();
+    s_imageStateIndex.clear();
+    s_ghostSnapshots.clear();
+    s_boxCenterAnchor.clear();
     for (auto& [ghost, source] : demoVehicleWakeSoundSources) audio.releaseSource(source);
     demoVehicleWakeSoundSources.clear();
     audio.setUnderwater(false);
     audio.clearEnvironmentState();
     for (auto* source : emitterSources) audio.releaseSource(source);
     emitterSources.clear();
+}
+
+// Ghost-sourced sound diagnostics: the first lines of a session say which ghost a sound comes from, whether
+// its profile exists and is positional, and how far it is from the listener. Capped so it cannot flood the log.
+static bool ghostSoundTraceBudget(bool footstep = false) {
+    // Part of the network trace (netTrace = 1 in torch.cfg / TORCH_NET_TRACE).
+    static const bool traceOn = getenv("TORCH_NET_TRACE") != nullptr;
+    if (!traceOn) return false;
+    static int remaining = 300, footstepRemaining = 40; // footsteps are frequent: keep them from hiding the rest
+    int& budget = footstep ? footstepRemaining : remaining;
+    return budget > 0 && budget-- > 0;
+}
+static void traceGhostSound(const char* what, int ghost, int observed, int control, uint32_t profileId,
+                            const std::map<uint32_t, ParsedDataBlock>& blocks, const Point3F& pos,
+                            const Point3F& listener) {
+    if (!ghostSoundTraceBudget(std::strcmp(what, "footstep") == 0)) return;
+    auto it = blocks.find(profileId);
+    const bool found = it != blocks.end();
+    const float dx = pos.x - listener.x, dy = pos.y - listener.y, dz = pos.z - listener.z;
+    Console::instance().printf(LogLevel::Info,
+        "AUDIO %s ghost=%d observed=%d control=%d profile=%u file=%s 3d=%d dist=%.1f pos=(%.1f %.1f %.1f)",
+        what, ghost, observed, control, profileId, found ? it->second.decoded.audioFilename.c_str() : "<missing>",
+        found ? (int)it->second.decoded.audioIs3D : -1, std::sqrt(dx * dx + dy * dy + dz * dz),
+        pos.x, pos.y, pos.z);
+}
+static void traceGhostSoundNote(const char* fmt, int a, int b, int c) {
+    if (!ghostSoundTraceBudget()) return;
+    char line[200];
+    snprintf(line, sizeof(line), fmt, a, b, c);
+    Console::instance().printf(LogLevel::Info, "AUDIO %s", line);
 }
 
 static SoundSource* playNativeAudioProfile(AudioSystem& audio,
@@ -7658,6 +7749,7 @@ void Game::processVoiceCapture() {
 }
 
 void Game::update(float dt) {
+    generateLiveMoves();
     auto& audio = Engine::instance().audio();
     audio.advance(dt);
     const auto voiceNow = std::chrono::steady_clock::now();
@@ -7746,8 +7838,33 @@ void Game::update(float dt) {
                       std::min(demoBlocksDone + std::min(stepBlocks, 500), demoBlocksTotal),
                       demoTicks) - demoTime)
                 : dt * playbackRate;
-            demoInterpolationDt = playbackDt;
-            demoTime = std::min(demoTime + playbackDt, demoTotalTime);
+            if (demoLive) {
+                // Torque renders the last tick interpolated forward by the time since it
+                // (interpolateTick backDelta = 1 - elapsed / tick): the playhead is the newest
+                // move's tick plus the move clock's remainder, so it advances every frame instead
+                // of stalling against the 32 ms edge until the next move is generated.
+                const float previous = demoTime;
+                demoTime = T2Demo::liveRenderTime(demoTotalTime, liveMoveClock, previous);
+                demoInterpolationDt = std::max(0.0f, demoTime - previous);
+            } else {
+                demoInterpolationDt = playbackDt;
+                const float shotPrev = demoTime;
+                demoTime = std::min(demoTime + playbackDt, demoTotalTime);
+                if (const char* shots = getenv("TORCH_SHOT_TIMES")) { // TEMP: screenshots at demo times
+                    for (const char* s = shots; *s;) {
+                        char* end = nullptr;
+                        const float at = strtof(s, &end);
+                        if (end == s) break;
+                        if (shotPrev < at && demoTime >= at) {
+                            char name[64];
+                            snprintf(name, sizeof(name), "shot_%.2f.png", at);
+                            Engine::instance().renderer().queueScreenshot(
+                                std::string(Console::instance().getStringVariable("outputDir", "")) + "/" + name);
+                        }
+                        s = *end == ',' ? end + 1 : end;
+                    }
+                }
+            }
             int blocksThisFrame;
             if (demoStepRequest) {
                 blocksThisFrame = std::min(stepBlocks, 500);
@@ -7792,6 +7909,8 @@ void Game::update(float dt) {
 
                 // Extract position data from move blocks
                 applyDemoMoveView(*block);
+                if (block->type == T2Demo::BlockTypeMove)
+                    demoLastViewTick = T2Demo::playbackBlockTime(demoBlocksDone, demoTicks);
                 applyDemoInfoBlock(*block);
 
                 if (block->type == T2Demo::BlockTypeMove && !demoMatchEnded)
@@ -7803,6 +7922,16 @@ void Game::update(float dt) {
                     demoParser->onSendPacketTrigger();
                 } else if (block->type == T2Demo::BlockTypePacket) {
                     PacketData pd = demoParser->parsePacket(block->data.data(), block->data.size(), demoBlocksDone - 1);
+                    if (demoLive && getenv("TORCH_NET_TRACE") && !pd.events.empty()) {
+                        // The events a server packet carried (by class), to see how far a join's transfer gets.
+                        static int traced = 0;
+                        std::map<std::string, int> counts;
+                        for (const auto& ev : pd.events) ++counts[ev.eventName.empty() ? "class " + std::to_string(ev.classId) : ev.eventName];
+                        std::string text;
+                        for (const auto& [name, count] : counts) text += (text.empty() ? "" : ", ") + name + " x" + std::to_string(count);
+                        if (traced++ < 300)
+                            Console::instance().printf(LogLevel::Info, "NET packet %zu bytes: %s", block->data.size(), text.c_str());
+                    }
                     if (w) {
                         const auto& tracker=demoParser->getGhostTracker();
                         for (int index:tracker.getAllIndices()) {
@@ -7927,6 +8056,7 @@ void Game::update(float dt) {
                     // Consume pending explosions from projectile parsers
                     auto explosions = demoParser->consumeExplosions();
                     for (auto& exp : explosions) {
+                        if (exp.alreadyShown) continue;
                         Point3F expPos = Math::torquePointToYUp({exp.position.x, exp.position.y, exp.position.z});
                         Point3F expNormal = Math::torquePointToYUp({exp.normal.x, exp.normal.y, exp.normal.z});
                         const V12::DecodedDataBlock* projectileData = nullptr;
@@ -8151,8 +8281,12 @@ void Game::update(float dt) {
 
             auto& audio = Engine::instance().audio();
             if (audio.config().enabled) {
-                const Point3F camPos = freeCamActive ? freeCamPos : demoCameraPos;
-                const Point3F camTarget = freeCamActive ? freeCamTarget : demoCameraTarget;
+                // The listener is the camera the scene is drawn from (render space, y up). The demo
+                // camera fields are Torque space and, for a player, only the control packet's
+                // compression point; using them put every positional sound in the wrong place.
+                const auto& view = Engine::instance().renderer();
+                const Point3F camPos = freeCamActive ? freeCamPos : view.cameraPos;
+                const Point3F camTarget = freeCamActive ? freeCamTarget : view.cameraTarget;
                 Point3F forward = {camTarget.x - camPos.x, camTarget.y - camPos.y,
                                    camTarget.z - camPos.z};
                 const float length = std::sqrt(forward.x * forward.x + forward.y * forward.y +
@@ -8680,18 +8814,37 @@ void Game::render(float dt) {
         // Orbit camera for spectator mode
         if (demoFirstPersonCam) {
             if (demoHasPos && demoAuthoredCamera) {
-                camPos = demoCameraPos;
+                camPos = renderCameraPos();
                 camTarget = demoCameraTarget;
                 // Camera::interpolateTick: orbit modes centre on the orbit
                 // object's render world box (or the orbit point), turn by
                 // mRot and pull back per validateEyePoint.
-                const Vec3 forwardT = T2Demo::cameraDirectionFromYawPitch(demoViewYaw, demoViewPitch);
+                const Vec3 forwardT = T2Demo::cameraDirectionFromYawPitch(renderViewYaw(), renderViewPitch());
                 const Point3F forward = Math::torquePointToYUp({forwardT.x, forwardT.y, forwardT.z});
                 const Point3F* center = nullptr;
                 Point3F orbitCenter;
                 if (demoCameraMode == T2Demo::CameraOrbitObject) {
                     auto box = demoBoxCenters.find(demoOrbitGhost);
-                    if (box != demoBoxCenters.end()) center = &box->second;
+                    if (box != demoBoxCenters.end()) {
+                        // Camera::interpolateTick orbits the object's render box *this* frame. The
+                        // stored centre is last frame's; move it by how far the target's interpolated
+                        // position has moved since, or the target shakes against the world.
+                        orbitCenter = box->second;
+                        const GhostEntry* target = demoParser ? demoParser->getGhostTracker().getGhost(demoOrbitGhost) : nullptr;
+                        auto anchorIt = s_boxCenterAnchor.find(demoOrbitGhost);
+                        if (target && anchorIt != s_boxCenterAnchor.end() &&
+                            ObserverParity::isPlayerClass(target->className) && target->prediction.initialized &&
+                            target->mountObject < 0) {
+                            const float now = demoMatchEnded ? demoMatchEndedAt : demoTime;
+                            const float backDelta = std::clamp(1.0f - (now - demoLastPlayerTick) / 0.032f, 0.0f, 1.0f);
+                            const Point3F p = PlayerPrediction::renderPosition(target->prediction, backDelta);
+                            const Point3F moved = Math::torquePointToYUp({p.x - anchorIt->second.x,
+                                                                          p.y - anchorIt->second.y,
+                                                                          p.z - anchorIt->second.z});
+                            orbitCenter = {orbitCenter.x + moved.x, orbitCenter.y + moved.y, orbitCenter.z + moved.z};
+                        }
+                        center = &orbitCenter;
+                    }
                 } else if (demoCameraMode == T2Demo::CameraOrbitPoint) {
                     orbitCenter = Math::torquePointToYUp(demoOrbitPoint);
                     center = &orbitCenter;
@@ -8714,7 +8867,7 @@ void Game::render(float dt) {
                     camPos = {center->x - forward.x * eyeDistance, center->y - forward.y * eyeDistance,
                               center->z - forward.z * eyeDistance};
                 } else {
-                    camPos = Math::torquePointToYUp(demoCameraPos);
+                    camPos = Math::torquePointToYUp(renderCameraPos());
                 }
                 camTarget = {camPos.x + forward.x * 10.0f, camPos.y + forward.y * 10.0f,
                              camPos.z + forward.z * 10.0f};
@@ -8760,14 +8913,14 @@ void Game::render(float dt) {
                             // turned by mHead.z then mHead.x.
                             const auto frame = demoShapeFrames.find(fpIdx);
                             if (g->mountObject >= 0 && frame != demoShapeFrames.end()) {
-                                const Vec3 local = T2Demo::cameraDirectionFromYawPitch(demoHeadZ, demoViewPitch);
+                                const Vec3 local = T2Demo::cameraDirectionFromYawPitch(renderHeadZ(), renderViewPitch());
                                 // The DTS loader's local frame is Torque's with y and z swapped.
                                 const Point3F world = frame->second.transformNormal({local.x, local.z, local.y});
                                 const float len = std::sqrt(world.x * world.x + world.y * world.y + world.z * world.z);
                                 if (len > 1e-6f) aim = {world.x / len, -world.z / len, world.y / len};
                             } else {
-                                const Vec3 view = T2Demo::cameraDirectionFromYawPitch(demoViewYaw + demoHeadZ,
-                                                                                      demoViewPitch);
+                                const Vec3 view = T2Demo::cameraDirectionFromYawPitch(renderViewYaw() + renderHeadZ(),
+                                                                                      renderViewPitch());
                                 aim = {view.x, view.y, view.z};
                             }
                         }
@@ -8788,7 +8941,7 @@ void Game::render(float dt) {
                                 const float backDelta =
                                     std::clamp(1.0f - (now - demoLastPlayerTick) / 0.032f, 0.0f, 1.0f);
                                 const Point3F body = PlayerPrediction::renderPosition(g->prediction, backDelta);
-                                const float half = demoViewYaw * 0.5f;
+                                const float half = renderViewYaw() * 0.5f;
                                 MatrixF model = Math::torqueQuaternionToYUp(
                                     QuatF(0.0f, 0.0f, std::sin(half), std::cos(half)));
                                 if (g->shape->nativeDTS) model = model * Math::nativeDtsFrame();
@@ -8996,6 +9149,14 @@ void Game::render(float dt) {
     r.setCamera(finalCam, camTarget, {0, 1, 0});
     r.config().fov = savedFov; // restore for HUD rendering
 
+    // Render phases for the frame telemetry: each mark closes the phase before it.
+    double zoneAt = Timer::now();
+    const auto zoneMark = [&](FrameTelemetry::Zone zone) {
+        const double now = Timer::now();
+        FrameTelemetry::get().zone(zone, (now - zoneAt) * 1000.0);
+        zoneAt = now;
+    };
+
     // Shadow pass and scene rendering — skip in shape viewer / test shape
     // mode, and when no GameTSCtrl is on the canvas (the commander screen
     // replaces PlayGui).
@@ -9087,6 +9248,7 @@ void Game::render(float dt) {
         r.shadowsActive = false;
     }
 
+    zoneMark(FrameTelemetry::Shadow);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
@@ -9383,6 +9545,7 @@ void Game::render(float dt) {
         }
     }
 
+    zoneMark(FrameTelemetry::World);
     // Render demo ghost objects as 3D shapes
     if (demoPlaying && demoParser) {
         // Ensure default shader is bound for ghost rendering
@@ -9392,11 +9555,51 @@ void Game::render(float dt) {
         const GhostTracker& gt = demoMatchEnded ? demoEndedGhosts : demoParser->getGhostTracker();
         std::vector<int> indices = gt.getAllIndices();
         w->beginProjectileTrailSync();
+        // The client's own impact: play the projectile's explosion where its simulated
+        // flight ended and hide it. The server's explosion for the same flight is then
+        // skipped (DemoPendingExplosion::alreadyShown).
+        auto clientExplodeProjectile = [&](GhostEntry& ghost, const V12::DecodedDataBlock& data,
+                                           const Point3F& posYUp, const Point3F& normalYUp) {
+            ghost.clientExploded = true;
+            ghost.exploded = true;
+            if (demoMatchEnded) return;
+            const auto& dataBlocks = demoParser->getInitialBlock().dataBlocks;
+            auto explosionIt = dataBlocks.find(data.projectileExplosionRef);
+            const V12::DecodedDataBlock* explosionData =
+                explosionIt != dataBlocks.end() ? &explosionIt->second.decoded : nullptr;
+            w->spawnExplosionEffect(posYUp, &data, explosionData, &dataBlocks, normalYUp,
+                                    (int)std::floor(demoTime / 0.032f), true);
+        };
         demoLights.clear();
         for (int idx : indices) {
             const GhostEntry* g = gt.getGhost(idx);
             r.shadowCapture = nullptr;
             if (!g) continue;
+            struct ClassTimer {
+                const GhostEntry* ghost; int index; double start = Timer::now();
+                double worstMs = 0.0; const char* worstStage = "(tail)"; double stageAt = start;
+                ~ClassTimer() {
+                    const double now = Timer::now();
+                    const double total = (now - start) * 1000.0;
+                    ghostClassCost()[ghost->className] += total;
+                    if (total > 80.0 && getenv("TORCH_NET_TRACE")) {
+                        const double tail = (now - stageAt) * 1000.0;
+                        if (tail > worstMs) { worstMs = tail; worstStage = "(after last mark)"; }
+                        Console::instance().printf(LogLevel::Info,
+                            "NET slow ghost draw: %s idx %d shape '%s' skin '%s' %.0f ms (slowest stage '%s' %.0f ms)",
+                            ghost->className.c_str(), index, ghost->shapeName.c_str(), ghost->skinName.c_str(),
+                            total, worstStage, worstMs);
+                    }
+                }
+            } classTimer{g, idx};
+            const bool stagePlayer = g->className == "Player";
+            const auto stageMark = [&](const char* stageName) {
+                const double t = Timer::now();
+                const double spanMs = (t - classTimer.stageAt) * 1000.0;
+                if (spanMs > classTimer.worstMs) { classTimer.worstMs = spanMs; classTimer.worstStage = stageName; }
+                classTimer.stageAt = t;
+                if (stagePlayer) ghostClassCost()[std::string("P.") + stageName] += spanMs;
+            };
             if (ghostClassIs(g->className, "ForceFieldBare")) {
                 w->syncForceFieldGhost(idx, g->forceFieldState, g->forceFieldPosition,
                                        g->forceFieldStateUpdates);
@@ -9433,30 +9636,44 @@ void Game::render(float dt) {
                 mg->renderRotation = g->rotation;
                 mg->prevPosition = p;
                 mg->spawnTime = demoTime;
+                s_ghostSnapshots.erase(idx);
             } else {
-                float lerpFactor = 1.0f - expf(-12.0f * demoInterpolationDt);
-                mg->renderPos.x += (p.x - mg->renderPos.x) * lerpFactor;
-                mg->renderPos.y += (p.y - mg->renderPos.y) * lerpFactor;
-                mg->renderPos.z += (p.z - mg->renderPos.z) * lerpFactor;
-
-                // Interpolate rotation via exponential smoothing + renormalization
+                // Snapshot interpolation (t2-mapper interpolateEntity): draw between the last two
+                // network states over the interval they arrived at, a step behind the newest, so
+                // the object moves every frame at its real speed instead of easing after packets.
+                auto& snap = s_ghostSnapshots[idx];
+                const float now = demoMatchEnded ? demoMatchEndedAt : demoTime;
+                const bool moved = !snap.valid || p.x != snap.cur.x || p.y != snap.cur.y || p.z != snap.cur.z ||
+                    (g->hasRotation && (g->rotation.x != snap.curRot.x || g->rotation.y != snap.curRot.y ||
+                                        g->rotation.z != snap.curRot.z || g->rotation.w != snap.curRot.w));
+                if (!snap.valid) {
+                    snap = {true, p, p, g->rotation, g->rotation, now, 0.032f};
+                } else if (moved) {
+                    const float seen = now - snap.curTime;
+                    // A teleport or a long silence starts over rather than sliding across the map.
+                    const float jump = std::sqrt((p.x - snap.cur.x) * (p.x - snap.cur.x) +
+                                                 (p.y - snap.cur.y) * (p.y - snap.cur.y) +
+                                                 (p.z - snap.cur.z) * (p.z - snap.cur.z));
+                    if (seen > 0.5f || jump > 60.0f) {
+                        snap.prev = p; snap.prevRot = g->rotation;
+                    } else {
+                        // Continue from where it is drawn now, so a late packet does not snap.
+                        snap.prev = mg->renderPos; snap.prevRot = mg->renderRotation;
+                    }
+                    snap.cur = p; snap.curRot = g->rotation;
+                    snap.interval = std::clamp(seen, 0.016f, 0.25f);
+                    snap.curTime = now;
+                }
+                const float t = std::clamp((now - snap.curTime) / snap.interval, 0.0f, 1.0f);
+                mg->renderPos = {snap.prev.x + (snap.cur.x - snap.prev.x) * t,
+                                 snap.prev.y + (snap.cur.y - snap.prev.y) * t,
+                                 snap.prev.z + (snap.cur.z - snap.prev.z) * t};
                 if (g->hasRotation) {
-                    Vec4 target = g->rotation;
-                    float dot = mg->renderRotation.x * target.x +
-                                mg->renderRotation.y * target.y +
-                                mg->renderRotation.z * target.z +
-                                mg->renderRotation.w * target.w;
-                    if (dot < 0) { target.x = -target.x; target.y = -target.y; target.z = -target.z; target.w = -target.w; }
-                    mg->renderRotation.x += (target.x - mg->renderRotation.x) * lerpFactor;
-                    mg->renderRotation.y += (target.y - mg->renderRotation.y) * lerpFactor;
-                    mg->renderRotation.z += (target.z - mg->renderRotation.z) * lerpFactor;
-                    mg->renderRotation.w += (target.w - mg->renderRotation.w) * lerpFactor;
-                    float invLen = 1.0f / sqrtf(mg->renderRotation.x * mg->renderRotation.x +
-                                                 mg->renderRotation.y * mg->renderRotation.y +
-                                                 mg->renderRotation.z * mg->renderRotation.z +
-                                                 mg->renderRotation.w * mg->renderRotation.w);
-                    mg->renderRotation.x *= invLen; mg->renderRotation.y *= invLen;
-                    mg->renderRotation.z *= invLen; mg->renderRotation.w *= invLen;
+                    Vec4 a = snap.prevRot, b = snap.curRot;
+                    if (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0) { b.x = -b.x; b.y = -b.y; b.z = -b.z; b.w = -b.w; }
+                    Vec4 q{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
+                    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+                    if (len > 1e-6f) mg->renderRotation = {q.x / len, q.y / len, q.z / len, q.w / len};
                 }
             }
             rp = mg->renderPos;
@@ -9475,6 +9692,9 @@ void Game::render(float dt) {
                     mg->renderRotation = {0.0f, 0.0f, std::sin(half), std::cos(half)};
                 }
             }
+            if (idx == controlGhostIndex && getenv("TORCH_POS_TRACE"))
+                fprintf(stderr, "POS %.3f %.3f %.3f %.3f server %.3f %.3f %.3f vel %.2f %.2f %.2f\n", demoTime, rp.x, rp.y, rp.z, p.x, p.y, p.z,
+                        mg->velocity.x, mg->velocity.y, mg->velocity.z);
             // LinearProjectile::createSegments / interpolateTick: the ghost
             // carries its initial position and direction; the client flies it
             // at the dry (or, fired underwater, wet) muzzle speed plus the
@@ -9499,14 +9719,25 @@ void Game::render(float dt) {
                             {mg->linearVelocity.x, mg->linearVelocity.y, mg->linearVelocity.z});
                         const float vlen = std::sqrt(velYUp.x * velYUp.x + velYUp.y * velYUp.y + velYUp.z * velYUp.z);
                         float endTime = lifetime;
+                        mg->linearEndsInHit = false;
+                        mg->linearEndPoint = {startYUp.x + velYUp.x * lifetime, startYUp.y + velYUp.y * lifetime,
+                                              startYUp.z + velYUp.z * lifetime};
                         if (vlen > 1e-4f && w) {
-                            const Point3F endYUp{startYUp.x + velYUp.x * lifetime, startYUp.y + velYUp.y * lifetime,
-                                                 startYUp.z + velYUp.z * lifetime};
                             ProjectilePhysics::RayHit hit;
-                            if (castStaticRay(*w, startYUp, endYUp, hit)) endTime = hit.t * lifetime;
+                            if (castStaticRay(*w, startYUp, mg->linearEndPoint, hit)) {
+                                endTime = hit.t * lifetime;
+                                mg->linearEndsInHit = true;
+                                mg->linearEndPoint = hit.point;
+                                mg->linearEndNormal = hit.normal;
+                            }
                         }
                         mg->linearEndTime = endTime;
                         mg->linearSegmentValid = true;
+                        if (getenv("TORCH_PROJ_TRACE"))
+                            fprintf(stderr, "LSEG t=%.3f idx=%d start=%.1f,%.1f,%.1f dir=%.3f,%.3f,%.3f excess=%.1f,%.1f,%.1f speed=%.1f life=%.2f end=%.3f currTick=%d\n",
+                                    demoTime, idx, mg->linearStart.x, mg->linearStart.y, mg->linearStart.z,
+                                    mg->linearDir.x, mg->linearDir.y, mg->linearDir.z, mg->linearExcess.x,
+                                    mg->linearExcess.y, mg->linearExcess.z, speed, lifetime, endTime, (int)mg->linearCurrTick);
                         // A fresh initial update (possibly a reused ghost index).
                         mg->spawnTime = demoMatchEnded ? demoMatchEndedAt : demoTime;
                         mg->flareSpikes.clear();
@@ -9519,6 +9750,14 @@ void Game::render(float dt) {
                           mg->linearStart.z + mg->linearVelocity.z * t};
                     mg->renderPos = rp;
                     mg->velocity = mg->linearVelocity;
+                    // LinearProjectile::processTick: reaching the segment's end explodes the
+                    // projectile on the client (at the hit, or at death with explodeOnDeath)
+                    // instead of holding it there until the server's explosion arrives.
+                    if (age >= mg->linearEndTime && !mg->clientExploded &&
+                        (mg->linearEndsInHit || data.projectileExplodeOnDeath)) {
+                        clientExplodeProjectile(*mg, data, mg->linearEndPoint, mg->linearEndNormal);
+                        continue;
+                    }
                 }
             }
             // GrenadeProjectile::processTick for grenades, mortar shells,
@@ -9539,6 +9778,7 @@ void Game::render(float dt) {
                             {mg->ballisticSentPos.x, mg->ballisticSentPos.y, mg->ballisticSentPos.z});
                         mg->ballisticVel = Math::torquePointToYUp(
                             {mg->ballisticSentVel.x, mg->ballisticSentVel.y, mg->ballisticSentVel.z});
+                        mg->ballisticPrevPos = mg->ballisticPos;
                         mg->ballisticTime = now;
                         mg->ballisticStopped = false;
                         mg->ballisticFresh = false;
@@ -9550,18 +9790,32 @@ void Game::render(float dt) {
                         return castStaticRay(*w, a, b, hit);
                     };
                     int guard = 0;
-                    while (!mg->ballisticStopped && now - mg->ballisticTime >= ProjectilePhysics::TickSeconds &&
-                           guard++ < 64) {
+                    // Simulate one tick ahead of the playhead and draw between the last two
+                    // ticks, so the shell (and its trail emitter) moves every frame.
+                    while (!mg->ballisticStopped && now >= mg->ballisticTime && guard++ < 64) {
+                        mg->ballisticPrevPos = mg->ballisticPos;
                         mg->ballisticStopped = !ProjectilePhysics::stepBallistic(
                             mg->ballisticPos, mg->ballisticVel,
                             mg->ballisticCoast ? 0.0f : getGravity() * data.grenadeGravityMod,
                             data.grenadeElasticity, data.grenadeFriction,
-                            mg->ballisticCoast || mg->ballisticAgeTicks > armedTick, cast);
+                            mg->ballisticCoast || mg->ballisticAgeTicks > armedTick, cast,
+                            &mg->ballisticContactNormal);
                         mg->ballisticTime += ProjectilePhysics::TickSeconds;
                         ++mg->ballisticAgeTicks;
                     }
-                    if (guard >= 64) mg->ballisticTime = now; // long pause: resync the clock
-                    const Point3F torque{mg->ballisticPos.x, -mg->ballisticPos.z, mg->ballisticPos.y};
+                    if (guard >= 64) mg->ballisticTime = now + ProjectilePhysics::TickSeconds; // long pause: resync
+                    // GrenadeProjectile: the first armed contact explodes the shell on the client
+                    // once the playhead reaches the tick it hit on.
+                    if (mg->ballisticStopped && now >= mg->ballisticTime && !mg->clientExploded) {
+                        clientExplodeProjectile(*mg, data, mg->ballisticPos, mg->ballisticContactNormal);
+                        continue;
+                    }
+                    const float tickT =
+                        std::clamp(1.0f - (mg->ballisticTime - now) / ProjectilePhysics::TickSeconds, 0.0f, 1.0f);
+                    const Point3F& a = mg->ballisticPrevPos;
+                    const Point3F& b = mg->ballisticPos;
+                    const Point3F drawn{a.x + (b.x - a.x) * tickT, a.y + (b.y - a.y) * tickT, a.z + (b.z - a.z) * tickT};
+                    const Point3F torque{drawn.x, -drawn.z, drawn.y};
                     rp = {torque.x, torque.y, torque.z};
                     mg->renderPos = rp;
                     mg->velocity = {mg->ballisticVel.x, -mg->ballisticVel.z, mg->ballisticVel.y};
@@ -9580,7 +9834,10 @@ void Game::render(float dt) {
                     mg->itemSimPos = mg->itemSimPrevPos = g->position;
                     mg->itemSimVel = g->itemVelocity;
                     mg->itemSimAtRest = g->itemAtRest || g->itemStatic;
-                    mg->itemSimTime = now;
+                    // Item::unpackUpdate: step forward the connection's latency (maxLatencyTicks) at once;
+                    // the tick loop below runs the backlog this frame.
+                    mg->itemSimTime = now - (mg->itemSimAtRest ? 0 : latencyTicks("$Item::maxLatencyTicks")) *
+                                                ItemPhysics::TickSeconds;
                 }
                 if (block != blocks.end() && g->itemPositionUpdates > 0) {
                     const auto& data = block->second.decoded;
@@ -9643,6 +9900,11 @@ void Game::render(float dt) {
                   if (projectileIt != dataBlocks.end()) {
                       const auto& projectileData = projectileIt->second.decoded;
                       visualData = &projectileData;
+                      if (getenv("TORCH_PROJ_TRACE"))
+                          fprintf(stderr, "PROJ t=%.3f idx=%d %s db=%d shape=%s mat=%d rp=%.1f,%.1f,%.1f lin=%d bal=%d cam=%.1f,%.1f,%.1f\n",
+                                  demoTime, idx, g->className.c_str(), g->datablockId, projectileData.shapeFile.c_str(),
+                                  (int)projectileData.projectileMaterial, rp.x, rp.y, rp.z, (int)mg->hasLinearFlight,
+                                  (int)mg->hasBallistic, r.cameraPos.x, r.cameraPos.y, r.cameraPos.z);
                      if (projectileData.hasProjectileScale) {
                          mg->projectileScale = {
                              std::isfinite(projectileData.projectileScale.x) && projectileData.projectileScale.x > 0.0f
@@ -10322,6 +10584,7 @@ void Game::render(float dt) {
                     continue;
                 }
 
+            stageMark("resolve");
             // Resolve the shape against the ghost's current datablock. Player
             // armor switches replace PlayerData on the ghost while preserving
             // its id, so a one-time shape load leaves the old armor visible.
@@ -10360,6 +10623,7 @@ void Game::render(float dt) {
                 }
             }
 
+            stageMark("shadowSubmitPrep");
             // Players and vehicles cast projected shadows; a mounted object's
             // shadow belongs to its vehicle.
             static std::vector<ShadowCaptureDraw> shadowDraws;
@@ -10373,16 +10637,25 @@ void Game::render(float dt) {
             Point3F zapOrigin{};
             size_t zapDrawCount = 0;
             if (shape && shape->loaded) {
+                stageMark("skin");
                 // Apply skin textures on first render (player ghosts only)
                 if (!mg->skinApplied && !g->skinName.empty() &&
                     ObserverParity::isPlayerClass(g->className)) {
-                    if (shape->applySkin(g->skinName))
-                        Console::instance().printf(LogLevel::Debug,
-                            "Ghost[%d]: applied skin '%s' to shape '%s'",
-                            idx, g->skinName.c_str(), shape->name.c_str());
+                    // demoShapeCache holds one shape per (class, datablock, skin), so a respawned
+                    // ghost reuses textures an earlier ghost already applied: redoing it reads and
+                    // decodes every skin texture again (~300 ms per bot respawn).
+                    auto applied = s_demoSkinApplied.find(shape);
+                    if (applied == s_demoSkinApplied.end() || applied->second != g->skinName) {
+                        if (shape->applySkin(g->skinName))
+                            Console::instance().printf(LogLevel::Debug,
+                                "Ghost[%d]: applied skin '%s' to shape '%s'",
+                                idx, g->skinName.c_str(), shape->name.c_str());
+                        s_demoSkinApplied[shape] = g->skinName;
+                    }
                     mg->skinApplied = true;
                 }
 
+                stageMark("matrix");
                 // Build model matrix
                 bool isPlayer = ObserverParity::isPlayerClass(g->className);
                 // The recorder's own player turns with its moves (the server
@@ -10390,9 +10663,9 @@ void Game::render(float dt) {
                 const bool recorderView = isPlayer && idx == controlGhostIndex && demoHasOrientation &&
                                           g->mountObject < 0;
                 if (recorderView) {
-                    const float half = demoViewYaw * 0.5f;
+                    const float half = renderViewYaw() * 0.5f;
                     mg->renderRotation = {0.0f, 0.0f, std::sin(half), std::cos(half)};
-                    mg->headPitch = std::clamp(demoViewPitch / (Math::PI * 0.494f), -1.0f, 1.0f);
+                    mg->headPitch = std::clamp(renderViewPitch() / (Math::PI * 0.494f), -1.0f, 1.0f);
                 }
                 MatrixF model;
                 if (g->hasRotation || recorderView) {
@@ -10436,6 +10709,7 @@ void Game::render(float dt) {
                         localCenter = {(lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f};
                     }
                     demoBoxCenters[idx] = (model * shape->upOrientation()).transform(localCenter);
+                    s_boxCenterAnchor[idx] = rp; // the render position this centre was placed at
                 }
                 shadowCaster = (isPlayer || ObserverParity::isVehicleClass(g->className)) &&
                                g->mountObject < 0;
@@ -10530,6 +10804,7 @@ void Game::render(float dt) {
                     }
                 }
 
+                stageMark("selectAnim");
                 // Select the sequence by the index transmitted in the
                 // ShapeBase thread state. The DTS owns its sequence names.
                 const DTSShape::Animation* animation = nullptr;
@@ -10641,12 +10916,15 @@ void Game::render(float dt) {
                                     const Point3F normal = terrainNormalFromHeights(
                                         w->getHeight(pos.x - 1.0f, pos.z), w->getHeight(pos.x + 1.0f, pos.z),
                                         w->getHeight(pos.x, pos.z - 1.0f), w->getHeight(pos.x, pos.z + 1.0f));
+                                    stageMark("foot.material");
                                     if (data.playerFootPuffEmitter)
                                         w->addFootPuff(pos, data.playerFootPuffEmitter, data.playerFootPuffRadius,
                                                        data.playerFootPuffNumParts, material->puffColor, blocks);
+                                    stageMark("foot.puff");
                                     if (data.playerDecalData)
                                         w->addFootprint({pos.x, height, pos.z}, normal, forward,
                                                         data.playerDecalData, blocks);
+                                    stageMark("foot.decal");
                                 }
                             }
                         }
@@ -10659,13 +10937,20 @@ void Game::render(float dt) {
                             const Point3F soundPos = Math::torquePointToYUp({rp.x, rp.y, rp.z});
                             auto play = [&](int slot) {
                                 const int index = 2 + slot * 2 + (left ? 0 : 1);
-                                if (index < (int)data.playerSounds.size())
+                                if (index >= (int)data.playerSounds.size())
+                                    traceGhostSoundNote("footstep skipped: ghost=%d slot=%d playerSounds=%d", idx, index,
+                                                        (int)data.playerSounds.size());
+                                if (index < (int)data.playerSounds.size()) {
+                                    traceGhostSound("footstep", idx, spectateGhostIndex, controlGhostIndex, (uint32_t)data.playerSounds[index],
+                                                    blocks, soundPos, freeCamActive ? freeCamPos : Engine::instance().renderer().cameraPos);
                                     playNativeAudioProfile(audio, blocks, data.playerSounds[index], soundPos);
+                                }
                             };
                             if (waterCoverage == 0.0f) play(sound >= 0 && sound <= 3 ? sound : 1);
                             else if (waterCoverage < data.playerFootSplashHeight) play(4);
                             else if (waterCoverage < 1.0f) play(5);
                             else { play(6); play(7); }
+                            stageMark("foot.sound");
                         }
                     }
                     // Player::updateJetting: jet dust on the terrain below
@@ -10685,6 +10970,7 @@ void Game::render(float dt) {
                         }
                     }
                 }
+                stageMark("threads");
                 // Every live shape thread plays, each on its own clock: the
                 // first as the primary sequence, the others as layers.
                 DTSShape::BlendThread threadLayers[4];
@@ -10707,6 +10993,7 @@ void Game::render(float dt) {
                     }
                 }
 
+                stageMark("nodes");
                 // Node overrides for turret barrel and player head
                  DTSShape::NodeOverride overrides[64];
                  int numOverrides = 0;
@@ -10846,6 +11133,7 @@ void Game::render(float dt) {
                 }
                 for (int i = 0; i < numThreadLayers && numBlends < 12; ++i)
                     blends[numBlends++] = threadLayers[i];
+                stageMark("drawPose");
                 // A shape with no running sequence of its own renders its
                 // first layered thread as the primary.
                 int primaryBlend = 0;
@@ -10859,6 +11147,25 @@ void Game::render(float dt) {
                 mg->hasRenderModel = true;
                 w->applyShapeLighting(*shape, mg->shapeLight, model * shape->upOrientation(),
                                       dt * 1000.0f);
+                // Outside the view (with a generous margin for shadows and animation overshoot):
+                // keep sampling the pose for mounted objects but submit no meshes.
+                const bool culledFromView = [&]() {
+                    static const bool cullingOff = getenv("TORCH_NO_CULL") != nullptr;
+                    if (cullingOff || idx == controlGhostIndex || !shape->loaded) return false;
+                    const MatrixF& view = r.viewMatrix();
+                    const MatrixF& proj = r.projectionMatrix();
+                    const Point3F c = view.transform(
+                        (model * shape->upOrientation()).transform(shape->boundsCenter()));
+                    const float rad = shape->boundsRadius() * 1.25f + 6.0f;
+                    const float a = proj.m[0][0], b = proj.m[1][1];
+                    if (-c.z + rad < 0.0f) return true;
+                    if (a * c.x - c.z < -rad * std::sqrt(a * a + 1.0f)) return true;
+                    if (-a * c.x - c.z < -rad * std::sqrt(a * a + 1.0f)) return true;
+                    if (b * c.y - c.z < -rad * std::sqrt(b * b + 1.0f)) return true;
+                    if (-b * c.y - c.z < -rad * std::sqrt(b * b + 1.0f)) return true;
+                    return false;
+                }();
+                shape->cullDraw = culledFromView;
                 if (animation) {
                     const int animationIndexNow = (int)(animation - shape->animations.data());
                     const float animationTimeNow = animationPosition * animation->duration;
@@ -10901,14 +11208,16 @@ void Game::render(float dt) {
                                                 numBlends - primaryBlend, DTSShape::SelectDetail);
                     shape->transition = {};
                     shape->maskedNodes.clear();
-                } else {
+                } else if (!culledFromView) {
                     shape->render(DTSShape::SelectDetail, numOverrides > 0 ? overrides : nullptr,
                                   numOverrides);
                 }
+                shape->cullDraw = false;
                 drawShieldImpact(idx,*g,model,*shape,(float)demoTime);
                 shape->cloakTextureOverride = nullptr;
                 shape->alphaScale = 1.0f;
                 zapDrawCount = shadowDraws.size();
+                stageMark("mountNodes");
                 // This pose's mount nodes, for objects mounted on this ghost.
                 {
                     MountFrames& frames = demoMountFrames[idx];
@@ -10956,6 +11265,7 @@ void Game::render(float dt) {
                     }
                 }
 
+                stageMark("jets");
                 // Player::updateJet loops PlayerData jetSound while jetting.
                 if (isPlayer) {
                     auto& audio = Engine::instance().audio();
@@ -11167,6 +11477,7 @@ void Game::render(float dt) {
                     }
                 }
 
+                stageMark("weapons");
                 // Render mounted weapons for player ghosts
                 if (isPlayer) {
                     for (int img = 0; img < 8; img++) {
@@ -11193,22 +11504,7 @@ void Game::render(float dt) {
                         }
                         if (!wPath) continue;
 
-                        // Load weapon shape (cached)
-                        static std::unordered_map<std::string, DTSShape> weaponCache;
-                        auto it = weaponCache.find(wPath);
-                        DTSShape* wShape = nullptr;
-                        if (it != weaponCache.end()) {
-                            wShape = &it->second;
-                        } else {
-                            auto& fs = Engine::instance().fs();
-                            auto data = fs.read(wPath);
-                            if (!data.empty()) {
-                                auto& entry = weaponCache[wPath];
-                                entry.name = wPath;
-                                entry.load(data.data(), data.size());
-                                if (entry.loaded) wShape = &entry;
-                            }
-                        }
+                        DTSShape* wShape = demoWeaponShape(wPath);
                         if (!wShape || !wShape->loaded) continue;
 
                         auto affineToYUp = [](const V12AffineTransform& affine) {
@@ -11316,6 +11612,7 @@ void Game::render(float dt) {
                 else
                     drawShockZap(r, shadowDraws, zapDrawCount, zapOrigin, age, zapIt->second);
             }
+            stageMark("shadowRender");
             // Shadow::render: cloaked objects cast none.
             if (shadowCaster && !(mg->cloakLevel > 0.0f)) {
                 const float dist = std::sqrt((r.cameraPos.x - shadowCenter.x) * (r.cameraPos.x - shadowCenter.x) +
@@ -11354,6 +11651,7 @@ void Game::render(float dt) {
 
     }
 
+    zoneMark(FrameTelemetry::DemoGhosts);
     // Render live network ghosts (multiplayer)
     if (!demoPlaying && liveGhosts.size() > 0 && activeConn && activeConn->isConnected()) {
         auto* defShader = ShaderManager::getDefaultShader();
@@ -11569,6 +11867,7 @@ void Game::render(float dt) {
         r.drawLineStrip(demoPath, {0.2f, 0.8f, 0.2f, 0.6f});
     }
 
+    zoneMark(FrameTelemetry::LiveGhosts);
     // The HUD switches to its 2D projection, so it draws after every 3D
     // pass (world, demo and live ghosts).
     // Several world renderers change the blend function for additive passes;
@@ -11578,6 +11877,7 @@ void Game::render(float dt) {
     if (hud && !mapperMode && (gameState == Playing ||
                                (gameState == Dead && !demoPlaying)))
         hud->render(this);
+    zoneMark(FrameTelemetry::Hud);
 
     // Mapper uses the normal script bootstrap for asset/datablock definitions,
     // but its output is a world-only inspection frame.
@@ -11588,6 +11888,7 @@ void Game::render(float dt) {
         eng2.guiRenderer().render();
         glEnable(GL_DEPTH_TEST);
     }
+    zoneMark(FrameTelemetry::Gui);
 
     r.endFrame();
 }
@@ -12608,9 +12909,42 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
     const auto& blocks = demoParser->getInitialBlock().dataBlocks;
     GhostTracker& tracker = demoParser->getMutableGhostTracker();
     auto& audio = Engine::instance().audio();
+    for (auto it = s_imageStateSounds.begin(); it != s_imageStateSounds.end();) {
+        if (tracker.getGhost((int)(it->first / 8))) { ++it; continue; }
+        audio.releaseSource(it->second);
+        it = s_imageStateSounds.erase(it);
+    }
+    {
+        static double lastPresence = -10.0;
+        const double nowSec = Timer::now();
+        if (nowSec - lastPresence >= 5.0 && ghostSoundTraceBudget(true)) {
+            lastPresence = nowSec;
+            Console::instance().printf(LogLevel::Info,
+                "AUDIO tracker ghosts=%zu control=%d(present=%d) server=%u(present=%d synced=%d) live=%d",
+                tracker.getAllIndices().size(), controlGhostIndex,
+                (int)(tracker.getGhost(controlGhostIndex) != nullptr), (unsigned)serverPlayerGhostIndex,
+                (int)(tracker.getGhost((int)serverPlayerGhostIndex) != nullptr), (int)serverPlayerGhostSynced,
+                (int)demoLive);
+        }
+    }
     for (int index : tracker.getAllIndices()) {
         GhostEntry* g = tracker.getMutableGhost(index);
         if (!g) continue;
+        // Diagnostics for the player's own ghost: what its weapon image receives.
+        if (index == controlGhostIndex || (serverPlayerGhostSynced && (uint32_t)index == serverPlayerGhostIndex)) {
+            static double lastOwnTrace = -10.0;
+            const double nowSec = Timer::now();
+            if (nowSec - lastOwnTrace >= 1.0 && ghostSoundTraceBudget(true)) {
+                lastOwnTrace = nowSec;
+                const auto& img = g->mountedImages[0];
+                Console::instance().printf(LogLevel::Info,
+                    "AUDIO own ghost=%d control=%d server=%u class=%s pos=%d img0{db=%d valid=%d trig=%d fire=%d loaded=%d ammo=%d} "
+                    "input{fire=%d alt=%d} live=%d",
+                    index, controlGhostIndex, (unsigned)serverPlayerGhostIndex, g->className.c_str(), (int)g->hasPosition,
+                    (int)img.datablockId, (int)img.animation.valid(), (int)img.triggerDown, img.fireCount,
+                    (int)img.loaded, (int)img.ammo, (int)currentInput.fire, (int)currentInput.altFire, (int)demoLive);
+            }
+        }
         // ShapeBase::updateImageState for each mounted image.
         for (int slot = 0; slot < 8; ++slot) {
             auto& image = g->mountedImages[slot];
@@ -12622,8 +12956,17 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
                 image.animation = WeaponImage::Animation(std::move(states), tickTime,
                     (uint32_t)(index * 8 + slot + 1) * 2654435761u);
                 image.animationDatablock = image.datablockId;
+                // ShapeBase::unpackUpdate sets an image that arrives with the ghost's initial
+                // update without its entry sound: a turret scoping in must not play "activate".
+                if (image.initialMount) image.animation.takeSounds();
             }
-            if (!image.animation.valid()) continue;
+            if (!image.animation.valid()) {
+                static std::set<std::tuple<int, int, int>> reported;
+                if (reported.insert({index, slot, (int)image.datablockId}).second)
+                    traceGhostSoundNote("image has no state machine: ghost=%d slot=%d datablock=%d", index, slot,
+                                        image.datablockId);
+                continue;
+            }
             WeaponImage::Flags flags;
             flags.triggerDown = image.triggerDown;
             flags.loaded = image.loaded;
@@ -12631,15 +12974,47 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
             flags.wet = image.wet;
             flags.target = image.target;
             flags.fireCount = image.fireCount;
-            image.animation.advance(tickTime, flags, image.forceFire);
-            image.forceFire = false;
-            // State-entry sounds (setImageState), one-shot at the owner.
-            for (int profile : image.animation.takeSounds()) {
-                if (!audio.isInitialized() || !g->hasPosition || profile <= 0) continue;
-                playNativeAudioProfile(audio, demoParser->getInitialBlock().dataBlocks,
-                    (uint32_t)profile,
-                    Math::torquePointToYUp({g->position.x, g->position.y, g->position.z}));
+            // Player::updateMove on the client's own control object: fire and alt-fire drive image
+            // slots 0 and 1 from the local move, so its weapon fires (and sounds) on the click.
+            if (demoLive && index == controlGhostIndex && ObserverParity::isPlayerClass(g->className) &&
+                g->damageState == 0 && slot < 2) {
+                flags.predicted = true;
+                flags.triggerDown = liveTrigger[slot];
             }
+            image.animation.advance(tickTime, flags, image.forceFire && !flags.predicted);
+            image.forceFire = false;
+            // State-entry sounds (setImageState) play at the owner. Entering a different state ends the
+            // previous state's looping sound, as ShapeBase::setImageState stops it.
+            const int64_t soundKey = (int64_t)index * 8 + slot;
+            const int stateNow = image.animation.state().stateIndex;
+            auto lastState = s_imageStateIndex.find(soundKey);
+            const bool stateChanged = lastState == s_imageStateIndex.end() || lastState->second != stateNow;
+            s_imageStateIndex[soundKey] = stateNow;
+            const std::vector<int> entrySounds = image.animation.takeSounds();
+            if (stateChanged || !entrySounds.empty()) {
+                auto looping = s_imageStateSounds.find(soundKey);
+                if (looping != s_imageStateSounds.end()) {
+                    audio.releaseSource(looping->second);
+                    s_imageStateSounds.erase(looping);
+                }
+            }
+            for (int profile : entrySounds) {
+                if (!audio.isInitialized() || !g->hasPosition || profile <= 0) continue;
+                const Point3F imageSoundPos =
+                    Math::torquePointToYUp({g->position.x, g->position.y, g->position.z});
+                const auto& soundBlocks = demoParser->getInitialBlock().dataBlocks;
+                traceGhostSound("imageState", index, spectateGhostIndex, controlGhostIndex, (uint32_t)profile,
+                                soundBlocks, imageSoundPos, freeCamActive ? freeCamPos : Engine::instance().renderer().cameraPos);
+                const auto profileBlock = soundBlocks.find((uint32_t)profile);
+                const bool loops = profileBlock != soundBlocks.end() && profileBlock->second.decoded.audioLooping;
+                if (SoundSource* source = playNativeAudioProfile(audio, soundBlocks, (uint32_t)profile,
+                                                                 imageSoundPos, false, loops)) {
+                    if (loops) s_imageStateSounds[soundKey] = source;
+                }
+            }
+            // A looping state sound follows its ghost.
+            if (auto looping = s_imageStateSounds.find(soundKey); looping != s_imageStateSounds.end() && g->hasPosition)
+                looping->second->setPosition(Math::torquePointToYUp({g->position.x, g->position.y, g->position.z}));
         }
         if (!g->hasPosition || !ObserverParity::isPlayerClass(g->className)) continue;
         float runSurfaceAngle = 0.0f;
@@ -12980,6 +13355,20 @@ bool Game::playDemo(const char* path) {
     Console::instance().printf(LogLevel::Info,
         "  Total blocks: %d, move ticks: %d (%.1f seconds)",
         totalBlocks, demoParser->getMoveTicksBefore().back(), demoTotalTime);
+    // recordings.cs getState ends with GRAVITY: the server's gravity at the recording's start (until a
+    // GravityEvent changes it). Without it the recorder falls at the default -20 and drifts off its path.
+    {
+        const auto& values = demoParser->getInitialBlock().demoValues;
+        if (!values.empty()) {
+            char* end = nullptr;
+            const float recorded = strtof(values.back().c_str(), &end);
+            if (end != values.back().c_str() && *end == '\0' && recorded < -1.0f && recorded > -200.0f) {
+                Console::instance().printf(LogLevel::Info, "Demo gravity: %.2f", recorded);
+                setGravity(recorded);
+            }
+        }
+    }
+    preloadDemoShapes();
     Console::instance().printf(LogLevel::Info, "Demo loaded, starting playback...");
     demoPlaying = true;
     setState(Playing);
@@ -13103,8 +13492,10 @@ ClientMoveIn Game::nextLiveMove() {
     input.backward = input.backward || ts->getGlobal("$mvBackwardAction").toBool();
     input.left = input.left || ts->getGlobal("$mvLeftAction").toBool();
     input.right = input.right || ts->getGlobal("$mvRightAction").toBool();
-    input.jump = input.jump || ts->getGlobal("$mvUpAction").toBool();
-    input.jet = input.jet || ts->getGlobal("$mvDownAction").toBool();
+    input.up = ts->getGlobal("$mvUpAction").toBool();
+    input.down = ts->getGlobal("$mvDownAction").toBool();
+    input.jump = input.jump || input.up;
+    input.jet = input.jet || input.down;
     input.jump = input.jump || (ts->getGlobal("$mvTriggerCount2").toInt() & 1) != 0;
     input.jet = input.jet || (ts->getGlobal("$mvTriggerCount3").toInt() & 1) != 0;
     input.fire = input.fire || (ts->getGlobal("$mvTriggerCount0").toInt() & 1) != 0;
@@ -13132,9 +13523,8 @@ ClientMoveIn Game::nextLiveMove() {
 
 // The client's process list: one move per 32 ms tick (getNextMove), which
 // the recording keeps as a Move block.
-void Game::tickLiveClient(float dt) {
+void Game::generateLiveMoves() {
     if (!demoLive || !liveConnection || !demoParser) return;
-    liveMoveClock += std::max(0.0f, dt);
     while (liveMoveClock >= 0.032f) {
         liveMoveClock -= 0.032f;
         ClientMoveIn move = nextLiveMove();
@@ -13142,8 +13532,29 @@ void Game::tickLiveClient(float dt) {
             move = liveConnection->moves.back();
             const auto block = rawMoveBlock(move);
             demoParser->appendLiveBlock(T2Demo::BlockTypeMove, block.data(), block.size());
+            // GameConnection's client move list, numbered as the server acknowledges it, so a
+            // control-object update can replay the moves the server has not processed yet.
+            auto& queue = demoParser->moveQueue();
+            if (queue.nextMoveId != move.id) queue.reset(move.id, {});
+            const DemoMove raw = demoParser->readRawMove(block.data(), block.size());
+            PlayerPrediction::Move predicted;
+            predicted.x = raw.x; predicted.y = raw.y; predicted.z = raw.z;
+            predicted.yaw = raw.yaw; predicted.pitch = raw.pitch; predicted.roll = raw.roll;
+            predicted.freeLook = raw.freeLook;
+            for (int i = 0; i < 6; ++i) predicted.trigger[i] = raw.trigger[i];
+            queue.admit(predicted);
+            liveTrigger[0] = raw.trigger[0];
+            liveTrigger[1] = raw.trigger[1];
         }
     }
+}
+
+void Game::tickLiveClient(float dt) {
+    if (!demoLive || !liveConnection || !demoParser) return;
+    liveMoveClock += std::max(0.0f, dt);
+    // Moves are normally built in Game::update, after this frame's input. Shell screens do not
+    // run it; keep the connection fed once a whole tick is overdue.
+    if (liveMoveClock >= 0.064f) generateLiveMoves();
     if (!demoPlaying) pumpLiveClient();
     // GameProcess::advanceTime: the HUD targets follow their objects.
     HUDTargetList::update((uint32_t)(SimState::simTime() * 1000.0), [this](int targetId, float out[3]) {
@@ -13197,7 +13608,38 @@ void Game::forwardLiveEvents(const PacketData& pd) {
         if (ev.classId == T2Demo::NetEventClassFirst + 3)
             if (auto* ts = Engine::instance().script().ts())
                 ts->callFunction("ghostAlwaysObjectReceived", {});
+        if (ev.hasCrcChallenge) answerCrcChallenge(ev.crcSeed, ev.crcSequence, ev.crcTextures);
     }
+}
+
+// CRCChallengeEvent::process: the totals over the shapes and textures the datablocks name, sent back as a
+// CRCChallengeResponseEvent. A retail server waits for it before it goes on to the mission.
+void Game::answerCrcChallenge(uint32_t seed, uint32_t sequence, bool textures) {
+    if (!liveConnection || !demoParser) return;
+    auto& fs = Engine::instance().fs();
+    std::vector<CrcChallenge::Datablock> blocks;
+    for (const auto& [id, block] : demoParser->getInitialBlock().dataBlocks)
+        blocks.push_back({block.className, block.decoded.shapeFile});
+    // The materials of a shape come from its DTS; the animated (IFL) ones keep no texture name.
+    std::map<std::string, std::vector<std::string>> materialCache;
+    CrcChallenge::Files files;
+    files.read = [&fs](const std::string& path, std::vector<uint8_t>& data) { return fs.readFile(path.c_str(), data); };
+    files.materials = [&materialCache](const std::string& path, const std::vector<uint8_t>& data) {
+        auto found = materialCache.find(path);
+        if (found != materialCache.end()) return found->second;
+        DTSLoadResult shape = loadDTS(data.data(), data.size(), path.c_str());
+        std::vector<std::string> names = shape.materialNames;
+        for (const auto& ifl : shape.iflMaterials)
+            if (ifl.materialSlot >= 0 && ifl.materialSlot < (int)names.size()) names[(size_t)ifl.materialSlot].clear();
+        return materialCache.emplace(path, std::move(names)).first->second;
+    };
+    const auto started = std::chrono::steady_clock::now();
+    const CrcChallenge::Totals totals = CrcChallenge::compute(blocks, seed, textures, files);
+    liveConnection->sendCrcChallengeResponse(totals.crc(), totals.sizes, sequence);
+    Console::instance().printf(LogLevel::Info, "CRC challenge answered (%s) in %lld ms",
+                               textures ? "shapes and textures" : "shapes",
+                               (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started).count());
 }
 
 // Before the world: read the stream as it arrives, running its commands.
@@ -13213,6 +13655,16 @@ void Game::pumpLiveClient() {
         if (block->type != T2Demo::BlockTypePacket) continue;
         PacketData pd = demoParser->parsePacket(block->data.data(), block->data.size(), demoBlocksDone - 1);
         bool ghostAlwaysDone = false;
+        if (getenv("TORCH_NET_TRACE")) {
+            // How far the datablock transfer has got: the count read and the server's index/total.
+            static size_t lastReported = 0;
+            const auto& headers = demoParser->getInitialBlock().dataBlockHeaders;
+            if (!headers.empty() && headers.size() >= lastReported + 25) {
+                lastReported = headers.size();
+                Console::instance().printf(LogLevel::Info, "NET datablocks: %zu read, last index %u of %u", headers.size(),
+                                           headers.back().index, headers.back().total);
+            }
+        }
         for (const auto& ev : pd.events) {
             if (ev.classId != T2Demo::NetEventClassFirst + 9 || ev.arguments.empty()) continue;
             // clientCmdMissionStartPhase1(%seq, %missionName, %musicTrack).
@@ -13268,6 +13720,7 @@ bool Game::startLiveWorld() {
     if (gameState != Playing) return false;
     demoWorldGhostResets = demoParser->getGhostResets();
     applyDemoSceneEffects();
+    preloadDemoShapes();
     demoMissionState = {liveMissionName, {}};
     demoPlaybackRate = 1.0f;
     demoFastForward = false;
@@ -13278,6 +13731,7 @@ bool Game::startLiveWorld() {
     demoBlocksTotal = demoParser->getBlockCount();
     demoTotalTime = demoTime;
     demoPlaying = true;
+    liveControlSet = false;
     setState(Playing);
     if (liveConnection) {
         liveConnection->sendRemoteCommand({NetStrings::literal("ClientJoinGame")});
@@ -13428,8 +13882,80 @@ static void physicalZoneFaces(const GhostEntry::PhysicalZoneState& zone,
 void Game::setGravity(float value) { SimState::server().gravity = value; }
 float Game::getGravity() const { return SimState::server().gravity; }
 
+// Tribes2.exe's interpolation console variables ($Player::minWarpTicks 0.5, maxWarpTicks 3, maxPredictionTicks 30,
+// maxLatencyTicks 0; $Item:: the same warp and latency trio; $pref::Net::lagThreshold 0). Defaults are
+// registered once; the player prediction reads the current values.
+void Game::syncInterpolationVariables() {
+    auto& con = Console::instance();
+    static const bool registered = [&] {
+        for (const char* scope : {"Player", "Item"}) {
+            con.setVariable((std::string("$") + scope + "::minWarpTicks").c_str(), "0.5");
+            con.setVariable((std::string("$") + scope + "::maxWarpTicks").c_str(), "3");
+            con.setVariable((std::string("$") + scope + "::maxLatencyTicks").c_str(), "0");
+        }
+        con.setVariable("$Player::maxPredictionTicks", "30");
+        con.setVariable("$pref::Net::lagThreshold", "0");
+        return true;
+    }();
+    (void)registered;
+    PlayerPrediction::MinWarpTicks = (float)atof(con.getStringVariable("$Player::minWarpTicks", "0.5"));
+    PlayerPrediction::MaxWarpTicks = std::clamp(atoi(con.getStringVariable("$Player::maxWarpTicks", "3")), 1, 30);
+    PlayerPrediction::MaxPredictionTicks = std::clamp(atoi(con.getStringVariable("$Player::maxPredictionTicks", "30")), 1, 30);
+}
+
+// Loads what the first frames of a match would otherwise load mid-draw: every mounted-image shape, and each
+// player armor in each skin the targets use. A hitch at first sight of a new player became a pause at load.
+void Game::preloadDemoShapes() {
+    if (!demoParser) return;
+    const double start = Timer::now();
+    const auto& block = demoParser->getInitialBlock();
+    size_t weapons = 0, players = 0;
+    for (const auto& [dbId, path] : block.datablockWeaponShapes)
+        if (demoWeaponShape(normalizeShapePath(path).c_str())) ++weapons;
+    std::set<std::string> skins;
+    for (const auto& [id, target] : demoParser->getTargets())
+        if (!target.skin.empty()) skins.insert(target.skin);
+    for (const auto& [id, data] : block.dataBlocks) {
+        if (!data.decoded.isPlayerData || data.decoded.shapeFile.empty()) continue;
+        const std::string shapeRef = normalizeShapePath(data.decoded.shapeFile);
+        for (const std::string& skin : skins)
+            if (getOrLoadDemoShape("Player", skin, shapeRef)) ++players;
+    }
+    // Every other shape a ghost can show (turrets, vehicles, items, statics,
+    // beacons): ghost class is the datablock class without its "Data" suffix.
+    size_t others = 0;
+    for (const auto& [id, data] : block.dataBlocks) {
+        if (data.decoded.isPlayerData || data.decoded.shapeFile.empty()) continue;
+        std::string ghostClass = data.className;
+        if (ghostClass.size() > 4 && ghostClass.compare(ghostClass.size() - 4, 4, "Data") == 0)
+            ghostClass.resize(ghostClass.size() - 4);
+        if (ghostClass.empty() || ghostClass.find("Image") != std::string::npos) continue;
+        if (getOrLoadDemoShape(ghostClass, "", normalizeShapePath(data.decoded.shapeFile))) ++others;
+    }
+    Console::instance().printf(LogLevel::Info, "Preloaded %zu weapon, %zu player and %zu other shapes in %.0f ms", weapons,
+                               players, others, (Timer::now() - start) * 1000.0);
+}
+
+int Game::latencyTicks(const char* maxTicksVariable) const {
+    const float limit = (float)atof(Console::instance().getStringVariable(maxTicksVariable, "0"));
+    if (limit < 1.0f) return 0;
+    const float roundTrip = demoLive && liveConnection ? liveConnection->roundTripTime
+                          : demoParser ? demoParser->getRoundTripTime() : 0.0f;
+    const int ticks = (int)std::lround(roundTrip * 0.015625f);
+    return std::clamp(std::min(ticks, (int)limit), 0, PlayerPrediction::MaxPredictionTicks);
+}
+
 void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
     if (!demoParser || !w || demoMatchEnded) return;
+    struct SlowTickLog {
+        double start = Timer::now();
+        ~SlowTickLog() {
+            const double ms = (Timer::now() - start) * 1000.0;
+            if (ms > 25.0 && getenv("TORCH_NET_TRACE"))
+                Console::instance().printf(LogLevel::Info, "NET slow player tick: %.1f ms", ms);
+        }
+    } slowTickLog;
+    syncInterpolationVariables();
     PlayerPrediction::Move recorderMove;
     bool haveRecorderMove = false;
     // A recording's move queue follows collectMove's admission limit; a live
@@ -13489,6 +14015,18 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
             !std::equal(collisionNodes.begin(), collisionNodes.end(), hull.collisionNodes.begin(),
                         [](const MatrixF& a, const MatrixF& b) { return std::memcmp(a.m, b.m, sizeof(a.m)) == 0; });
         if (!placed || moved) {
+            const double hullStart = Timer::now();
+            struct SlowHullLog {
+                double start; const GhostEntry* g; size_t* tris;
+                ~SlowHullLog() {
+                    const double ms = (Timer::now() - start) * 1000.0;
+                    if (ms > 15.0 && getenv("TORCH_NET_TRACE"))
+                        Console::instance().printf(LogLevel::Info, "NET slow hull build: %s '%s' %.1f ms, %zu tris",
+                                                   g->className.c_str(), g->shapeName.c_str(), ms, *tris);
+                }
+            } slowHullLog{hullStart, g, nullptr};
+            size_t hullTriCount = 0;
+            slowHullLog.tris = &hullTriCount;
             hull.shape = g->shape;
             hull.model = g->renderModel;
             hull.collisionNodes = std::move(collisionNodes);
@@ -13501,6 +14039,7 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
                     hull.lo = {std::min(hull.lo.x, p.x), std::min(hull.lo.y, p.y), std::min(hull.lo.z, p.z)};
                     hull.hi = {std::max(hull.hi.x, p.x), std::max(hull.hi.y, p.y), std::max(hull.hi.z, p.z)};
                 }
+            hullTriCount = hull.tris.size();
         }
         if (!hull.tris.empty()) hulls.push_back(&hull);
     }
@@ -13569,11 +14108,26 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
         mover = g;
         // A recording's control object takes its packet data as is
         // (Player::readPacketData) and replays the unacknowledged moves.
-        const bool replaysMoves = index == controlGhostIndex && !demoLive;
+        // Live play does the same with its own move list (GameConnection), while that list is intact.
+        const bool replaysMoves = index == controlGhostIndex && (!demoLive || demoParser->moveQueue().available);
         if (g->predictionUpdate != g->playerUpdates) {
             auto update = g->playerUpdate;
             if (replaysMoves) update.allowWarp = false;
             else if (index == controlGhostIndex) update = PlayerPrediction::interpolatedAnchor(update);
+            // Player::unpackUpdate on a ghost: the packet's state is a round trip old, so it steps forward
+            // latencyTicks ticks (no move) before the warp target is taken.
+            const int latency = latencyTicks("$Player::maxLatencyTicks");
+            if (latency > 0 && update.hasPosition && state.initialized && g->predictionUpdate >= 0 &&
+                index != controlGhostIndex) {
+                PlayerPrediction::State ahead = state;
+                ahead.position = update.position;
+                ahead.velocity = update.velocity;
+                for (int i = 0; i < latency; ++i)
+                    PlayerPrediction::processTick(ahead, data, getGravity(), nullptr, g->rechargeRate,
+                                                  demoPlayerCollision, gather, water);
+                update.position = ahead.position;
+                update.velocity = ahead.velocity;
+            }
             PlayerPrediction::unpackUpdate(state, data, update, g->predictionUpdate < 0,
                                            update.headInRadians);
             if (g->predictionUpdate < 0 && !g->playerUpdate.hasEnergy)
@@ -13583,6 +14137,7 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
         state.mounted = g->mountObject >= 0;
         state.damageState = g->damageState;
         const bool recorder = index == controlGhostIndex;
+        state.resolveGroundPenetration = recorder && demoLive;
         // Once the recorded queue overflows its input history is unusable;
         // the recorder is predicted without its retained move.
         if (recorder && !demoLive && !demoParser->moveQueue().available) state.move = {};
@@ -13593,6 +14148,13 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
             for (const PlayerPrediction::Move& move : demoParser->moveQueue().takeClientMoves())
                 PlayerPrediction::processTick(state, data, getGravity(), &move, g->rechargeRate, demoPlayerCollision,
                                               gather, water);
+            // The live view is the control object's own: the server's rotation plus every
+            // unacknowledged move (Player::readPacketData, then the replay above).
+            if (demoLive && !state.mounted) {
+                demoViewYaw = state.yaw;
+                demoViewPitch = state.headPitch;
+                demoHeadZ = state.headYaw;
+            }
             continue;
         }
         PlayerPrediction::processTick(state, data, getGravity(), recorder && haveRecorderMove ? &recorderMove : nullptr,
@@ -13715,10 +14277,37 @@ void Game::applyDemoInfoBlock(const DemoBlock& block) {
 
 // The recorder's view from a Move block: moves carry view deltas
 // (Player::updateMove).
+float Game::viewBackDelta() const {
+    if (!demoViewPrevTick.valid) return 0.0f;
+    const float now = demoMatchEnded ? demoMatchEndedAt : demoTime;
+    return std::clamp(1.0f - (now - demoLastViewTick) / 0.032f, 0.0f, 1.0f);
+}
+
+// Player::interpolateTick / Camera::interpolateTick: current + (previous - current) * backDelta,
+// the yaw the short way round.
+float Game::renderViewYaw() const {
+    float diff = demoViewPrevTick.yaw - demoViewYaw;
+    diff = std::remainder(diff, 2.0f * Math::PI);
+    return demoViewYaw + diff * viewBackDelta();
+}
+float Game::renderViewPitch() const {
+    return demoViewPitch + (demoViewPrevTick.pitch - demoViewPitch) * viewBackDelta();
+}
+float Game::renderHeadZ() const {
+    return demoHeadZ + (demoViewPrevTick.headZ - demoHeadZ) * viewBackDelta();
+}
+Point3F Game::renderCameraPos() const {
+    const float d = viewBackDelta();
+    const Point3F& p = demoViewPrevTick.cameraPos;
+    return {demoCameraPos.x + (p.x - demoCameraPos.x) * d, demoCameraPos.y + (p.y - demoCameraPos.y) * d,
+            demoCameraPos.z + (p.z - demoCameraPos.z) * d};
+}
+
 void Game::applyDemoMoveView(const DemoBlock& block) {
     if (block.type != T2Demo::BlockTypeMove || block.size < 64) return;
     DemoMove move = demoParser->readRawMove(block.data.data(), block.data.size());
     if (!demoMoveOrientationValid(move.yaw, move.pitch)) return;
+    demoViewPrevTick = {demoViewYaw, demoViewPitch, demoHeadZ, demoCameraPos, true};
     if (demoAuthoredCamera) {
         T2Demo::accumulateViewMove(demoViewYaw, demoViewPitch, move.yaw, move.pitch,
                                    T2Demo::CameraMaxViewPitch);
@@ -13818,9 +14407,19 @@ void Game::applyDemoPacketView(const PacketData& pd) {
         }
     }
     if (pd.gameState.hasControlRotation) {
-        demoViewYaw = pd.gameState.controlRotZ;
-        demoViewPitch = pd.gameState.controlHeadX;
-        demoHeadZ = pd.gameState.controlHeadZ;
+        // The server's angles are a round trip old. Live play takes them through the control
+        // player's replay (tickDemoPlayers), which re-adds the unacknowledged moves; snapping
+        // here would turn the view back by the round trip's mouse movement on every packet.
+        const GhostEntry* liveControl = demoLive && pd.gameState.controlObjectGhostIndex >= 0 && demoParser
+            ? demoParser->getGhostTracker().getGhost(pd.gameState.controlObjectGhostIndex) : nullptr;
+        const bool replayedView = liveControl && demoParser->moveQueue().available &&
+            ObserverParity::isPlayerClass(liveControl->className) && liveControl->mountObject < 0 &&
+            liveControl->prediction.initialized;
+        if (!replayedView) {
+            demoViewYaw = pd.gameState.controlRotZ;
+            demoViewPitch = pd.gameState.controlHeadX;
+            demoHeadZ = pd.gameState.controlHeadZ;
+        }
         demoPiloting = pd.gameState.controlPilotedGhostIndex >= 0;
         demoHasOrientation = true;
         // Control passed to a Player: the view follows it, not a
@@ -13857,8 +14456,19 @@ void Game::applyDemoPacketView(const PacketData& pd) {
      }
      if (pd.gameState.cameraFov > 0) demoCameraFov = pd.gameState.cameraFov;
     // Store control object ghost index for highlight
-     if (pd.gameState.controlObjectGhostIndex >= 0)
+     if (pd.gameState.controlObjectGhostIndex >= 0) {
          controlGhostIndex = pd.gameState.controlObjectGhostIndex;
+         // Retail runs GameConnection::initialControlSet when the first
+         // control object arrives; it replaces the loading screen.
+         if (demoLive && !liveControlSet) {
+             liveControlSet = true;
+             auto& gui = Engine::instance().guiRenderer();
+             gui.setContent("PlayGui");
+             gui.pushDialog("MainChatHud");
+             if (liveConnection)
+                 liveConnection->sendRemoteCommand({NetStrings::literal("PlayContentSet")});
+         }
+     }
 }
 
 void Game::resetDemoEffects() {
@@ -14075,6 +14685,11 @@ void Game::setDemoMatchEnded(bool ended) {
     shapeBaseSoundSources.clear();
     for (auto& [ghost, source] : demoJetSoundSources) audio.releaseSource(source);
     demoJetSoundSources.clear();
+    for (auto& [key, source] : s_imageStateSounds) audio.releaseSource(source);
+    s_imageStateSounds.clear();
+    s_imageStateIndex.clear();
+    s_ghostSnapshots.clear();
+    s_boxCenterAnchor.clear();
     for (auto& [ghost, source] : demoVehicleWakeSoundSources) audio.releaseSource(source);
     demoVehicleWakeSoundSources.clear();
     clearProjectileAudio();
@@ -14403,4 +15018,46 @@ void Game::shapeViewerLoadCurrent() {
                 ai, a.name.c_str(), a.keyframes.size(), a.objectKeyframes.size());
         }
     }
+}
+
+std::map<std::string, double>& ghostClassCost() {
+    static std::map<std::string, double> cost;
+    return cost;
+}
+
+std::string Game::ghostSummary() const {
+    if (!demoParser) return "no ghost tracker";
+    const GhostTracker& gt = demoMatchEnded ? demoEndedGhosts : demoParser->getGhostTracker();
+    std::map<std::string, int> byClass;
+    int total = 0;
+    for (int idx : gt.getAllIndices()) {
+        const GhostEntry* e = gt.getGhost(idx);
+        if (!e) continue;
+        total++;
+        byClass[e->className]++;
+    }
+    std::vector<std::pair<int, std::string>> order;
+    for (auto& [name, n] : byClass) order.push_back({n, name});
+    std::sort(order.rbegin(), order.rend());
+    std::string out = "ghosts " + std::to_string(total) + ":";
+    for (size_t i = 0; i < order.size() && i < 8; i++)
+        out += " " + order[i].second + "=" + std::to_string(order[i].first);
+    // Draw cost per class over the last window, in ms per frame is not known here: total ms.
+    std::vector<std::pair<double, std::string>> cost;
+    for (auto& [name, ms] : ghostClassCost()) cost.push_back({ms, name});
+    std::sort(cost.rbegin(), cost.rend());
+    out += "; draw ms/s:";
+    for (size_t i = 0; i < cost.size() && i < 16; i++) {
+        char b[64]; snprintf(b, sizeof(b), " %s=%.0f", cost[i].second.c_str(), cost[i].first);
+        out += b;
+    }
+    ghostClassCost().clear();
+    {
+        MeshDrawStats& ms = meshDrawStats();
+        char b[160]; snprintf(b, sizeof(b), "; mesh draws=%llu subdata=%llu uniform sent=%llu skipped=%llu",
+            (unsigned long long)ms.draws, (unsigned long long)ms.uploads, (unsigned long long)ms.uniformSends, (unsigned long long)ms.uniformSkips);
+        out += b;
+        ms = {};
+    }
+    return out;
 }

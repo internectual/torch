@@ -90,13 +90,23 @@ static void appendU32(std::vector<uint8_t>& packet, uint32_t value) {
 
 std::vector<uint8_t> buildConnectChallengeRequest(uint32_t protocolVersion,
                                                    uint32_t clientSequence,
-                                                   const std::string& password) {
+                                                   const std::string& password,
+                                                   const NativeAuthChallenge* native) {
     std::vector<uint8_t> packet{OobConnectChallengeRequest};
     appendU32(packet, protocolVersion);
     appendU32(packet, clientSequence);
     V12BitWriter payload;
     payload.writeHuffmanString(password);
-    payload.writeFlag(false); // no authentication payload
+    payload.writeFlag(false); // no WON authentication payload
+    if (native && native->blob.size() < 4096) {
+        // The native flag: marker, nonce, the server's address, a 12-bit length and the account blob.
+        payload.writeFlag(true);
+        payload.writeUnsigned(0x54, 8);
+        for (uint8_t b : native->nonce) payload.writeUnsigned(b, 8);
+        for (uint8_t b : native->serverIp) payload.writeUnsigned(b, 8);
+        payload.writeUnsigned((uint32_t)native->blob.size(), 12);
+        for (uint8_t b : native->blob) payload.writeUnsigned(b, 8);
+    }
     packet.insert(packet.end(), payload.data().begin(), payload.data().end());
     return packet;
 }
@@ -105,13 +115,16 @@ std::vector<uint8_t> buildConnectRequest(uint32_t serverSequence,
                                          uint32_t clientSequence,
                                          uint32_t protocolVersion,
                                          bool authenticated,
-                                         const std::vector<std::string>& argv) {
+                                         const std::vector<std::string>& argv,
+                                         const uint8_t* nativeBlock40) {
     V12BitWriter payload;
     payload.writeUnsigned(OobConnectRequest, 8);
     payload.writeUnsigned(serverSequence, 32);
     payload.writeUnsigned(clientSequence, 32);
     payload.writeUnsigned(protocolVersion, 32);
-    payload.writeFlag(authenticated);
+    payload.writeFlag(authenticated || nativeBlock40);
+    if (nativeBlock40)  // the answer to the server's native challenge
+        for (int i = 0; i < 40; ++i) payload.writeUnsigned(nativeBlock40[i], 8);
     payload.writeUnsigned((uint32_t)argv.size(), 32);
     for (const std::string& arg : argv)
         payload.writeHuffmanString(arg);

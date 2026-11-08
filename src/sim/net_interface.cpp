@@ -11,7 +11,10 @@
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/console.h"
+#include "core/t2_version.h"
 #include "core/timer.h"
+#include "won/tribesnext_native.h"
+#include "won/won_runtime.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -22,6 +25,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -118,7 +122,6 @@ enum : uint32_t {
 constexpr uint32_t CurrentProtocolVersion = V12::ProtocolVersion;
 constexpr uint32_t MinRequiredProtocolVersion = V12::ProtocolVersion;
 constexpr uint16_t DefaultPort = 28000; // linuxNet.cc defaultPort
-constexpr uint32_t BuildVersion = 25034; // getVersionNumber()
 const char* const VersionString = "VER5";
 
 // NetAddress (IP only).
@@ -260,6 +263,11 @@ struct NetLink {
     uint32_t lastPingSendTime = 0;
     uint32_t pingSendCount = 0;
     uint32_t pingRetryCount = DefaultPingRetryCount;
+    // What arrived on this link, for the log when it times out.
+    uint32_t packetsReceived = 0, packetsInEpoch = 0, bytesReceived = 0;
+    uint32_t firstPacketTime = 0, lastPacketTime = 0;
+    bool hadHeaderFailure = false;
+    uint32_t lastBusyPacketTime = 0;  // the last packet big enough to carry events (not a keepalive)
 };
 std::vector<NetLink> gLinks;
 // The client's last ServerConnection, kept past its deletion: the game's
@@ -351,6 +359,15 @@ struct ConnectRequest {
     std::vector<std::string> argv;
 } gConnectRequest;
 
+// TribesNext's native handshake, as the client runs it (won/tribesnext_native.h): the challenge request carries
+// the unlocked account, the server's reply is decrypted, and the connect request returns the proof.
+struct NativeAuthState {
+    bool sent = false;      // the last challenge request carried the native flag
+    bool verified = false;  // the server's reply held our nonce; the connect request answers it
+    uint8_t nonce[8] = {};
+    uint8_t block[64] = {};
+} gNativeAuth;
+
 struct PendingConnect {
     Address sourceAddress;
     uint32_t clientProtocolVersion = 0;
@@ -370,9 +387,28 @@ void sendConnectChallengeRequest() {
     gConnectRequest.lastSendTime = virtualMilliseconds();
     Console::instance().printf(LogLevel::Info, "Connect Challenge Request: %u", gConnectRequest.sendCount);
     ensureClientSocket();
+    // With a TribesNext account unlocked, the request also carries it: a TribesNext server that requires
+    // authentication takes the account from the handshake, and a stock server ignores the extra bits.
+    V12::NativeAuthChallenge native;
+    bool haveNative = false;
+    gNativeAuth = NativeAuthState{};
+    won::AccountCredentials account;
+    if (won::tribesnextUnlockedAccount(account)) {
+        native.blob = won::nativeAuthBlob(account.certificate);
+        if (!native.blob.empty()) {
+            static std::mt19937 random{std::random_device{}()};
+            for (uint8_t& b : native.nonce) b = (uint8_t)(random() & 0xff);
+            std::memcpy(native.serverIp, &gConnectRequest.serverAddress.ip, 4);
+            std::memcpy(gNativeAuth.nonce, native.nonce, 8);
+            gNativeAuth.sent = true;
+            haveNative = true;
+            Console::instance().printf(LogLevel::Info, "TribesNext native handshake: sending the account (%zu-byte blob)",
+                                       native.blob.size());
+        }
+    }
     sendFromClient(gConnectRequest.serverAddress,
                    V12::buildConnectChallengeRequest(CurrentProtocolVersion, gConnectRequest.clientConnectSequence,
-                                                     gConnectRequest.password));
+                                                     gConnectRequest.password, haveNative ? &native : nullptr));
 }
 
 void sendConnectChallengeResponse(PendingConnect& p) {
@@ -463,10 +499,14 @@ void sendConnectRequest() {
     sendFromClient(gConnectRequest.serverAddress,
                    V12::buildConnectRequest(gConnectRequest.serverConnectSequence,
                                             gConnectRequest.clientConnectSequence, gConnectRequest.protocolVersion,
-                                            gConnectRequest.authenticated, gConnectRequest.argv));
+                                            gConnectRequest.authenticated, gConnectRequest.argv,
+                                            gNativeAuth.verified ? gNativeAuth.block + 12 : nullptr));
 }
 
-void challengeRequestRejected(const std::string& reason) { execute("onChallengeRequestRejected", {VMValue(reason)}); }
+void challengeRequestRejected(const std::string& reason) {
+    Console::instance().printf(LogLevel::Info, "Connect challenge rejected: %s", reason.c_str());
+    execute("onChallengeRequestRejected", {VMValue(reason)});
+}
 
 void handleConnectChallengeResponse(const Address& address, V12BitStream& stream) {
     if (gConnectRequest.state != ConnectRequest::Challenging) return;
@@ -484,7 +524,23 @@ void handleConnectChallengeResponse(const Address& address, V12BitStream& stream
     // Must be an old connect request...
     if (clientConnectSequence != gConnectRequest.clientConnectSequence) return;
 
-    gConnectRequest.authenticated = stream.readFlag() && !stream.failed();
+    const bool authenticatedFlag = stream.readFlag() && !stream.failed();
+    if (authenticatedFlag && gNativeAuth.sent) {
+        // A TribesNext server's native challenge: a 9-bit length and bytes encrypted to the account key. It is
+        // answered in the connect request, and the connection carries on as an unauthenticated one.
+        gNativeAuth.sent = false;
+        const uint32_t length = stream.readUnsigned(9);
+        std::vector<uint8_t> cipher;
+        for (uint32_t i = 0; i < length && !stream.failed(); ++i) cipher.push_back(stream.readU8());
+        won::AccountCredentials account;
+        if (!stream.failed() && won::tribesnextUnlockedAccount(account))
+            gNativeAuth.verified = won::nativeAuthAnswer(account, cipher, gNativeAuth.nonce, gNativeAuth.block);
+        Console::instance().printf(LogLevel::Info, "TribesNext native challenge %s (%u bytes)",
+                                   gNativeAuth.verified ? "answered" : "did not hold our nonce", (unsigned)length);
+        gConnectRequest.authenticated = false;
+    } else {
+        gConnectRequest.authenticated = authenticatedFlag;
+    }
     if (gConnectRequest.authenticated) {
         // Retail: an authenticated (online) server wants a logged-in client.
         gConnectRequest.state = ConnectRequest::NotConnecting;
@@ -625,7 +681,32 @@ void handleConnectAccept(const Address& address, V12BitStream& stream) {
     connection->local = false;
     connection->address = addressToString(address);
     connection->setConnectSequence(clientConnectSequence ^ serverConnectSequence);
-    connection->deliver = [address](const std::vector<uint8_t>& packet) { sendFromClient(address, packet); };
+    connection->deliver = [address](const std::vector<uint8_t>& packet) {
+        if (getenv("TORCH_NET_TRACE")) {
+            // What this client sends back, a line a second: the acknowledgements the server's guaranteed
+            // events wait for travel in these packets.
+            static uint32_t windowStart = 0, windowPackets = 0, windowBytes = 0;
+            static int lines = 0;
+            const uint32_t now = virtualMilliseconds();
+            if (!windowStart) windowStart = now;
+            ++windowPackets;
+            windowBytes += (uint32_t)packet.size();
+            if (now - windowStart >= 1000) {
+                if (lines++ < 90)
+                    Console::instance().printf(LogLevel::Info, "NET tx: %u packets, %u bytes in the last second", windowPackets, windowBytes);
+                windowStart = now;
+                windowPackets = windowBytes = 0;
+            }
+        }
+        if (getenv("TORCH_NET_TRACE") && std::string(getenv("TORCH_NET_TRACE")) == "2") {
+            V12BitStream peek(packet.data(), packet.size());
+            V12::DnetHeader h;
+            if (V12::readDnetHeader(peek, h))
+                Console::instance().printf(LogLevel::Info, "PKT tx seq %u ack %u type %d mask %02x/%u size %zu", h.sequence, h.highestAck,
+                                           (int)h.packetType, (unsigned)h.ackMask, (unsigned)h.ackByteCount, packet.size());
+        }
+        sendFromClient(address, packet);
+    };
     NetLink link;
     link.engine = object->engine;
     link.connection = connection;
@@ -672,6 +753,8 @@ void handleDisconnect(const Address& address, V12BitStream& stream, bool serverC
     const uint32_t serverConnectSequence = stream.readU32();
     const uint32_t clientConnectSequence = stream.readU32();
     const std::string reason = stream.readHuffmanString();
+    if (!stream.failed() && !reason.empty())
+        Console::instance().printf(LogLevel::Info, "Disconnect reason: %s", reason.c_str());
     if (!link || stream.failed()) return;
     if (link->clientConnectSequence != clientConnectSequence ||
         link->serverConnectSequence != serverConnectSequence)
@@ -701,7 +784,7 @@ void handleGamePingRequest(const Address& address, uint32_t key, uint8_t flags) 
     // Do not respond to offline queries if this is an online server.
     if (isServerOnline() && (flags & V12::PingOfflineQuery)) return;
     sendFromPort(address, V12::buildGamePingResponse(flags, key, VersionString, CurrentProtocolVersion,
-                                                     MinRequiredProtocolVersion, BuildVersion,
+                                                     MinRequiredProtocolVersion, T2Version::build(),
                                                      global("$ServerName")));
 }
 
@@ -742,15 +825,99 @@ void handleGameInfoRequest(const Address& address, uint32_t key, uint8_t flags) 
     sendFromPort(address, V12::buildGameInfoResponse(flags, key, info));
 }
 
+// GameMasterInfoRequest (10): a master answering our heartbeat asks for the
+// server's details; reply with GameMasterInfoResponse (12) in the layout the
+// retail server sends (player count first, 16-bit CPU speed). The master's
+// session and key come back as the packet's u32 key.
+void handleMasterInfoRequest(const Address& address, uint32_t key, uint8_t) {
+    if (!SimState::server().allowConnections || !won::WonRuntime::instance().enabled()) return;
+    TorqueScript* ts = script();
+    std::string mod = ts && ts->isFunction("getModPaths") ? ts->callFunction("getModPaths", {}).toString() : "base";
+    if (const size_t base = mod.find(";base"); base != std::string::npos) mod.erase(base, 5);
+    won::GameInfo info;
+    info.gameType = mod;  // the rules set: base / classic / a variant
+    info.missionType = global("$MissionTypeDisplayName");
+    info.playerCount = (uint8_t)globalInt("$HostGamePlayerCount");
+    info.maxPlayers = (uint8_t)globalInt("$Host::MaxPlayers");
+    info.regions = 0xffffffffu;
+    info.version = T2Version::build();
+    info.infoFlags = serverStatus();
+    info.numBots = (uint8_t)globalInt("$HostGameBotCount");
+    info.cpuSpeed = 0;
+    info.players.assign(info.playerCount, 0);  // account GUIDs are not tracked per client yet
+    const won::Bytes packet = won::encodeGameInfo(key & 0xffff, key >> 16, info, true);
+    sendFromPort(address, std::vector<uint8_t>(packet.begin(), packet.end()));
+}
+
+// A hosting server tells the master it exists (GameHeartbeat, 22) when a mission
+// is up and every two minutes after; the master answers with GameMasterInfoRequest.
+void sendMasterHeartbeat() {
+    static std::chrono::steady_clock::time_point next{};
+    static bool wasUp = false;
+    won::WonRuntime& wonRuntime = won::WonRuntime::instance();
+    const bool up = wonRuntime.enabled() && SimState::server().allowConnections &&
+                    strcasecmp(global("$HostGameType").c_str(), "SinglePlayer") != 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (!up) { wasUp = false; return; }
+    if (wasUp && now < next) return;
+    wasUp = true;
+    std::string endpoint;
+    if (!wonRuntime.masterAddress(endpoint)) { next = now + std::chrono::seconds(30); return; }
+    won::ServerAddress master;
+    if (!won::ServerAddress::parse(endpoint, master)) { next = now + std::chrono::seconds(30); return; }
+    Address to;
+    memcpy(&to.ip, master.ip, 4);
+    to.port = master.port;
+    sendFromPort(to, std::vector<uint8_t>{V12::OobGameHeartbeat, 0, 0, 0, 0, 0});
+    next = now + std::chrono::seconds(120);
+}
+
 // NetConnection::processRawPacket's keepAlive: a packet of this connection
 // epoch within the window.
 void routeDataPacket(NetLink& link, const uint8_t* data, size_t size) {
     V12BitStream stream(data, size);
     V12::DnetHeader header;
+    const uint32_t now = virtualMilliseconds();
+    ++link.packetsReceived;
+    link.bytesReceived += (uint32_t)size;
+    if (!link.firstPacketTime) link.firstPacketTime = now;
+    link.lastPacketTime = now;
+    if (size > 48) link.lastBusyPacketTime = now;
+    if (link.serverConnection && getenv("TORCH_NET_TRACE")) {
+        // Traffic from the server, a line a second while it is still loading: the volume says whether the
+        // server is sending the mission's data or only keepalives.
+        static uint32_t windowStart = 0, windowPackets = 0, windowBytes = 0, windowLarge = 0;
+        static int lines = 0;
+        if (!windowStart) windowStart = now;
+        ++windowPackets;
+        windowBytes += (uint32_t)size;
+        if (size > 48) ++windowLarge;
+        if (now - windowStart >= 1000) {
+            if (lines < 20000 && link.connection)
+                Console::instance().printf(LogLevel::Info, "NET proto: lastRecv %u highestAcked %u lastSent %u window %s",
+                                           link.connection->protocolState().lastReceived(), link.connection->protocolState().highestAcknowledged(),
+                                           link.connection->protocolState().lastSent(), link.connection->protocolState().windowFull() ? "FULL" : "open");
+            if (lines++ < 20000 && windowLarge)
+                Console::instance().printf(LogLevel::Info, "NET rx: %u packets, %u bytes, %u carrying events in the last second",
+                                           windowPackets, windowBytes, windowLarge);
+            windowStart = now;
+            windowPackets = windowBytes = windowLarge = 0;
+        }
+    }
+    if (link.serverConnection && getenv("TORCH_NET_TRACE") && std::string(getenv("TORCH_NET_TRACE")) == "2") {
+        V12BitStream peek(data, size);
+        V12::DnetHeader h;
+        if (V12::readDnetHeader(peek, h))
+            Console::instance().printf(LogLevel::Info, "PKT rx seq %u ack %u type %d mask %02x/%u size %zu", h.sequence, h.highestAck,
+                                       (int)h.packetType, (unsigned)h.ackMask, (unsigned)h.ackByteCount, size);
+    }
     if (V12::readDnetHeader(stream, header) &&
         header.connectSequenceBit == (bool)((link.clientConnectSequence ^ link.serverConnectSequence) & 1)) {
-        link.lastPingSendTime = virtualMilliseconds();
+        link.lastPingSendTime = now;
         link.pingSendCount = 0;
+        ++link.packetsInEpoch;
+    } else {
+        link.hadHeaderFailure = true;
     }
     GameConnection* connection = link.connection;
     if (linkObject(link)) connection->receivePacket(data, size);
@@ -773,6 +940,7 @@ void processPacket(const Address& source, const uint8_t* data, size_t size, bool
         if (stream.failed()) return;
         if (type == V12::OobGamePingRequest) handleGamePingRequest(source, key, flags);
         else if (type == V12::OobGameInfoRequest) handleGameInfoRequest(source, key, flags);
+        else if (type == V12::OobGameMasterInfoRequest) handleMasterInfoRequest(source, key, flags);
         return;
     }
     switch (type) {
@@ -830,6 +998,21 @@ void checkTimeouts() {
     // a live peer is never silent that long.)
     std::vector<GameConnection*> timedOut;
     for (auto& link : gLinks) {
+        // A join the server keeps alive but never advances: still loading (no mission yet) and nothing but
+        // keepalives for a while. Retail would sit on the loading screen; this gives up instead.
+        constexpr uint32_t kJoinStallMs = 45000;
+        if (link.serverConnection && link.firstPacketTime) {
+            const uint32_t since = std::max(link.firstPacketTime, link.lastBusyPacketTime);
+            TorqueScript* stallScript = script();
+            const bool loading = stallScript && global("$clMissionName").empty();
+            if (loading && time > since + kJoinStallMs) {
+                Console::instance().printf(LogLevel::Warn,
+                    "Join stalled: the server has sent nothing new for %u seconds while the mission was loading",
+                    kJoinStallMs / 1000);
+                timedOut.push_back(link.connection);
+                continue;
+            }
+        }
         if (time > link.lastPingSendTime + PingTimeout) {
             if (link.pingSendCount >= link.pingRetryCount) {
                 timedOut.push_back(link.connection);
@@ -845,6 +1028,13 @@ void checkTimeouts() {
         if (!object) continue;
         if (link->serverConnection) {
             Console::instance().printf(LogLevel::Info, "Connection to server timed out");
+            // What the link saw, so a stalled join says whether the server went quiet or its packets were refused.
+            const uint32_t now2 = virtualMilliseconds();
+            Console::instance().printf(LogLevel::Info,
+                "  link: %u packets (%u bytes) received, %u matched this connection%s; last one %u ms ago",
+                link->packetsReceived, link->bytesReceived, link->packetsInEpoch,
+                link->hadHeaderFailure ? " (some failed the header or connection-sequence check)" : "",
+                link->lastPacketTime ? now2 - link->lastPacketTime : 0u);
             execute("onConnectionToServerTimedOut");
         } else {
             Console::instance().printf(LogLevel::Info, "Client %d timed out.",
@@ -875,6 +1065,7 @@ void netInterfaceProcess(double) {
     receiveAll(gPortSocket, true);
     receiveAll(gClientSocket, false);
     checkTimeouts();
+    sendMasterHeartbeat();
 }
 
 void registerNetInterfaceNatives(TorqueScript& ts) {

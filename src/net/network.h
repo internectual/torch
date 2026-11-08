@@ -209,16 +209,34 @@ public:
         std::string name;
         std::string map;
         std::string gameType;
+        std::string mod;  // the rules set (the mod path the server runs)
         int32_t numPlayers{};
         int32_t maxPlayers{};
         int32_t ping{};
         int32_t numBots{};
         bool password{};
         bool tournament{};
+        // The status byte as the server sends it (the retail server's serverStatus()): 0x01 dedicated,
+        // 0x02 password, 0x04 Linux, 0x08 tournament mode, 0x10 no smurfs, 0x20 team damage, 0x80 high visibility.
+        std::string infoText;      // the server's $Host::Info
+        std::string statusString;  // its team and player roster (getServerStatusString), as sent
+        // Where the server's info stands, as the browser's info window shows it.
+        enum class Query : uint8_t { New, Querying, Responded, Updating, TimedOut };
+        Query query = Query::New;
+        uint16_t cpuMhz{};  // the server's reported CPU speed
+        uint8_t status{};
+        bool dedicated() const { return status & 0x01; }
+        bool linuxServer() const { return status & 0x04; }
+        bool highVisibility() const { return status & 0x80; }
+        uint32_t build{};  // the server's reported build identifier (getT2VersionNumber)
     };
 
     void queryLanServers();
     void queryMasterServer(const char* masterUrl);
+    // Send a game-info probe to each "host:port" line and show the replies.
+    // matchBuild: hide servers on another build, the browser's "Current Version" filter
+    // (query flag 0x80); LAN and HTTP lists always match since only this build can be joined.
+    void queryMasterResults(const std::string& body, bool matchBuild = true);
     void querySingleServer(const char* address);
     void stopServerQuery();
     bool isServerQueryActive() const;

@@ -1,6 +1,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "core/engine.h"
+#include "core/platform.h"
 #include "core/console.h"
 #include "fs/file_system.h"
 #include "stb_image.h"
@@ -180,7 +181,7 @@ void Renderer::beginShadowPass(const Point3F& lightDir, const Point3F& sceneCent
 
 void Renderer::endShadowPass() {
     if (!shadowSize) return;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_sceneFramebuffer);
     glViewport(0, 0, cfg.width, cfg.height);
     glCullFace(GL_BACK);
     glEnable(GL_BLEND);
@@ -1058,13 +1059,17 @@ void MeshData::updateGPU() {
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferSubData(GL_ARRAY_BUFFER, 0, vertices.size() * sizeof(Vertex), vertices.data());
+    meshDrawStats().uploads++;
 }
+
+MeshDrawStats& meshDrawStats() { static MeshDrawStats s; return s; }
 
 void MeshData::render() {
     if (vertices.empty() || indices.empty()) return;
     if (!uploaded) upload();
     glBindVertexArray(vao);
     glDrawElements(GL_TRIANGLES, (GLsizei)indices.size(), GL_UNSIGNED_INT, 0);
+    meshDrawStats().draws++;
 }
 
 void MeshData::destroy() {
@@ -1083,6 +1088,10 @@ void MeshData::remapUVs(int32_t matFrame, const std::vector<Point2F>& tverts) {
     const int32_t frameCount = (int32_t)tverts.size() / numTVertsPerFrame;
     if (frameCount <= 0) return;
     matFrame = std::min(matFrame, frameCount - 1);
+    if (matFrame == appliedUvFrame && tverts.data() == appliedUvSource && tverts.size() == appliedUvCount) return;
+    appliedUvFrame = matFrame;
+    appliedUvSource = tverts.data();
+    appliedUvCount = tverts.size();
     int32_t offset = matFrame * numTVertsPerFrame;
     for (size_t i = 0; i < vertices.size(); i++) {
         int32_t baseIndex = tvertIndices.size() == vertices.size()
@@ -1100,6 +1109,8 @@ void MeshData::setFrame(int32_t frame) {
     const size_t count = vertices.size();
     const size_t offset = (size_t)frame * count;
     if (offset + count > frameVertices.size()) return;
+    if (frame == appliedFrame) return;
+    appliedFrame = frame;
     for (size_t i = 0; i < count; ++i) vertices[i].pos = frameVertices[offset + i];
     if (offset + count <= frameNormals.size())
         for (size_t i = 0; i < count; ++i) vertices[i].normal = frameNormals[offset + i];
@@ -1312,6 +1323,9 @@ bool Shader::load(const char* vertSrc, const char* fragSrc) {
     glAttachShader(id, vs);
     glAttachShader(id, fs);
     glLinkProgram(id);
+    uniformCache.clear();
+    uniformByPointer.clear();
+    uniformValues.clear();
 
     GLint success;
     glGetProgramiv(id, GL_LINK_STATUS, &success);
@@ -1345,35 +1359,69 @@ bool Shader::loadFromFiles(const char* vertPath, const char* fragPath) {
 void Shader::bind() { if (id) glUseProgram(id); }
 
 GLint Shader::getUniformLoc(const char* name) {
-    auto it = uniformCache.find(name);
-    if (it != uniformCache.end()) return it->second;
-    GLint loc = glGetUniformLocation(id, name);
-    uniformCache[name] = loc;
+    auto byPointer = uniformByPointer.find(name);
+    if (byPointer != uniformByPointer.end() && std::strcmp(byPointer->second.first.c_str(), name) == 0)
+        return byPointer->second.second;
+    GLint loc;
+    auto it = uniformCache.find(std::string_view(name));
+    if (it != uniformCache.end()) {
+        loc = it->second;
+    } else {
+        loc = glGetUniformLocation(id, name);
+        uniformCache.emplace(name, loc);
+    }
+    uniformByPointer[name] = {name, loc};
     return loc;
 }
 
+bool Shader::uniformUnchanged(int loc, int kind, float a, float b, float c, float d) {
+    auto it = uniformValues.find(loc);
+    if (it != uniformValues.end()) {
+        UniformValue& old = it->second;
+        if (old.kind == kind && old.v[0] == a && old.v[1] == b && old.v[2] == c && old.v[3] == d) { meshDrawStats().uniformSkips++; return true; }
+        old = {kind, {a, b, c, d}};
+        meshDrawStats().uniformSends++;
+        return false;
+    }
+    uniformValues.emplace(loc, UniformValue{kind, {a, b, c, d}});
+    return false;
+}
+
 void Shader::setUniform(const char* name, float v) {
-    glUniform1f(getUniformLoc(name), v);
+    const GLint loc = getUniformLoc(name);
+    if (loc < 0 || uniformUnchanged(loc, 1, v)) return;
+    glUniform1f(loc, v);
 }
 
 void Shader::setUniform(const char* name, const Point3F& v) {
-    glUniform3f(getUniformLoc(name), v.x, v.y, v.z);
+    const GLint loc = getUniformLoc(name);
+    if (loc < 0 || uniformUnchanged(loc, 3, v.x, v.y, v.z)) return;
+    glUniform3f(loc, v.x, v.y, v.z);
 }
 
 void Shader::setUniform(const char* name, const Point2F& v) {
-    glUniform2f(getUniformLoc(name), v.x, v.y);
+    const GLint loc = getUniformLoc(name);
+    if (loc < 0 || uniformUnchanged(loc, 2, v.x, v.y)) return;
+    glUniform2f(loc, v.x, v.y);
 }
 
 void Shader::setUniform(const char* name, const MatrixF& m) {
-    glUniformMatrix4fv(getUniformLoc(name), 1, GL_TRUE, m.data());
+    const GLint loc = getUniformLoc(name);
+    if (loc < 0) return;
+    uniformValues.erase(loc);
+    glUniformMatrix4fv(loc, 1, GL_TRUE, m.data());
 }
 
 void Shader::setUniform(const char* name, int32_t v) {
-    glUniform1i(getUniformLoc(name), v);
+    const GLint loc = getUniformLoc(name);
+    if (loc < 0 || uniformUnchanged(loc, 5, (float)v)) return;
+    glUniform1i(loc, v);
 }
 
 void Shader::setUniform(const char* name, const ColorF& v) {
-    glUniform4f(getUniformLoc(name), v.r, v.g, v.b, v.a);
+    const GLint loc = getUniformLoc(name);
+    if (loc < 0 || uniformUnchanged(loc, 4, v.r, v.g, v.b, v.a)) return;
+    glUniform4f(loc, v.r, v.g, v.b, v.a);
 }
 
 Shader::~Shader() { destroy(); }
@@ -1382,17 +1430,28 @@ void Shader::destroy() {
     id = 0;
     loaded = false;
     uniformCache.clear();
+    uniformByPointer.clear();
+    uniformValues.clear();
+}
+
+// Retail's .gft names are case-inconsistent ("univers condensed_16.gft" beside
+// "Univers Condensed_14.gft") and Windows never cared, so font lookup is
+// case-insensitive.
+static std::string fontKey(const std::string& name, int size) {
+    std::string key = name;
+    for (char& c : key) c = (char)tolower((unsigned char)c);
+    return key + "_" + std::to_string(size);
 }
 
 Font* Renderer::getFont(const char* name, int size) {
     if (!name) return defaultFont;
-    std::string key = std::string(name) + "_" + std::to_string(size);
+    std::string key = fontKey(name, size);
     auto it = fontCache.find(key);
     if (it != fontCache.end()) return it->second;
     Font* closest = nullptr;
     int closestDistance = INT_MAX;
     for (const auto& [cachedKey, font] : fontCache) {
-        if (!font || !font->loaded || font->fontName != name) continue;
+        if (!font || !font->loaded || strcasecmp(font->fontName.c_str(), name) != 0) continue;
         const int distance = std::abs(font->fontSize - size);
         if (distance < closestDistance ||
             (distance == closestDistance && closest && font->fontSize < closest->fontSize)) {
@@ -1406,8 +1465,7 @@ Font* Renderer::getFont(const char* name, int size) {
 
 void Renderer::addFont(Font* font) {
     if (!font || !font->loaded) return;
-    std::string key = font->fontName + "_" + std::to_string(font->fontSize);
-    fontCache[key] = font;
+    fontCache[fontKey(font->fontName, font->fontSize)] = font;
 }
 
 void Renderer::setFontScale(float scale) {
@@ -1418,6 +1476,9 @@ void Renderer::setFontScale(float scale) {
 }
 
 void Renderer::flushQueuedScreenshots() {
+    // With the developer panel up the frame is only complete once the panel
+    // is drawn around it; Platform::swapBuffers flushes then.
+    if (g_sceneFramebuffer) return;
     for (const std::string& path : pendingScreenshots) {
         if (screenshot(path.c_str()))
             Console::instance().printf(LogLevel::Info, "Screenshot saved: %s", path.c_str());
@@ -1433,7 +1494,8 @@ bool Renderer::screenshot(const char* path) {
 
 bool Renderer::screenshot(const char* path, const char* metaData) {
     int w = cfg.width, h = cfg.height;
-    if (impl->window) SDL_GetWindowSizeInPixels(impl->window, &w, &h);
+    // The whole window, unless the frame is in the developer panel's scene target.
+    if (impl->window && !g_sceneFramebuffer) SDL_GetWindowSizeInPixels(impl->window, &w, &h);
     w = std::max(1, w);
     h = std::max(1, h);
     std::vector<uint8_t> pixels(w * h * 3);

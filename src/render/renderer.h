@@ -4,10 +4,12 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include "render/dynamic_lighting.h"
 #include "render/dif_lighting.h"
+#include "game/eye_candy.h"
 
 class DIFLightingInstance;
 
@@ -60,6 +62,9 @@ struct Vertex {
     ColorF color = {1,1,1,1};
 };
 
+struct MeshDrawStats { uint64_t draws = 0, uploads = 0, uniformSends = 0, uniformSkips = 0; };
+MeshDrawStats& meshDrawStats();
+
 struct MeshData {
     std::vector<Vertex> vertices;
     std::vector<Point3F> frameVertices; // all mesh frames, frame-major
@@ -81,6 +86,10 @@ struct MeshData {
     void destroy();
     void remapUVs(int32_t matFrame, const std::vector<Point2F>& tverts); // remap UVs based on material frame index
     void setFrame(int32_t frame);
+    // The frame / UV set currently in `vertices`, so the per-frame resets skip a rewrite and re-upload.
+    int32_t appliedFrame = -1, appliedUvFrame = -1;
+    const Point2F* appliedUvSource = nullptr;
+    size_t appliedUvCount = 0;
 };
 
 struct Texture {
@@ -109,8 +118,20 @@ struct Shader {
     ~Shader();
     uint32_t id{};
     bool loaded = false;
-    std::unordered_map<std::string, int> uniformCache;
+    // Looked up by string_view so a per-draw setUniform("name", ...) allocates no std::string.
+    struct NameHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view v) const { return std::hash<std::string_view>{}(v); }
+    };
+    std::unordered_map<std::string, int, NameHash, std::equal_to<>> uniformCache;
+    // Names are mostly string literals: the pointer finds the entry, the stored name confirms it.
+    std::unordered_map<const char*, std::pair<std::string, int>> uniformByPointer;
     int getUniformLoc(const char* name);
+    // The value last sent to each location (program state persists), so unchanged per-mesh uniforms are not re-sent.
+    struct UniformValue { int kind = 0; float v[4] = {0, 0, 0, 0}; };
+    std::unordered_map<int, UniformValue> uniformValues;
+    // True when `loc` already holds exactly this value; otherwise records it.
+    bool uniformUnchanged(int loc, int kind, float a, float b = 0, float c = 0, float d = 0);
     bool load(const char* vertSrc, const char* fragSrc);
     bool loadFromFiles(const char* vertPath, const char* fragPath);
     void bind();
@@ -344,6 +365,9 @@ struct DTSShape {
     // animated render keeps these nodes at their default transform under
     // every non-blend sequence; blend sequences still apply.
     std::vector<int> maskedNodes;
+    // Set around a draw call for an object outside the view: renderAnimationIndex still samples
+    // the pose (animatedNodeWorld, which mounted objects read) but submits no meshes.
+    bool cullDraw = false;
     // A detail level argument: pick it from the projected size of the shape
     // at the current model matrix and camera (selectDetail).
     static constexpr int32_t SelectDetail = -2;
@@ -473,6 +497,9 @@ struct Sky {
     float visibleDistance = 250.0f;
     struct FogVolume { float visibleDistance, minHeight, maxHeight, percentage; };
     std::vector<FogVolume> fogVolumes;
+    // $pref::skyRotationSpeed (the t2launch hook's sky rotation): the box
+    // turns about the vertical axis; clouds and fog bands stay put.
+    EyeCandy::SkyRotation rotation;
     void reset();
     void load(const std::vector<std::string>& faces);
     void render(const MatrixF& view, const MatrixF& proj, float cameraHeight = 0.0f);

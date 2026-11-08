@@ -1,3 +1,4 @@
+#include "core/frame_telemetry.h"
 #include "sim/engine_object.h"
 #include "sim/game_base.h"
 #include "sim/game_connection.h"
@@ -106,6 +107,7 @@ void advanceServer(double now) {
         });
         lastTick += TickSeconds;
         SimState::server().timeMs += 32;
+        FrameTelemetry::get().serverTicks(1);
     }
 }
 

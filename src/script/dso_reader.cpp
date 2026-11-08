@@ -1,4 +1,5 @@
 #include "script/dso_reader.h"
+#include "core/t2_version.h"
 #include "core/console.h"
 #include <cstring>
 #include <fstream>
@@ -148,6 +149,12 @@ bool DSOReader::read(const uint8_t* data, size_t size, DSOFile& out) {
     // Version (u32 LE)
     out.version = readU32(ptr, remaining);
     Console::instance().printf(LogLevel::Debug, "DSO version: %u", out.version);
+    // The retail loader rejects a script whose marker is not its build's (0xae for 25034, 0x8c for
+    // 24834). Reading older bytecode is still being researched, so only note a mismatch here.
+    if (out.version != T2Version::dsoMarker())
+        Console::instance().printf(LogLevel::Warn, "DSO marker 0x%x%s%s does not match the targeted build (0x%x)",
+            (unsigned)out.version, *T2Version::nameForDsoMarker(out.version) ? " from build " : "",
+            T2Version::nameForDsoMarker(out.version), (unsigned)T2Version::dsoMarker());
 
     // Global string table
     if (!readStringTable(ptr, remaining, out.globalStrings)) return false;

@@ -296,14 +296,17 @@ int main() {
     }
     {
         const auto forward = LiveMovePolicy::makeMove({.forward = true, .right = true,
-                                                       .jump = true, .fire = true});
+                                                       .jump = true, .up = true, .fire = true});
         assert(forward.x == 32 && forward.y == 32 && forward.z == 32);
         assert(forward.trigger[0] && !forward.trigger[1] && forward.trigger[2]);
         const auto backward = LiveMovePolicy::makeMove({.backward = true, .left = true,
-                                                        .jet = true, .freeLook = true});
+                                                        .jet = true, .down = true, .freeLook = true});
         assert(backward.x == 0 && backward.y == 0 && backward.z == 0);
         assert(!backward.trigger[0] && !backward.trigger[1] && backward.trigger[3] &&
                backward.freeLook);
+        // Jump and jet are triggers; only moveup/movedown move along z.
+        const auto triggersOnly = LiveMovePolicy::makeMove({.jump = true, .jet = true});
+        assert(triggersOnly.z == 16);
         const auto neutral = LiveMovePolicy::makeMove({});
         assert(neutral.x == 16 && neutral.y == 16 && neutral.z == 16);
         float accumulatedPitch = 0.0f, accumulatedYaw = 0.0f;
@@ -1447,7 +1450,8 @@ int main() {
         const std::string address="localhost:"+std::to_string(port);
         natives.at("tcpobject::connect")({VMValue("TCPNativeParity"),VMValue(address)});
         natives.at("tcpobject::send")({VMValue("TCPNativeParity"),VMValue("ping")});
-        for (int i=0;i<100&&utilityScript->getGlobal("$tcpNativeLine").toString()!="pong";++i) {
+        // Generous deadline: under parallel ctest load the server thread can take well over 500ms to be scheduled.
+        for (int i=0;i<1000&&utilityScript->getGlobal("$tcpNativeLine").toString()!="pong";++i) {
             providerEngine.processNetworkObjects();
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }

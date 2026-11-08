@@ -98,7 +98,7 @@ void HUD::render(Game* game) {
 
     // Everything the player sees beyond the render filters is the stock GUI
     // (PlayGui, its HUD controls and the scripts that drive them). Torch's
-    // own playback tools draw only with the F1 developer overlay.
+    // own playback tools draw only while the developer panel (Pause) is open.
     char buf[128];
     // Demo playback info (a live connection is not a playback).
     if (Engine::instance().overlayActive() && game->isDemoPlaying() && !game->isLiveClient()) {

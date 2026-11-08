@@ -177,6 +177,7 @@ struct GuiControl {
     bool previousHovered = false;
     int hoveredTab = -1; // index of tab under mouse within a ShellTabGroupCtrl
     int hoveredItem = -1; // index of item under mouse within an open ShellLaunchMenu popup
+    int soundHoverItem = -1; // last popup item whose rollover sound played
     int groupNum = 0;
     int id = 0; // T2 GuiControl id (radio button value written to variable on click)
     int cursorPos = 0; // caret position for text edit controls
@@ -266,6 +267,8 @@ struct GuiControl {
 
     // ShellWindowCtrl fields
     bool windowDragging = false;
+    bool windowResizing = false;  // dragging a shell window's bottom-right corner
+    float resizeStartX = 0, resizeStartY = 0, resizeStartW = 0, resizeStartH = 0;
     float dragOffsetX = 0, dragOffsetY = 0;
 
     // Scrollbar thumb drag state
@@ -285,6 +288,15 @@ struct GuiControl {
     std::vector<ServerBrowserColumn> sbColumns;
     std::vector<NetworkManager::ServerInfo> sbServers; // displayed/cached list
     int sbSortCol = -1;
+    // A header press on a server browser column: sorts on release, or (when the pointer moved) drags the
+    // column to the position the pointer is over.
+    std::set<std::string> sbFavorites;  // "ip:port" of the servers in $pref::ServerBrowser::Favorite[]
+    int sbLastClickRow = -1;
+    double sbLastClickAt = 0;
+    int sbPressCol = -1;
+    float sbPressX = 0;
+    bool sbDragActive = false;
+    int sbDropCol = -1;
     bool sbSortInc = true;
     int sbSelected = -1;
     double sbLastQueryTime = 0;
@@ -292,9 +304,9 @@ struct GuiControl {
     // GuiPlayerView fields
     std::string modelShape;   // shape name (e.g. "light_male", "bioderm_medium")
     std::string modelSkin;    // skin name override
-    float modelYaw = 0.5f;    // orbit rotation
-    float modelPitch = 0.15f;
-    float modelZoom = 1.0f;
+    float modelYaw = 3.14159265f + 0.95f; // orbit rotation: the warrior turned to its left, like retail
+    float modelPitch = 0.0f;
+    float modelZoom = 0.83f; // frames head to ankles like retail (fit is by height; the near camera magnifies)
     int modelSequence = -1;
     float modelAnimTime = 0.0f;
 
@@ -435,6 +447,7 @@ private:
     };
     std::vector<ScheduledEvent> events;
     void renderControl(GuiControl* ctl);
+    unsigned launchToolbarPushes_ = 0; // pushDialog("LaunchToolbarDlg") calls, see setContent
 
     // Fade animation tracking for GuiFadeinBitmapCtrl
     std::unordered_map<std::string, FadeState> fadeStates;

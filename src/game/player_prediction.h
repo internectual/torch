@@ -14,9 +14,11 @@ namespace PlayerPrediction {
 
 // Retail physics use 1/32 s ticks (not TickMs / 1000).
 constexpr float TickSec = 1.0f / 32.0f;
-constexpr int MaxPredictionTicks = 30;
-constexpr float MinWarpTicks = 0.5f;
-constexpr int MaxWarpTicks = 3;
+// Tribes2.exe registers these as $Player::maxPredictionTicks / minWarpTicks / maxWarpTicks; Game keeps them
+// in step with those console variables (the retail defaults below).
+inline int MaxPredictionTicks = 30;
+inline float MinWarpTicks = 0.5f;
+inline int MaxWarpTicks = 3;
 constexpr float LandReverseScale = 0.25f;      // Player sLandReverseScale
 constexpr float SlowStandThreshSquared = 1.69f; // Player sSlowStandThreshSquared
 constexpr int ControlAnchorWarpTicks = 8;
@@ -173,6 +175,32 @@ struct Collision {
         return best > 0.0f;
     }
 
+    // How far up a box that has sunk into walkable ground must move to stand
+    // on it again: the highest point of the ground triangles it overlaps under
+    // its footprint, within maxRise. Faces steeper than minNormalZ (walls and
+    // slopes the player cannot run on) never lift the box.
+    float groundRise(const Point3F& position, const Point3F& size, float maxRise, float minNormalZ) const {
+        const Box box = playerBox(position, size);
+        const float xs[2] = {box.min.x, box.max.x}, ys[2] = {box.min.y, box.max.y};
+        float rise = 0.0f;
+        for (const auto& t : triangles) {
+            if (t.n.z < minNormalZ || t.n.z < 1e-4f || !boxIntersectsTriangle(box, t)) continue;
+            const float det = (t.b.x - t.a.x) * (t.c.y - t.a.y) - (t.c.x - t.a.x) * (t.b.y - t.a.y);
+            if (std::fabs(det) < 1e-9f) continue;
+            for (float x : xs) {
+                for (float y : ys) {
+                    // Barycentric test of the footprint corner in the triangle's XY projection.
+                    const float u = ((x - t.a.x) * (t.c.y - t.a.y) - (t.c.x - t.a.x) * (y - t.a.y)) / det;
+                    const float v = ((t.b.x - t.a.x) * (y - t.a.y) - (x - t.a.x) * (t.b.y - t.a.y)) / det;
+                    if (u < -1e-4f || v < -1e-4f || u + v > 1.0001f) continue;
+                    const float top = t.a.z - (t.n.x * (x - t.a.x) + t.n.y * (y - t.a.y)) / t.n.z;
+                    rise = std::max(rise, top - position.z);
+                }
+            }
+        }
+        return std::clamp(rise, 0.0f, maxRise);
+    }
+
     // Continuous box/triangle SAT against the faces the box travels into.
     bool sweep(const Point3F& position, const Point3F& size, const Point3F& travel) {
         const Box box = playerBox(position, size);
@@ -312,6 +340,10 @@ struct State {
     Point3F warpOffset{};
     float rotOffset = 0;
     Point3F jumpSurfaceNormal{0, 0, 1};
+    // Live control player only: a warp that keeps simulating (see
+    // interpolatedAnchor) can leave the box inside the ground, where sweep()
+    // skips the faces it already penetrates and nothing would stop the fall.
+    bool resolveGroundPenetration = false;
     Move move;
 };
 
@@ -644,6 +676,15 @@ inline void processTick(State& s, const Data& d, float gravity, const Move* move
     }
     const Point3F initial = s.position;
     collision.prepare(gather, s.position, d.boxSize, mul(s.velocity, TickSec), d.maxStepHeight);
+    if (s.resolveGroundPenetration) {
+        const float rise = collision.groundRise(
+            s.position, d.boxSize, std::max(d.maxStepHeight, 0.5f),
+            std::cos(d.runSurfaceAngle * 3.14159265358979f / 180.0f));
+        if (rise > 1e-4f) {
+            s.position.z += rise;
+            if (s.velocity.z < 0.0f) s.velocity.z = 0.0f;
+        }
+    }
     updateMove(s, d, gravity, collision, water, gravityMod, appliedForce);
     updatePos(s, d, collision, initial);
     s.posVec = sub(warped ? tickStart : initial, s.position);

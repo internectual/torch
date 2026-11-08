@@ -36,6 +36,9 @@ enum Spin { SpinIgnore = 0, SpinStop = 1, SpinUp = 2, SpinDown = 3, SpinFull = 4
 struct Flags {
     bool triggerDown = false, loaded = false, ammo = false, wet = false, target = false;
     int fireCount = 0;
+    // The client's own control object: its trigger comes from the local move, so it fires on
+    // its own transitions (as the server does) rather than waiting for the fire count.
+    bool predicted = false;
 };
 
 struct Output {
@@ -76,7 +79,7 @@ public:
     // fire state, as ShapeBase::unpackUpdate does for ghosts.
     Output tick(float dt, const Flags& flags, bool forceFire = false) {
         if (states_.empty()) return {};
-        const bool fireCountChanged = lastFireCount_ >= 0 && flags.fireCount != lastFireCount_;
+        const bool fireCountChanged = !flags.predicted && lastFireCount_ >= 0 && flags.fireCount != lastFireCount_;
         lastFireCount_ = flags.fireCount;
         std::vector<int> sounds;
         delay_ -= dt;
@@ -87,7 +90,7 @@ public:
             if (!valid(next)) break;
             if (!forced) {
                 // Ghosts wait for the server's fire notification.
-                if (next == fireState_ && next != current_) break;
+                if (!flags.predicted && next == fireState_ && next != current_) break;
                 if (next == current_) {
                     transitioned = true;
                     delay_ = state(next).timeoutValue;

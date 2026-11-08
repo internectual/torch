@@ -9,6 +9,8 @@
 #include "render/dts_detail.h"
 #include "game/animation_parity.h"
 #include "core/engine.h"
+#include "script/script_engine.h"
+#include "script/torquescript.h"
 #include "fs/path_policy.h"
 #include "stb_image.h"
 #include <GL/glew.h>
@@ -1067,8 +1069,11 @@ void Font::render(const char* text, float x, float y, const ColorF& color, float
         float gYOff = prop ? (float)(baseLine - glyphs[c].yOff) * scale : 0;
         float adv = prop ? (float)glyphs[c].xAdvance * scale : lh;
 
-        float l = penX + gXOff, r2 = l + gW;
-        float t = penY + gYOff, b2 = t + gH;
+        // T2 blits glyphs on whole pixels. The atlas is point-sampled, so a
+        // fractional origin (centered labels, scaled advances) duplicates or
+        // drops texel columns and makes the text look blocky and uneven.
+        float l = std::floor(penX + gXOff + 0.5f), r2 = l + gW;
+        float t = std::floor(penY + gYOff + 0.5f), b2 = t + gH;
         float ra = col.r, ga = col.g, ba = col.b, aa = col.a;
 
         float u0 = charUV[c][0], v0 = charUV[c][1];
@@ -1435,6 +1440,13 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
     }
     shader->setUniform("uFogBands", ColorF{h0, h1, a0, a1});
     shader->setUniform("uSkyRadius", radius);
+    {
+        float speed = 0.0f;
+        if (auto* ts = Engine::instance().script().ts())
+            speed = EyeCandy::skyRotationSpeed(ts->getGlobal("$pref::skyRotationSpeed").toString());
+        rotation.advance(speed, Engine::instance().timer().now());
+        shader->setUniform("uSkyRotation", Point2F{std::cos(rotation.angle), std::sin(rotation.angle)});
+    }
     if (drawCubemap) {
         shader->setUniform("uSkybox", 0);
         glActiveTexture(GL_TEXTURE0);
@@ -2001,7 +2013,13 @@ bool DTSShape::applySkin(const std::string& skinName) {
         for (auto& cand : candidates) {
             std::string basePath = "textures/" + cand;
             for (auto* ext : exts) {
-                std::vector<uint8_t> data = fs.read((basePath + ext).c_str());
+                // Skins are applied again for every respawned ghost and each tries ~60 paths per material;
+                // a miss costs a path check plus an archive lookup, so both hits and misses are remembered.
+                static std::unordered_map<std::string, std::vector<uint8_t>> skinFiles;
+                const std::string path = basePath + ext;
+                auto cached = skinFiles.find(path);
+                if (cached == skinFiles.end()) cached = skinFiles.emplace(path, fs.read(path.c_str())).first;
+                const std::vector<uint8_t>& data = cached->second;
                 if (!data.empty()) {
                     Texture tex;
                     if (std::strcmp(ext, ".bm8") == 0)
@@ -2031,6 +2049,13 @@ bool DTSShape::applySkin(const std::string& skinName) {
 }
 
 namespace {
+// Debug switches read from the environment; DTSShape::render asks for them per draw.
+bool cachedEnvFlag(const char* name) {
+    static std::unordered_map<const char*, bool> flags;
+    auto it = flags.find(name);
+    if (it == flags.end()) it = flags.emplace(name, getenv(name) != nullptr).first;
+    return it->second;
+}
 struct MirroredFrontFace {
     explicit MirroredFrontFace(const MatrixF& m) {
         const float det = m.m[0][0] * (m.m[1][1] * m.m[2][2] - m.m[1][2] * m.m[2][1]) -
@@ -2058,18 +2083,18 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     shader->setUniform("uView", r.view);
     shader->setUniform("uCamPos", r.cameraPos);
     if (shader) shader->setUniform("uShadowStrength", r.shadowsActive ? 0.6f : 0.0f);
-    shader->setUniform("uDebugInterior", (int32_t)(getenv("TORCH_DIF_RED") ? 1 : 0));
+    shader->setUniform("uDebugInterior", (int32_t)(cachedEnvFlag("TORCH_DIF_RED") ? 1 : 0));
     shader->setUniform("uInterior", (int32_t)(isInterior ? 1 : 0));
     shader->setUniform("uInteriorOutsideVisible", (int32_t)0);
     shader->setUniform("uShapeLightMode", (int32_t)lighting.mode);
     shader->setUniform("uShapeLightColor", Point3F{lighting.color.r, lighting.color.g, lighting.color.b});
     shader->setUniform("uShapeBoundRadius", boundsRadius());
-    shader->setUniform("uDebugLightmap", (int32_t)(getenv("TORCH_DIF_LMUV") ? 1 : 0));
+    shader->setUniform("uDebugLightmap", (int32_t)(cachedEnvFlag("TORCH_DIF_LMUV") ? 1 : 0));
     // Also check lightmap-only mode for debugging
-    shader->setUniform("uDebugTex", (int32_t)(getenv("TORCH_DIF_TEXUV") ? 1 : 0));
-    shader->setUniform("uDebugTexColor", (int32_t)(getenv("TORCH_DIF_TEXCOL") ? 1 : 0));
-    shader->setUniform("uDebugTexOnly", (int32_t)(getenv("TORCH_DIF_TEXONLY") ? 1 : 0));
-    shader->setUniform("uDebugLightmapContent", (int32_t)(getenv("TORCH_DIF_LMCONTENT") ? 1 : 0));
+    shader->setUniform("uDebugTex", (int32_t)(cachedEnvFlag("TORCH_DIF_TEXUV") ? 1 : 0));
+    shader->setUniform("uDebugTexColor", (int32_t)(cachedEnvFlag("TORCH_DIF_TEXCOL") ? 1 : 0));
+    shader->setUniform("uDebugTexOnly", (int32_t)(cachedEnvFlag("TORCH_DIF_TEXONLY") ? 1 : 0));
+    shader->setUniform("uDebugLightmapContent", (int32_t)(cachedEnvFlag("TORCH_DIF_LMCONTENT") ? 1 : 0));
 
     // Build effective node transforms, applying any overrides
     std::vector<MatrixF> nodeWorld = defaultTransforms;
@@ -2105,7 +2130,7 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     glCullFace(GL_BACK);
 
     // Diagnostic: print world-space AABB of interiors for camera framing
-    if (isInterior && getenv("TORCH_AABB")) {
+    if (isInterior && cachedEnvFlag("TORCH_AABB")) {
         Point3F mn{1e30f,1e30f,1e30f}, mx{-1e30f,-1e30f,-1e30f};
         for (auto& m : meshes) for (auto& v : m.vertices) {
             Point3F wp = baseModel.transform(v.pos);
@@ -2131,8 +2156,8 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     // Reset GL state
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
-    if (getenv("TORCH_NODEPTHTEST")) glDepthFunc(GL_ALWAYS);
-    if (getenv("TORCH_WIRE")) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+    if (cachedEnvFlag("TORCH_NODEPTHTEST")) glDepthFunc(GL_ALWAYS);
+    if (cachedEnvFlag("TORCH_WIRE")) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
 
     // T2 fadeSet: force alpha test + translucent blending for ALL materials.
     // For RGB textures (alpha=255), this changes nothing. For RGBA textures,
@@ -2173,7 +2198,7 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
                 tex.bind(0);
                 if (shader) shader->setUniform("uTexture", (int32_t)0);
                 if (shader) shader->setUniform("uUseTexture", (int32_t)1);
-                if (getenv("TORCH_TEXDIAG") && materialLightmapIndex.size() == 102)
+                if (cachedEnvFlag("TORCH_TEXDIAG") && materialLightmapIndex.size() == 102)
                     Console::instance().printf(LogLevel::Debug,
                         "TEXBIND mesh=%d matIdx=%d matIdx2=%d texId=%u %dx%d "
                         "matLMIndex_size=%zu matLMIndex[%d]=%d lmIdx=%d name='%s'",
@@ -2197,12 +2222,12 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
 
         // Alpha test only for materials with Translucent or Additive flags
         bool alphaTest = (flags & (MatFlag_Translucent | MatFlag_Additive)) != 0;
-        if (getenv("TORCH_NO_ALPHATEST")) alphaTest = false; // diagnostic escape hatch
+        if (cachedEnvFlag("TORCH_NO_ALPHATEST")) alphaTest = false; // diagnostic escape hatch
         if (shader) shader->setUniform("uAlphaTest", (int32_t)alphaTest);
         if (shader) shader->setUniform("uAlphaTestThreshold", materialAlphaTestThreshold(flags));
 
         uint32_t lightmap = lightmapTexture(mesh);
-        if (getenv("TORCH_NOLMMAP")) lightmap = 0; // diagnostic: disable lightmaps
+        if (cachedEnvFlag("TORCH_NOLMMAP")) lightmap = 0; // diagnostic: disable lightmaps
         if (lightmap) {
             glActiveTexture(GL_TEXTURE1);
             glBindTexture(GL_TEXTURE_2D, lightmap);
@@ -2753,6 +2778,7 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
         }
     }
     animatedNodeWorld = nodeWorld;
+    if (cullDraw) return;
 
     // ── Step 4: Handle object-level vis/frame/matFrame animation ──
     // TSShapeInstance::MeshObjectInstance::render: an object draws when its

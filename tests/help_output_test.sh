@@ -13,6 +13,7 @@ for option in "-demo <file.rec>" "--demo <file.rec>" "-playdemo <file.rec>" \
     "isDemo()" "isDemoPlaying()" \
     "-quit-after-frames <n>" 'connect("host:port")' \
     "watchServer <host:port>" "loadMission <name>" \
+    "-won <off|local|remote>" "-won-server <host:port>" "-won-verifier <file>" "-won-master-sources <list>" "-t2-build <n>" \
     "TORCH-RUN-START"; do
     case "$client_help" in
         *"$option"*) ;;
