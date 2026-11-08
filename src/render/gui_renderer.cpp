@@ -2414,6 +2414,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
     float scrollOfsX, float scrollOfsY, const ClipRect* clip)
 {
     if (!ctl || !ctl->visible) return;
+    // Torch draws the demo's horizontal compass on the horizon itself
+    // (renderHorizonCompass); the script's flat strip would double it.
+    if (ctl->name == "HudDemoHorizontalCompass" && horizonCompassEnabled()) return;
 
     if (ctl->className == "GuiFrameSetCtrl") GuiRenderer::layoutFrameSet(ctl);
 
@@ -2595,6 +2598,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     bottom = std::min(bottom, child->posY);
             }
             renderRadarHud(Engine::instance().game(), x, y, ctl->extentX, ctl->extentY, bottom);
+            renderHorizonCompass(Engine::instance().game(), x, y, ctl->extentX, ctl->extentY);
         }
         return;
     }
@@ -5337,10 +5341,23 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     return ctl->navMarkerVisible[missionWaypoint?GuiControl::NavMissionWaypoint:
                                                                GuiControl::NavTarget];
                 };
-                 struct PlayerMark { float x = 0, y = 0, half = 8, screenDist = 1e9f, health = 1;
+                 struct PlayerMark { float x = 0, y = 0, anchorX = 0, anchorY = 0, half = 8, screenDist = 1e9f, health = 1;
                                      ColorF color; Texture* tex = nullptr; std::string name; };
                  std::vector<PlayerMark> playerMarks;
-                 auto drawMarker = [&](const GhostEntry* ghost) {
+                 // HudNavDisplay's own fields (the stock navHud sets these).
+                 auto navFloat = [&](const char* key, float fallback) {
+                     auto f = ctl->fields.find(key);
+                     return f != ctl->fields.end() ? (float)std::atof(f->second.c_str()) : fallback;
+                 };
+                 const float playerEyeZOffset = navFloat("playerEyeZOffset", 0.4f);
+                 const float imageOffset = navFloat("imageOffset", 2.0f);
+                 bool controlIsCamera = false;
+                 if (auto* parser = Engine::instance().game().getDemoParser()) {
+                     const GhostEntry* control = parser->getGhostTracker().getGhost(
+                         Engine::instance().game().getControlGhostIndex());
+                     controlIsCamera = control && control->className == "Camera";
+                 }
+                 auto drawMarker = [&](const GhostEntry* ghost, int ghostIndex) {
                      if (!ghost) return;
                       if (!Engine::instance().game().isDemoPlaying() &&
                           Engine::instance().game().activeConnection() && !ghost->isFlag) {
@@ -5350,7 +5367,18 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const Vec3& markerPos = (Engine::instance().game().isDemoPlaying() &&
                                              ghost->hasRendered) ? ghost->renderPos : ghost->position;
                     Point3F world = Math::torquePointToYUp({markerPos.x, markerPos.y, markerPos.z});
-                    world.y += 1.0f;
+                    const bool playerMarker = ghost->className.find("Player") != std::string::npos;
+                    if (playerMarker) {
+                        // A player's marker stands playerEyeZOffset above its
+                        // eye (over the head), not at its centre.
+                        const auto& eyes = Engine::instance().game().demoEyePositions;
+                        auto eye = eyes.find(ghostIndex);
+                        if (eye != eyes.end()) world = eye->second;
+                        else world.y += 1.8f;
+                        world.y += playerEyeZOffset;
+                    } else {
+                        world.y += 1.0f;
+                    }
                     // Project through the scene camera the frame was drawn with.
                     const auto& m = r.sceneViewProjection.m;
                     const float cx = m[0][0] * world.x + m[0][1] * world.y + m[0][2] * world.z + m[0][3];
@@ -5432,11 +5460,17 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             r.drawRectFill({ix - 3, iy - 3, 0}, {ix + 3, iy + 3, 0}, color);
                     };
                     if (isPlayer) {
+                        // The IFF render draws no player markers while the
+                        // control object is a Camera (observing, the
+                        // pre-match orbit); t2launch's ui.observer_iff lifts it.
+                        if (controlIsCamera) return;
                         // Players are drawn after the pass: the one under the
                         // reticle gets the name/health block, the rest an arrow.
                         const float ddx = mx - (x + ctl->extentX * 0.5f), ddy = my - (y + ctl->extentY * 0.5f);
                         PlayerMark pm;
-                        pm.x = markerX; pm.y = markerY; pm.half = half; pm.color = color; pm.tex = markTex;
+                        // The image sits imageOffset above the eye point.
+                        pm.x = markerX; pm.y = markerY - imageOffset - half; pm.half = half; pm.color = color; pm.tex = markTex;
+                        pm.anchorX = markerX; pm.anchorY = markerY;
                         pm.name = TargetNames::isShown(ghost->playerName) ? ghost->playerName : std::string();
                         pm.health = std::clamp(ghost->health / std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
                         pm.screenDist = edgeMarker ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
@@ -5491,7 +5525,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         for (int index : parser->getGhostTracker().getAllIndices()) {
                             const auto* ghost = parser->getGhostTracker().getGhost(index);
                             if (ghost && index != control && isNavMarker(ghost)&&ghostMarkerVisible(ghost))
-                                drawMarker(ghost);
+                                drawMarker(ghost, index);
                         }
                     }
                 } else {
@@ -5499,7 +5533,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     for (int index : Engine::instance().game().getLiveGhostIndices()) {
                         const auto* ghost = Engine::instance().game().getLiveGhost(index);
                         if (ghost && index != control && isNavMarker(ghost)&&ghostMarkerVisible(ghost))
-                            drawMarker(ghost);
+                            drawMarker(ghost, index);
                     }
                 }
                 {
@@ -5528,8 +5562,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             r.drawTexturedRectUV({pm.x - pm.half, pm.y - pm.half, 0}, {pm.x + pm.half, pm.y + pm.half, 0},
                                                  pm.tex->id, 0, 0, 1, 1);
                         if ((int)i != best) continue;
-                        const float ix = x + ctl->extentX * 0.5f + infoOff.x;
-                        const float iy = y + ctl->extentY * 0.5f + infoOff.y;
+                        // infoOffset is from the target's marker point.
+                        const float ix = pm.anchorX + infoOff.x;
+                        const float iy = pm.anchorY + infoOff.y;
                         float textH = 0;
                         if (hf && !pm.name.empty()) {
                             // Names read in the navHud profile's text colours (fontColors[6] is
@@ -5545,6 +5580,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         r.drawRectFill({ix, by, 0}, {ix + rectSize.x, by + rectSize.y, 0}, {0.0f, 0.0f, 0.0f, 0.6f});
                         r.drawRectFill({ix + 1, by + 1, 0}, {ix + 1 + (rectSize.x - 2) * pm.health, by + rectSize.y - 1, 0},
                                        {pm.color.r * 0.7f, pm.color.g * 0.7f, pm.color.b * 0.7f, 0.9f});
+                        // damageFrameColor outlines the health bar.
+                        ColorF frame{1, 1, 1, 1};
+                        if (auto f = ctl->fields.find("damageFrameColor"); f != ctl->fields.end()) parseColor(f->second, frame);
+                        r.drawRectFill({ix, by, 0}, {ix + rectSize.x, by + 1, 0}, frame);
+                        r.drawRectFill({ix, by + rectSize.y - 1, 0}, {ix + rectSize.x, by + rectSize.y, 0}, frame);
+                        r.drawRectFill({ix, by, 0}, {ix + 1, by + rectSize.y, 0}, frame);
+                        r.drawRectFill({ix + rectSize.x - 1, by, 0}, {ix + rectSize.x, by + rectSize.y, 0}, frame);
                     }
                 }
                 // Client tasks and waypoints live in HUDTargetList rather

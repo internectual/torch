@@ -13,6 +13,8 @@
 #include "script/torquescript.h"
 #include "sim/client_targets.h"
 #include <GL/glew.h>
+#include "fs/file_system.h"
+#include "stb_image.h"
 #include <cmath>
 #include <vector>
 
@@ -109,8 +111,9 @@ bool collect(Game& game, View& view, std::vector<Marker>& markers) {
     }
     const Renderer& r = Engine::instance().renderer();
     if (focus && focus->className != "Camera" && focus->hasPosition) {
-        view.x = focus->position.x;
-        view.y = focus->position.y;
+        // The control player's ghost gets no positions; its prediction moves.
+        view.x = focus->prediction.initialized ? focus->prediction.position.x : focus->position.x;
+        view.y = focus->prediction.initialized ? focus->prediction.position.y : focus->position.y;
         view.team = focus->sensorGroup > 0 ? focus->sensorGroup : -1;
     } else {
         focusIndex = -1;
@@ -244,6 +247,121 @@ void renderRadarHud(Game& game, float left, float top, float width, float height
         case EyeCandy::RadarMarker::Enemy: dot(r, x, y, 3.0f, {1.0f, 0.25f, 0.15f, 1}); break;
         case EyeCandy::RadarMarker::Waypoint: dot(r, x, y, 3.5f, {1.0f, 0.9f, 0.1f, 1}); break;
         }
+    }
+    r.flushSpriteBatch();
+}
+
+bool horizonCompassEnabled() {
+    auto* ts = Engine::instance().script().ts();
+    if (!ts) return false;
+    const std::string mode = ts->getGlobal("$T2Launch::HudDemo::CompassMode").toString();
+    return mode == "horizontal" || mode == "both";
+}
+
+// The Tribes 2 beta compass strip (gui/uicompass.jpg, shipped in the demo's
+// HudDemo.vl2): 630 x 14, one pixel per degree from N centred at x 4.5,
+// letters every 45 and ticks every 15 on a pale ground. Its darkness becomes
+// the alpha of a white glyph texture, and its horizontal rule is dropped, so
+// each mark can stand on its own in the world.
+struct CompassStrip { uint32_t texture = 0; int width = 0, height = 0; bool tried = false; };
+CompassStrip compassStrip;
+
+const CompassStrip* loadCompassStrip() {
+    CompassStrip& strip = compassStrip;
+    if (strip.tried) return strip.texture ? &strip : nullptr;
+    strip.tried = true;
+    std::vector<uint8_t> data = Engine::instance().fs().read("textures/gui/uicompass.jpg");
+    if (data.empty()) data = Engine::instance().fs().read("gui/uicompass.jpg");
+    if (data.empty()) return nullptr;
+    int w = 0, h = 0, channels = 0;
+    unsigned char* pixels = stbi_load_from_memory(data.data(), (int)data.size(), &w, &h, &channels, 1);
+    if (!pixels || w <= 0 || h <= 0) { if (pixels) stbi_image_free(pixels); return nullptr; }
+    std::vector<uint8_t> rgba((size_t)w * h * 4);
+    const int rule = h / 2 - 1; // the two rows of the horizontal rule
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const int lum = pixels[y * w + x];
+            int alpha = std::clamp((235 - lum) * 255 / 175, 0, 255);
+            if ((y == rule || y == rule + 1) && lum > 140) alpha = 0;
+            uint8_t* p = &rgba[((size_t)y * w + x) * 4];
+            p[0] = p[1] = p[2] = 255;
+            p[3] = (uint8_t)alpha;
+        }
+    stbi_image_free(pixels);
+    glGenTextures(1, &strip.texture);
+    glBindTexture(GL_TEXTURE_2D, strip.texture);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    strip.width = w;
+    strip.height = h;
+    return &strip;
+}
+
+// The demo's horizontal compass as a horizon ring: the beta's circled
+// cardinal markers and the beta strip's other marks,
+// each at the screen point where its bearing meets the horizon at the eye's
+// height, so they keep their world directions at any field of view and wrap
+// the full 360.
+void renderHorizonCompass(Game& game, float left, float top, float width, float height) {
+    if (!horizonCompassEnabled()) return;
+    const Game::State state = game.state();
+    if (state != Game::Playing && state != Game::Dead) return;
+    Renderer& r = Engine::instance().renderer();
+    if (!r.hasSceneCamera || width <= 0.0f || height <= 0.0f) return;
+    const CompassStrip* strip = loadCompassStrip();
+    if (!strip) return;
+    r.flushSpriteBatch();
+    const auto& m = r.sceneViewProjection.m;
+    const Point3F eye = r.cameraPos;
+    // A bearing (degrees clockwise from north) to the screen, or false when
+    // it is behind the view or off the sides.
+    auto project = [&](float bearing, float& x, float& y) {
+        const float b = bearing * 0.01745329252f;
+        // Torque (sin, cos, 0) in Y-up is (sin, 0, -cos).
+        const Point3F p{eye.x + std::sin(b) * 1000.0f, eye.y, eye.z - std::cos(b) * 1000.0f};
+        const float cx = m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3];
+        const float cy = m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3];
+        const float cw = m[3][0] * p.x + m[3][1] * p.y + m[3][2] * p.z + m[3][3];
+        if (cw <= 1e-4f) return false;
+        const float nx = cx / cw, ny = cy / cw;
+        if (nx < -1.1f || nx > 1.1f) return false;
+        x = left + (nx + 1.0f) * 0.5f * width;
+        y = top + (1.0f - ny) * 0.5f * height;
+        return std::isfinite(x) && std::isfinite(y);
+    };
+    // The strip at 1.5x for a 1080-line view, scaled with the view height.
+    const float scale = std::max(1.0f, height / 720.0f);
+    const float glyphHeight = strip->height * scale;
+    const ColorF ink{0.85f, 1.0f, 0.9f, 0.95f};
+    // The cardinal points are the beta's circled markers (gui/hud_north,
+    // hud_east, hud_south, hud_west: a 15 x 15 disc with the letter cut out).
+    static const char* cardinals[4] = {"textures/gui/hud_north", "textures/gui/hud_east",
+                                       "textures/gui/hud_south", "textures/gui/hud_west"};
+    for (int degrees = 0; degrees < 360; degrees += 15) {
+        float x, y;
+        if (!project((float)degrees, x, y)) continue;
+        if (degrees % 90 == 0) {
+            Texture* marker = r.loadTexture(cardinals[degrees / 90]);
+            if (marker && marker->loaded) {
+                const float size = (float)marker->height * scale;
+                const float w = (float)marker->width * scale;
+                r.drawTexturedRectUV({x - w * 0.5f, y - size * 0.5f, 0}, {x + w * 0.5f, y + size * 0.5f, 0},
+                                     marker->id, 0.0f, 0.0f, 1.0f, 1.0f);
+                continue;
+            }
+        }
+        const bool lettered = degrees % 45 == 0;
+        // The mark's columns in the strip: a letter needs its width, a tick three.
+        const float half = lettered ? 7.0f : 1.5f;
+        const float centre = 4.5f + (float)degrees;
+        const float u0 = (centre - half) / strip->width, u1 = (centre + half) / strip->width;
+        const float w = 2.0f * half * scale;
+        r.drawTexturedRectUV({x - w * 0.5f, y - glyphHeight * 0.5f, 0}, {x + w * 0.5f, y + glyphHeight * 0.5f, 0},
+                             strip->texture, u0, 0.0f, u1, 1.0f, &ink);
     }
     r.flushSpriteBatch();
 }

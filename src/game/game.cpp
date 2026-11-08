@@ -888,6 +888,26 @@ static bool botFloorContact(const World& world, const Point3F& position,
 // Forward declarations for demo ghost shape helpers
 static bool isRenderableGhostClass(const std::string& className);
 static bool isEffectOnlyGhostClass(const std::string& className);
+// MathUtils::createOrientFromDir for a Torque-space velocity: y along it, z as
+// near world up as it allows, as a Y-up model rotation. False when still.
+static bool projectileOrientation(const Vec3& velocity, MatrixF& out) {
+    const float length = std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z);
+    if (!(length > 1e-4f)) return false;
+    const Point3F j{velocity.x / length, velocity.y / length, velocity.z / length};
+    Point3F i{j.y, -j.x, 0.0f}; // j x (0, 0, 1)
+    float il = std::sqrt(i.x * i.x + i.y * i.y);
+    if (il < 1e-4f) { i = {1.0f, 0.0f, 0.0f}; il = 1.0f; }
+    i = {i.x / il, i.y / il, 0.0f};
+    const Point3F k{i.y * j.z - i.z * j.y, i.z * j.x - i.x * j.z, i.x * j.y - i.y * j.x};
+    MatrixF torque;
+    torque.identity();
+    torque.m[0][0] = i.x; torque.m[0][1] = j.x; torque.m[0][2] = k.x;
+    torque.m[1][0] = i.y; torque.m[1][1] = j.y; torque.m[1][2] = k.y;
+    torque.m[2][0] = i.z; torque.m[2][1] = j.z; torque.m[2][2] = k.z;
+    const MatrixF toYUp = Math::czUpToYUp();
+    out = toYUp * torque * toYUp.inverse();
+    return true;
+}
 
 Player::Player() {
     for (int i = 0; i < gWeaponCount; i++) {
@@ -7641,7 +7661,7 @@ static bool ghostSoundTraceBudget(bool footstep = false) {
     // Part of the network trace (netTrace = 1 in torch.cfg / TORCH_NET_TRACE).
     static const bool traceOn = getenv("TORCH_NET_TRACE") != nullptr;
     if (!traceOn) return false;
-    static int remaining = 300, footstepRemaining = 40; // footsteps are frequent: keep them from hiding the rest
+    static int remaining = 300, footstepRemaining = 200; // footsteps are frequent: keep them from hiding the rest
     int& budget = footstep ? footstepRemaining : remaining;
     return budget > 0 && budget-- > 0;
 }
@@ -7657,6 +7677,13 @@ static void traceGhostSound(const char* what, int ghost, int observed, int contr
         what, ghost, observed, control, profileId, found ? it->second.decoded.audioFilename.c_str() : "<missing>",
         found ? (int)it->second.decoded.audioIs3D : -1, std::sqrt(dx * dx + dy * dy + dz * dz),
         pos.x, pos.y, pos.z);
+}
+// A ghost's sound position (render space, y up): its prediction when it has
+// one (the control player's ghost is not sent positions), else its position.
+static Point3F ghostSoundPosition(const GhostEntry& g) {
+    const Point3F p = g.prediction.initialized ? g.prediction.position
+                                               : Point3F{g.position.x, g.position.y, g.position.z};
+    return Math::torquePointToYUp(p);
 }
 static void traceGhostSoundNote(const char* fmt, int a, int b, int c) {
     if (!ghostSoundTraceBudget()) return;
@@ -9734,10 +9761,13 @@ void Game::render(float dt) {
                         mg->linearEndTime = endTime;
                         mg->linearSegmentValid = true;
                         if (getenv("TORCH_PROJ_TRACE"))
-                            fprintf(stderr, "LSEG t=%.3f idx=%d start=%.1f,%.1f,%.1f dir=%.3f,%.3f,%.3f excess=%.1f,%.1f,%.1f speed=%.1f life=%.2f end=%.3f currTick=%d\n",
+                            fprintf(stderr, "LSEG t=%.3f idx=%d start=%.1f,%.1f,%.1f dir=%.3f,%.3f,%.3f excess=%.1f,%.1f,%.1f speed=%.1f life=%.2f end=%.3f currTick=%d hit=%d at=%.1f,%.1f,%.1f n=%.2f,%.2f,%.2f ground=%.1f\n",
                                     demoTime, idx, mg->linearStart.x, mg->linearStart.y, mg->linearStart.z,
                                     mg->linearDir.x, mg->linearDir.y, mg->linearDir.z, mg->linearExcess.x,
-                                    mg->linearExcess.y, mg->linearExcess.z, speed, lifetime, endTime, (int)mg->linearCurrTick);
+                                    mg->linearExcess.y, mg->linearExcess.z, speed, lifetime, endTime, (int)mg->linearCurrTick,
+                                    (int)mg->linearEndsInHit, mg->linearEndPoint.x, mg->linearEndPoint.y, mg->linearEndPoint.z,
+                                    mg->linearEndNormal.x, mg->linearEndNormal.y, mg->linearEndNormal.z,
+                                    w ? w->getHeight(startYUp.x, startYUp.z) : 0.0f);
                         // A fresh initial update (possibly a reused ghost index).
                         mg->spawnTime = demoMatchEnded ? demoMatchEndedAt : demoTime;
                         mg->flareSpikes.clear();
@@ -10589,7 +10619,11 @@ void Game::render(float dt) {
             // armor switches replace PlayerData on the ghost while preserving
             // its id, so a one-time shape load leaves the old armor visible.
             DTSShape* shape = const_cast<DTSShape*>(g->shape);
-            if (!isEffectOnlyGhostClass(g->className) && !g->className.empty()) {
+            // Projectiles are effects unless their datablock names a shape
+            // (the disc, missile, mortar shell): Projectile::prepRenderImage
+            // draws projectileShapeName.
+            const bool projectileShape = isProjectile && visualData && !visualData->shapeFile.empty();
+            if ((!isEffectOnlyGhostClass(g->className) || projectileShape) && !g->className.empty()) {
                 GhostEntry* mutableG = const_cast<GhostEntry*>(g);
                 std::string shapeRef = g->shapeName;
                 if (g->hasDatablock && demoParser) {
@@ -10671,6 +10705,8 @@ void Game::render(float dt) {
                 if (g->hasRotation || recorderView) {
                     QuatF q(mg->renderRotation.x, mg->renderRotation.y, mg->renderRotation.z, mg->renderRotation.w);
                     model = Math::torqueQuaternionToYUp(q);
+                } else if (isProjectile && projectileOrientation(mg->velocity, model)) {
+                    // Projectile::prepRenderImage: facing along its velocity.
                 } else if (mg->isMoving || isPlayer) {
                     float yaw = mg->moveYaw;
                     model.setRotationAxis({0, 1, 0}, -yaw);
@@ -10694,6 +10730,9 @@ void Game::render(float dt) {
                         renderPosition = {model.m[0][3], model.m[1][3], model.m[2][3]};
                     }
                 }
+                if (isProjectile && getenv("TORCH_PROJ_TRACE"))
+                    fprintf(stderr, "PSHAPE idx=%d shape=%s at=%.1f,%.1f,%.1f\n", idx, shape->name.c_str(),
+                            model.m[0][3], model.m[1][3], model.m[2][3]);
                 r.setModel(model * shape->upOrientation());
                 {
                     const auto& blocks = demoParser->getInitialBlock().dataBlocks;
@@ -10941,7 +10980,7 @@ void Game::render(float dt) {
                                     traceGhostSoundNote("footstep skipped: ghost=%d slot=%d playerSounds=%d", idx, index,
                                                         (int)data.playerSounds.size());
                                 if (index < (int)data.playerSounds.size()) {
-                                    traceGhostSound("footstep", idx, spectateGhostIndex, controlGhostIndex, (uint32_t)data.playerSounds[index],
+                                    traceGhostSound("footstep", idx, getObservedGhostIndex(), controlGhostIndex, (uint32_t)data.playerSounds[index],
                                                     blocks, soundPos, freeCamActive ? freeCamPos : Engine::instance().renderer().cameraPos);
                                     playNativeAudioProfile(audio, blocks, data.playerSounds[index], soundPos);
                                 }
@@ -11279,6 +11318,8 @@ void Game::render(float dt) {
                         const uint32_t jetSound = block != blocks.end() &&
                             !block->second.decoded.playerSounds.empty()
                             ? block->second.decoded.playerSounds[0] : 0;
+                        traceGhostSound("jet", idx, getObservedGhostIndex(), controlGhostIndex, jetSound, blocks, soundPos,
+                                        freeCamActive ? freeCamPos : Engine::instance().renderer().cameraPos);
                         if (SoundSource* source = playNativeAudioProfile(audio, blocks, jetSound,
                                                                          soundPos, true, true))
                             demoJetSoundSources.emplace(idx, source);
@@ -13000,10 +13041,11 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
             }
             for (int profile : entrySounds) {
                 if (!audio.isInitialized() || !g->hasPosition || profile <= 0) continue;
-                const Point3F imageSoundPos =
-                    Math::torquePointToYUp({g->position.x, g->position.y, g->position.z});
+                // Where the owner is drawn: the control player's own ghost
+                // gets no position updates, only its prediction moves.
+                const Point3F imageSoundPos = ghostSoundPosition(*g);
                 const auto& soundBlocks = demoParser->getInitialBlock().dataBlocks;
-                traceGhostSound("imageState", index, spectateGhostIndex, controlGhostIndex, (uint32_t)profile,
+                traceGhostSound("imageState", index, getObservedGhostIndex(), controlGhostIndex, (uint32_t)profile,
                                 soundBlocks, imageSoundPos, freeCamActive ? freeCamPos : Engine::instance().renderer().cameraPos);
                 const auto profileBlock = soundBlocks.find((uint32_t)profile);
                 const bool loops = profileBlock != soundBlocks.end() && profileBlock->second.decoded.audioLooping;
@@ -13014,7 +13056,7 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
             }
             // A looping state sound follows its ghost.
             if (auto looping = s_imageStateSounds.find(soundKey); looping != s_imageStateSounds.end() && g->hasPosition)
-                looping->second->setPosition(Math::torquePointToYUp({g->position.x, g->position.y, g->position.z}));
+                looping->second->setPosition(ghostSoundPosition(*g));
         }
         if (!g->hasPosition || !ObserverParity::isPlayerClass(g->className)) continue;
         float runSurfaceAngle = 0.0f;
@@ -13107,10 +13149,12 @@ DTSShape* Game::getOrLoadDemoShape(const std::string& className, const std::stri
                                    const std::string& datablockInstance) {
     if (className == "Camera" || className == "StationFXPersonal")
         return nullptr;
-    // Only shapes render one; a MissionMarker (AIObjective, SpawnSphere,
-    // WayPoint) joins the client scene only in the mission editor.
+    // Only shapes render one, and projectiles their projectileShapeName; a
+    // MissionMarker (AIObjective, SpawnSphere, WayPoint) joins the client
+    // scene only in the mission editor.
     if (EngineClasses::isEngineClass(className) &&
-        (!EngineClasses::isA(className, "ShapeBase") || EngineClasses::isA(className, "MissionMarker")))
+        ((!EngineClasses::isA(className, "ShapeBase") && !EngineClasses::isA(className, "Projectile")) ||
+         EngineClasses::isA(className, "MissionMarker")))
         return nullptr;
 
     // Datablock and skin references determine identity. Do not infer an asset

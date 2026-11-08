@@ -2764,6 +2764,26 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("getControlObject", controlObject);
     tsInstance->registerNative("getControlObjectId", controlObject);
     tsInstance->registerNative("ServerConnection::getControlObject", controlObject);
+    // The t2launch hook's hook_hud_demo_heading(): the control object's view
+    // heading in degrees clockwise from north (0-360), or "" with no view.
+    // Torch's view is the camera the scene is drawn from.
+    tsInstance->registerNative("hook_hud_demo_heading", [](const auto&) -> VMValue {
+        if (!Engine::instance().hasGame() || !Engine::instance().hasRenderer()) return VMValue("");
+        const Game::State state = Engine::instance().game().state();
+        if (state != Game::Playing && state != Game::Dead) return VMValue("");
+        const Renderer& r = Engine::instance().renderer();
+        // Y-up view to Torque: east x, north -z.
+        const float east = r.cameraTarget.x - r.cameraPos.x;
+        const float north = -(r.cameraTarget.z - r.cameraPos.z);
+        if (!std::isfinite(east) || !std::isfinite(north) || east * east + north * north < 1e-8f)
+            return VMValue("");
+        float heading = std::atan2(east, north) * 57.29577951f;
+        if (heading < 0.0f) heading += 360.0f;
+        if (heading >= 360.0f) heading -= 360.0f;
+        char text[32];
+        snprintf(text, sizeof(text), "%.3f", heading);
+        return VMValue(text);
+    });
     tsInstance->registerNative("GameConnection::getControlObject", controlObject);
     tsInstance->registerNative("setControlObject", [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);

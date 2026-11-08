@@ -1,5 +1,7 @@
 #include "core/frame_telemetry.h"
 #include "sim/game_connection.h"
+#include "core/engine.h"
+#include "render/renderer.h"
 #include "sim/sim_state.h"
 #include "sim/engine_classes.h"
 #include "sim/target_manager.h"
@@ -1333,6 +1335,18 @@ void registerGameConnectionNatives(TorqueScript& ts) {
         if (auto* c = conn(args, 0); c && args.size() > 1) c->setControlCameraFov((float)std::atoi(args[1].toString().c_str()));
         return VMValue("");
     });
+    // GameConnection::getControlCameraFov: the connection's camera fov; on
+    // the client (ServerConnection) the fov the view is drawn with.
+    {
+        auto getFov = [conn](const Args& args) -> VMValue {
+            float fov = 0.0f;
+            if (auto* c = conn(args, 0); c && c->getControlCameraFov(fov)) return VMValue(fov);
+            if (Engine::instance().hasRenderer()) return VMValue(Engine::instance().renderer().config().fov);
+            return VMValue(90);
+        };
+        ts.registerNative("GameConnection::getControlCameraFov", getFov);
+        ts.registerNative("ServerConnection::getControlCameraFov", getFov);
+    }
     ts.registerNative("GameConnection::scopeCommanderMap", [conn](const Args& args) -> VMValue {
         if (auto* c = conn(args, 0)) c->inCommanderMap = args.size() > 1 && args[1].toBool();
         return VMValue("");

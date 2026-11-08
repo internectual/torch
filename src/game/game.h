@@ -1029,8 +1029,12 @@ public:
     int getSpectateGhostIndex() const { return spectateGhostIndex; }
     // The ghost an observer Camera control object orbits (OrbitObjectMode),
     // or -1: the player whose health and energy the HUD bars follow.
+    // Only while the control object is still that Camera: the mode and
+    // orbit are kept from its last packet after a respawn.
     int getObservedGhostIndex() const {
-        return demoCameraMode == 3 && demoOrbitGhost >= 0 ? demoOrbitGhost : -1;
+        if (demoCameraMode != 3 || demoOrbitGhost < 0 || !demoParser) return -1;
+        const GhostEntry* control = demoParser->getGhostTracker().getGhost(getControlGhostIndex());
+        return control && control->className == "Camera" ? demoOrbitGhost : -1;
     }
     // The world-box centre (Torque space) of the ghost that owns a target.
     bool targetBoxCenter(int targetId, float out[3]) const;

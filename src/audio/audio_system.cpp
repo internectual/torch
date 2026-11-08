@@ -98,8 +98,16 @@ bool AudioSystem::init() {
 
     alcMakeContextCurrent(impl->context);
 
-    Console::instance().printf(LogLevel::Info, "Audio: OpenAL initialized (%s)",
-        alcGetString(impl->device, ALC_DEVICE_SPECIFIER));
+    // Every looping ambient emitter holds a source for as long as it plays,
+    // and a sound can't steal one of equal priority; with a fixed 32 a map
+    // full of AudioEmitters left nothing for footsteps, jets or weapons. Use
+    // what the device mixes (OpenAL Soft: 255 mono sources).
+    ALCint monoSources = 0;
+    alcGetIntegerv(impl->device, ALC_MONO_SOURCES, 1, &monoSources);
+    if (monoSources > cfg.maxSources) cfg.maxSources = std::min<ALCint>(monoSources, 255);
+
+    Console::instance().printf(LogLevel::Info, "Audio: OpenAL initialized (%s), %d sources",
+        alcGetString(impl->device, ALC_DEVICE_SPECIFIER), cfg.maxSources);
 
     // Set listener defaults
     alListener3f(AL_POSITION, 0, 0, 0);
@@ -652,7 +660,16 @@ SoundSource* AudioSystem::createSource(bool persistent, int priority) {
             candidates.push_back({source->priority, source->persistent,
                                   source->paused, source->serial});
         const int victim = AudioSourcePolicy::selectSteal(candidates, priority);
-        if (victim < 0) return nullptr;
+        if (victim < 0) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                Console::instance().printf(LogLevel::Warn,
+                    "Audio: all %d sources busy with looping or persistent sounds; dropping new sounds",
+                    cfg.maxSources);
+            }
+            return nullptr;
+        }
         releaseSource(impl->sources[static_cast<size_t>(victim)]);
     }
     auto* src = new SoundSource;
