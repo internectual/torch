@@ -1,4 +1,5 @@
 #include "core/engine.h"
+#include "script/mem_patch.h"
 #include "core/t2_version.h"
 #include "won/won_runtime.h"
 #include "core/frame_telemetry.h"
@@ -433,6 +434,8 @@ bool Engine::init(int argc, char* argv[]) {
                 // netTrace = 1: log each remote command a connection carries (the TORCH_NET_TRACE switch), to see
                 // where a join stops.
                 if (key == "netTrace" && val != "0" && val != "false") setenv("TORCH_NET_TRACE", "1", 0);
+                // memPatch = off | warn | write (script/mem_patch.h). Default warn.
+                if (key == "memPatch") MemPatch::setMode(MemPatch::parseMode(val));
                 if (key == "wonStoreDirs") wonCfg["storeDirs"] = val;
                 if (key == "wonServerTribesNextAuth") wonCfg["serverTribesnextAuth"] = val;
                 if (key == "wonPublicAddress") wonCfg["publicAddress"] = val;

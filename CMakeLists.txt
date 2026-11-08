@@ -52,6 +52,7 @@ add_executable(torch
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
     src/sim/engine_object.cpp
@@ -180,6 +181,7 @@ add_executable(torch_server
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
     src/sim/engine_object.cpp
@@ -657,6 +659,7 @@ add_executable(torch_parity_test
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
     src/sim/engine_object.cpp
@@ -763,6 +766,7 @@ add_executable(torch_network_loopback_test
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
     src/sim/engine_object.cpp
@@ -870,6 +874,7 @@ add_executable(torch_nav_graph_test
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
     src/sim/engine_object.cpp
@@ -978,6 +983,7 @@ add_executable(torch_target_manager_test
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
     src/sim/engine_object.cpp
@@ -1435,3 +1441,9 @@ add_executable(torch_eye_candy_test tests/eye_candy_test.cpp)
 target_include_directories(torch_eye_candy_test PRIVATE src)
 target_compile_options(torch_eye_candy_test PRIVATE -UNDEBUG)
 add_test(NAME torch_eye_candy COMMAND torch_eye_candy_test)
+
+add_executable(torch_mem_patch_test tests/mem_patch_test.cpp src/script/mem_patch.cpp)
+target_link_libraries(torch_mem_patch_test PRIVATE torch_won)
+target_include_directories(torch_mem_patch_test PRIVATE src)
+target_compile_options(torch_mem_patch_test PRIVATE -UNDEBUG)
+add_test(NAME torch_mem_patch COMMAND torch_mem_patch_test)

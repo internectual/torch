@@ -20,6 +20,7 @@
 #include <limits>
 #include "script/conversion_parity.h"
 #include "script/torquescript.h"
+#include "script/mem_patch.h"
 #include "core/t2_version.h"
 #include "won/won_natives.h"
 #include "won/won_runtime.h"
@@ -2783,6 +2784,14 @@ bool ScriptEngine::init() {
         char text[32];
         snprintf(text, sizeof(text), "%.3f", heading);
         return VMValue(text);
+    });
+    // memPatch(address, bytes [, sha256:<hex>]): see script/mem_patch.h. Only
+    // torch.cfg's memPatch setting enables writes; scripts can't change it.
+    tsInstance->registerNative("memPatch", [](const auto& args) -> VMValue {
+        std::vector<std::string> text;
+        text.reserve(args.size());
+        for (const auto& arg : args) text.push_back(arg.toString());
+        return VMValue(MemPatch::run(text));
     });
     tsInstance->registerNative("GameConnection::getControlObject", controlObject);
     tsInstance->registerNative("setControlObject", [](const auto& args) -> VMValue {
