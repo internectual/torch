@@ -1119,7 +1119,7 @@ bool Engine::init(int argc, char* argv[]) {
                     lucidaFont = ft;
                 if (ft->fontName == "Verdana Bold" && ft->fontSize == 16)
                     panelHeaderFont = ft;
-                Console::instance().printf(LogLevel::Info, "Loaded font: %s %d", ft->fontName.c_str(), ft->fontSize);
+                Console::instance().printf(LogLevel::Debug, "Loaded font: %s %d", ft->fontName.c_str(), ft->fontSize);
             } else {
                 delete ft;
             }

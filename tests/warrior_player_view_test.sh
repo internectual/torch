@@ -19,7 +19,7 @@ if ! timeout --kill-after=2s 60s xvfb-run -a env \
     SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=dummy ALSOFT_DRIVERS=null \
     LIBGL_ALWAYS_SOFTWARE=1 \
     "$torch" -data "$data" -output "$tmp/output" \
-    -exec "$source_dir/tests/warrior_player_view_smoke.cs" -nologin \
+    -exec "$source_dir/tests/warrior_player_view_smoke.cs" -nologin -debug \
     >"$tmp/run.log" 2>&1; then
     printf 'Warrior PlayerView smoke failed; log: %s\n' "$tmp/run.log" >&2
     while IFS= read -r line; do printf '%s\n' "$line" >&2; done <"$tmp/run.log"

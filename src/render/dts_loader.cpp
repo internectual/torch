@@ -1890,7 +1890,7 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
         for (auto& dl : dtsDetails) {
             if (dl.size >= 0.0f) posCount++; else negCount++;
         }
-        Console::instance().printf(LogLevel::Info,
+        Console::instance().printf(LogLevel::Debug,
             "DTS: %d detail levels (%d positive, %d negative), %d objects, %d meshes",
             numDetails, posCount, negCount, numObjects, numMeshes);
     }
@@ -2050,7 +2050,7 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
 
     result.loaded = !result.meshes.empty() && !result.nodes.empty();
     result.meshTVerts = std::move(meshTVerts);
-    Console::instance().printf(LogLevel::Info,
+    Console::instance().printf(LogLevel::Debug,
         "DTS: loaded '%s' (%zu meshes, %zu textures, %zu nodes, %zu anims)",
         name, result.meshes.size(), result.textures.size(), result.nodes.size(), result.animations.size());
 
