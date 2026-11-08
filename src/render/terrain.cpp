@@ -123,6 +123,14 @@ void TerrainBlock::loadMaterialTextures() {
         }
         if (!texture.loaded)
             Console::instance().printf(LogLevel::Warn,"Terrain: required detail texture '%s' could not be loaded",material.c_str());
+        else if (GLEW_EXT_texture_filter_anisotropic && SDL_GL_GetCurrentContext()) {
+            // Seen at a grazing angle across the map, the materials need
+            // anisotropic filtering or their mips smear into a visible grid.
+            GLfloat maxAnisotropy=1.0f;
+            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT,&maxAnisotropy);
+            texture.bind(0);
+            glTexParameterf(GL_TEXTURE_2D,GL_TEXTURE_MAX_ANISOTROPY_EXT,maxAnisotropy);
+        }
         detailTextures.push_back(std::move(texture));
         normalTextures.emplace_back();
     }
@@ -745,10 +753,9 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
     bool hasDetails = splatMap.loaded && detailTextures.size() >= 1 && detailTextures[0].loaded;
     shader->setUniform("uUseVertexColor", (int32_t)(hasDetails ? 0 : 1));
 
-    // Calculate detail tiling based on terrain world size
-    // Detail textures should tile at a consistent ~8-unit world-space density
-    float worldSize = (float)size * squareSize;
-    float defaultTiling = (worldSize / 8.0f) * Engine::instance().renderer().config().detailScale;
+    // Each material texture spans 8 squares (32 repeats across a 256-square
+    // block), as Tribes 2's blender lays them out (t2-mapper's TILING).
+    float defaultTiling = ((float)size / 8.0f) * Engine::instance().renderer().config().detailScale;
     shader->setUniform("uDetailTiling", defaultTiling);
     shader->setUniform("uDetailTiling0", detailTilings[0] > 0 ? detailTilings[0] : defaultTiling);
     shader->setUniform("uDetailTiling1", detailTilings[1] > 0 ? detailTilings[1] : defaultTiling);
