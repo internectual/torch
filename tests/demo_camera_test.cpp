@@ -5,6 +5,11 @@
 static bool near(float a, float b) { return std::fabs(a - b) < 1e-4f; }
 
 int main() {
+    assert(!T2Demo::canToggleOrbitCamera(false));
+    assert(T2Demo::canToggleOrbitCamera(true));
+    assert(!T2Demo::shouldUseOrbitCamera(false, true));
+    assert(T2Demo::shouldUseOrbitCamera(true, true));
+
     // Camera::processTick clamps pitch to 1.3962; players to 0.494 pi.
     float yaw = 0.0f, pitch = 0.0f;
     T2Demo::accumulateViewMove(yaw, pitch, 0.0f, 3.0f, T2Demo::CameraMaxViewPitch);

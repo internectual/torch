@@ -259,6 +259,10 @@ namespace T2Demo {
     constexpr float PlayerMaxViewPitch = 3.14159265359f * 0.494f;
     // Camera::processTick clamps mRot.x to MaxPitch (1.3962).
     constexpr float CameraMaxViewPitch = 1.3962f;
+    constexpr bool canToggleOrbitCamera(bool demoPlayback) { return demoPlayback; }
+    constexpr bool shouldUseOrbitCamera(bool demoPlayback, bool orbitEnabled) {
+        return demoPlayback && orbitEnabled;
+    }
     inline void accumulateViewMove(float& yaw, float& pitch, float moveYaw, float movePitch,
                                    float maxPitch = PlayerMaxViewPitch) {
         constexpr float TwoPi = 6.28318530718f;

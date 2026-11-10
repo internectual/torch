@@ -42,7 +42,7 @@ static std::map<std::string, int> s_bindings = {
     {"forward", 26}, {"backward", 22}, {"left", 4}, {"right", 7},
     {"jump", 44}, {"jet", 225}, {"fire", -1}, {"altfire", -3},
     {"reload", 21},
-    {"f1", 58}, {"f2", 59}, {"f3", 60}, {"f4", 61},
+    {"f1", 58}, {"f3", 60}, {"f4", 61},
     {"chat", 40}, {"console", 53},
 };
 
@@ -2349,8 +2349,9 @@ void Engine::run() {
             if (mapperMode)
                 snprintf(title, sizeof(title), "Torch Mapper Mode - %s - %d FPS", mapperMap.c_str(), frameCount);
             else if (g && g->isLiveClient())
-                snprintf(title, sizeof(title), "Torch - %s (LAN) - %d FPS",
+                snprintf(title, sizeof(title), "Torch - %s (%s) - %d FPS",
                          g->getLiveMissionName().empty() ? "Connecting" : g->getLiveMissionName().c_str(),
+                         Console::instance().getBoolVariable("online") ? "Online" : "LAN",
                          frameCount);
             else
                 snprintf(title, sizeof(title), "Torch - %d FPS", frameCount);
@@ -3121,7 +3122,6 @@ void Engine::run() {
                     input.jet = boundKeyDown("jet");
                 }
                 input.freeCam = boundKeyDown("f1");
-                input.orbitCam = boundKeyDown("f2");
                 if (scriptInput) {
                     input.fire = (tsInput->getGlobal("$mvTriggerCount0").toInt() & 1) != 0;
                     input.altFire = (tsInput->getGlobal("$mvTriggerCount1").toInt() & 1) != 0;
@@ -3139,9 +3139,10 @@ void Engine::run() {
                     input.altFire = boundActionDown("altfire") || mButtons[3];
                 }
                 input.reload = boundKeyDown("reload");
-                input.demoPause = keys[SCANCODE_P] != 0;
-                input.demoStepFrame = keys[SCANCODE_PERIOD] != 0;
-                input.demoShowEvents = keys[SCANCODE_E] != 0;
+                const bool demoPlayback = g->isDemoPlaying();
+                input.demoPause = demoPlayback && keys[SCANCODE_P] != 0;
+                input.demoStepFrame = demoPlayback && keys[SCANCODE_PERIOD] != 0;
+                input.demoShowEvents = demoPlayback && keys[SCANCODE_E] != 0;
                 if (scriptInput) {
                     input.lookDelta = {
                         tsInput->getGlobal("$mvPitch").toFloat(),

@@ -2764,20 +2764,23 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 auto ji = prof->fields.find("justify");
                 if (ji != prof->fields.end()) justify = ji->second.toString();
             }
+            const float textExtentX = (ctl->name == "LOAD_MapName" ||
+                                       ctl->name == "LOAD_MissionType")
+                ? std::max(ctl->extentX, 280.0f) : ctl->extentX;
             const float textWidth = font->measure(stripTextColorBytes(ctl->text).c_str()).x;
             float startX = 0.0f;
-            if (textWidth <= ctl->extentX) {
-                if (strcasecmp(justify.c_str(), "right") == 0) startX = ctl->extentX - textWidth;
-                else if (strcasecmp(justify.c_str(), "center") == 0) startX = std::floor((ctl->extentX - textWidth) / 2.0f);
+            if (textWidth <= textExtentX) {
+                if (strcasecmp(justify.c_str(), "right") == 0) startX = textExtentX - textWidth;
+                else if (strcasecmp(justify.c_str(), "center") == 0) startX = std::floor((textExtentX - textWidth) / 2.0f);
             }
             const float startY = std::floor((ctl->extentY - (float)font->charHeight) / 2.0f);
             // Text that fits its control needs no clip of its own (any
             // enclosing clip is already active).
-            const bool fits = textWidth <= ctl->extentX && (float)font->charHeight <= ctl->extentY;
+            const bool fits = textWidth <= textExtentX && (float)font->charHeight <= ctl->extentY;
             if (fits) drawTextN(font, ctl->text, x + startX, y + startY, colors);
-            float cx = x, cy = y, cw = ctl->extentX, ch = ctl->extentY;
+            float cx = x, cy = y, cw = textExtentX, ch = ctl->extentY;
             if (clip) {
-                const float right = std::min(x + ctl->extentX, clip->x + clip->w);
+                const float right = std::min(x + textExtentX, clip->x + clip->w);
                 const float bottom = std::min(y + ctl->extentY, clip->y + clip->h);
                 cx = std::max(x, clip->x);
                 cy = std::max(y, clip->y);
@@ -5137,10 +5140,30 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     tint.a *= 0.35f + 0.65f * (0.5f + 0.5f * std::sin(phase * 6.2831853f));
                 }
             }
-            if (tex && tex->loaded)
-                r.drawTexturedRectUV({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, tex->id,
-                                     0, 0, 1, 1, &tint);
-            else if (ctl->text.empty() && ctl->bitmap.empty()) {
+            if (tex && tex->loaded) {
+                float drawX = x, drawY = y;
+                float drawW = ctl->extentX, drawH = ctl->extentY;
+                const auto enabled = [&](const char* field) {
+                    const std::string value = GuiShared::field(*ctl, field);
+                    return value == "1" || value == "true";
+                };
+                if (enabled("autoResize")) {
+                    drawW = (float)tex->width;
+                    drawH = (float)tex->height;
+                }
+                if (enabled("autoCenter") && ctl->parent) {
+                    float parentX = 0, parentY = 0;
+                    GuiShared::canvasPosition(*ctl->parent, parentX, parentY);
+                    drawX = parentX + (ctl->parent->extentX - drawW) * 0.5f;
+                    drawY = parentY + (ctl->parent->extentY - drawH) * 0.5f;
+                }
+                float u0 = enabled("flipHorizontal") ? 1.0f : 0.0f;
+                float u1 = 1.0f - u0;
+                float v0 = enabled("flipVertical") ? 1.0f : 0.0f;
+                float v1 = 1.0f - v0;
+                r.drawTexturedRectUV({drawX, drawY, 0}, {drawX + drawW, drawY + drawH, 0}, tex->id,
+                                     u0, v0, u1, v1, &tint);
+            } else if (ctl->text.empty() && ctl->bitmap.empty()) {
                 // Bitmap HUD: semi-transparent background, no fill to let 3D show through
                 // Draw a subtle outline so the control area is visible
                 r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + 1, 0}, {0.5f,0.5f,0.6f,0.2f});

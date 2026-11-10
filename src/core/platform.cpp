@@ -247,6 +247,15 @@ bool Platform::processEvents() {
                 inputState.joystickHat = 0;
                 inputState.focusLost = true;
                 break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                // Some window systems drop the grab while focus is changing.
+                // Restore gameplay capture when the window becomes active.
+                if (relativeWanted) {
+                    const bool capture = !(devPanelOn && pointerFree);
+                    SDL_SetWindowRelativeMouseMode(impl->window, capture);
+                    SDL_SetWindowMouseGrab(impl->window, capture);
+                }
+                break;
             case SDL_EVENT_WINDOW_RESIZED:
                 if (impl->resizeCb) {
                     if (devPanelOn) bindSceneTarget();
@@ -583,13 +592,17 @@ void Platform::setMousePos(int32_t x, int32_t y) {
 }
 void Platform::setRelativeMouse(bool relative) {
     relativeWanted = relative;
-    SDL_SetWindowRelativeMouseMode(impl->window, relative && !(devPanelOn && pointerFree));
+    const bool capture = relative && !(devPanelOn && pointerFree);
+    SDL_SetWindowRelativeMouseMode(impl->window, capture);
+    SDL_SetWindowMouseGrab(impl->window, capture);
 }
 void Platform::setDevPanelPointerFree(bool free) {
     if (free == pointerFree) return;
     pointerFree = free;
     if (!relativeWanted) return;
-    SDL_SetWindowRelativeMouseMode(impl->window, !(devPanelOn && free));
+    const bool capture = !(devPanelOn && free);
+    SDL_SetWindowRelativeMouseMode(impl->window, capture);
+    SDL_SetWindowMouseGrab(impl->window, capture);
     applyCursor();
 }
 bool Platform::isRelativeMouse() const { return impl->window && SDL_GetWindowRelativeMouseMode(impl->window); }

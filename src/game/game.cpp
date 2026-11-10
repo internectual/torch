@@ -7428,6 +7428,7 @@ bool Game::init() {
         if (argc > 1) selectSpectateTarget(atoi(argv[1]));
     }, "demoSpectate ghost - first-person view from a demo ghost");
     con.addCommand("toggleDemoOrbit", [this](int32_t, const char* const*) {
+        if (!T2Demo::canToggleOrbitCamera(demoPlaying)) return;
         demoFirstPersonCam = false;
         demoOrbitCam = !demoOrbitCam;
         freeCamActive = false;
@@ -8378,7 +8379,8 @@ void Game::update(float dt) {
 
         // F1 toggle for free camera (edge-triggered)
         static bool prevFreeCam = false;
-        if (currentInput.freeCam && !prevFreeCam) {
+        if (LiveMovePolicy::shouldToggleLocalFreeCamera(isLiveClient()) &&
+            currentInput.freeCam && !prevFreeCam) {
             freeCamActive = !freeCamActive;
             if (freeCamActive) {
                 freeCamPos = pl->cameraPos();
@@ -8388,27 +8390,7 @@ void Game::update(float dt) {
         }
         prevFreeCam = currentInput.freeCam;
 
-        // F2 toggle for orbit camera
-        static bool prevF2 = false;
-        if (currentInput.orbitCam && !prevF2) {
-            demoFirstPersonCam = false;
-            demoOrbitCam = !demoOrbitCam;
-            if (freeCamActive) { freeCamActive = false; }
-        }
-        prevF2 = currentInput.orbitCam;
-
         auto& plat = Engine::instance().platform();
-        // F4 toggle for first-person camera
-        static bool prevF4 = false;
-        bool f4Down = plat.input().keysDown[SCANCODE_F4];
-        if (f4Down && !prevF4) {
-            demoFirstPersonCam = !demoFirstPersonCam;
-            demoOrbitCam = false;
-            if (freeCamActive) { freeCamActive = false; }
-            Console::instance().printf(LogLevel::Info, "First-person camera %s", demoFirstPersonCam ? "ON" : "OFF");
-        }
-        prevF4 = f4Down;
-
         // Tribes 2 maps the mouse wheel to weapon cycling during normal play.
         // Keep free-camera scrolling local to that tool instead of
         // changing the player's loadout while inspecting a mission.
@@ -9036,7 +9018,7 @@ void Game::render(float dt) {
                 cameraCoordinatesConverted = true;
                 }
             }
-        } else if (demoOrbitCam) {
+        } else if (T2Demo::shouldUseOrbitCamera(demoPlaying, demoOrbitCam)) {
             Point3F targetPos = demoCameraPos;
             // If spectating a specific ghost, track its position
             if (spectateGhostIndex >= 0 && demoParser) {
@@ -13487,6 +13469,10 @@ void Game::startLiveClient(GameConnection& connection) {
     demoParser->beginLiveStream(connection.getConnectSequence());
     demoLive = true;
     demoPlaying = false;
+    demoOrbitCam = false;
+    demoFirstPersonCam = false;
+    freeCamActive = false;
+    orbitCenterInit = false;
     demoPaused = false;
     liveConnection = &connection;
     liveMissionName.clear();

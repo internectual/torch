@@ -988,7 +988,7 @@ public:
         bool forward{}, backward{}, left{}, right{};
         bool jump{}, jet{}, fire{}, altFire{};
         bool reload{};
-        bool freeCam{}, orbitCam{};
+        bool freeCam{};
         bool demoPause{}, demoStepFrame{}, demoShowEvents{};
         Point3F lookDelta{};
     };

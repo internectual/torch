@@ -21,7 +21,7 @@ constexpr RemapAction kRemapActions[] = {
     {"jump", "Jump"}, {"jet", "Jet"}, {"fire", "Fire"},
     {"altfire", "Alt Fire"}, {"reload", "Reload"},
     {"f1", "Free Camera"},
-    {"f2", "Orbit Camera"}, {"chat", "Chat"}, {"console", "Console"},
+    {"chat", "Chat"}, {"console", "Console"},
 };
 constexpr int kRemapActionCount = sizeof(kRemapActions) / sizeof(kRemapActions[0]);
 }

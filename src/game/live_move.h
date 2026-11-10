@@ -43,6 +43,12 @@ inline bool shouldCaptureMouse(bool gameplayActive, bool targetFinderOpen, bool 
     return gameplayActive && !targetFinderOpen && !canvasCursorOn;
 }
 
+// The local free-camera hotkey belongs to mapper/demo tooling; a live player
+// should not leave their controlled player view when it is pressed.
+inline constexpr bool shouldToggleLocalFreeCamera(bool liveClient) {
+    return !liveClient;
+}
+
 inline bool shouldResumeLiveGameForContent(const std::string& content,
                                            bool liveClient, bool livePlaybackActive) {
     return content == "PlayGui" && liveClient && livePlaybackActive;

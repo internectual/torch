@@ -328,6 +328,8 @@ int main() {
         assert(!LiveMovePolicy::shouldCaptureMouse(true, false, true));
         assert(!LiveMovePolicy::shouldCaptureMouse(true, true, false));
         assert(!LiveMovePolicy::shouldCaptureMouse(false, false, false));
+        assert(LiveMovePolicy::shouldToggleLocalFreeCamera(false));
+        assert(!LiveMovePolicy::shouldToggleLocalFreeCamera(true));
         assert(LiveMovePolicy::shouldResumeLiveGameForContent("PlayGui", true, true));
         assert(!LiveMovePolicy::shouldResumeLiveGameForContent("PlayGui", true, false));
         assert(!LiveMovePolicy::shouldResumeLiveGameForContent("LobbyGui", true, true));
