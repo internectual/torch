@@ -126,12 +126,8 @@ void TerrainBlock::loadMaterialTextures() {
         else if (GLEW_EXT_texture_filter_anisotropic && SDL_GL_GetCurrentContext()) {
             // Seen at a grazing angle across the map, the materials need
             // anisotropic filtering or their mips smear into a visible grid.
-            GLfloat maxAnisotropy=1.0f;
-            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT,&maxAnisotropy);
             texture.bind(0);
-            // Options slider ($pref::OpenGL::anisotropy, 0..1) scales 1x..max.
-            const float level=std::clamp(Console::instance().getFloatVariable("$pref::OpenGL::anisotropy",1.0f),0.0f,1.0f);
-            glTexParameterf(GL_TEXTURE_2D,GL_TEXTURE_MAX_ANISOTROPY_EXT,1.0f+level*(maxAnisotropy-1.0f));
+            glTexParameterf(GL_TEXTURE_2D,GL_TEXTURE_MAX_ANISOTROPY_EXT,Renderer::textureAnisotropy());
         }
         detailTextures.push_back(std::move(texture));
         normalTextures.emplace_back();

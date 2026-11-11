@@ -1754,6 +1754,10 @@ bool Engine::init(int argc, char* argv[]) {
         scr->ts()->setGlobal("$joystick", VMValue(2));
         // Gate the Options > Graphics anisotropy slider / compression menu.
         scr->ts()->setGlobal("$AnisotropySupported", VMValue(GLEW_EXT_texture_filter_anisotropic ? 1 : 0));
+        // Fresh profiles hold "" (slider at LOW); keep full anisotropic filtering, as terrain already had.
+        if (GLEW_EXT_texture_filter_anisotropic &&
+            Console::instance().getStringVariable("$pref::OpenGL::anisotropy", "")[0] == '\0')
+            Console::instance().setVariable("$pref::OpenGL::anisotropy", "1");
         scr->ts()->setGlobal("$TextureCompressionSupported",
                              VMValue((GLEW_ARB_texture_compression && GLEW_EXT_texture_compression_s3tc) ? 1 : 0));
     }

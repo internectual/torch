@@ -101,6 +101,11 @@ struct Texture {
     float alphaZeroRatio = 0.0f;      // fraction of pixels with alpha == 0
     float nearZeroAlphaRatio = 0.0f;  // fraction of pixels with 0 < alpha <= 10
     bool clampToEdge = false;
+    // Game textures (not GUI art, which is read back for its bitmap-array cells)
+    // may be S3TC-compressed when Options > Textures > Compression is on.
+    bool allowCompression = false;
+    bool keepGlId = false;          // destroy() keeps the GL texture so a reload preserves its handle
+    std::string sourcePath;         // requested path, for reloadTextureCache()
     void load(const uint8_t* data, size_t size);
     bool loadBM8(const uint8_t* data, size_t size);
     void loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t channels);
@@ -635,6 +640,11 @@ public:
 
     Texture* loadTexture(const char* path, bool clampToEdge = false);
     void clearMissingTextureCache();
+    // Options > Textures: re-upload cached game textures with the current compression
+    // preference and apply the anisotropy slider to every cached texture.
+    void reloadTextureCache();
+    // Max anisotropy for $pref::OpenGL::anisotropy (0..1 slider -> 1x..hardware max); 1 if unsupported.
+    static float textureAnisotropy();
     // Resolve a direct texture or an existing IFL into renderable frames.
     // Durations are in seconds and are empty when the asset has no timing.
     bool loadTextureFrames(const char* path, std::vector<uint32_t>& frames,

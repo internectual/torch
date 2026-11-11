@@ -861,6 +861,15 @@ Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {
     }
 
     auto* tex = new Texture;
+    tex->sourcePath = path;
+    {
+        // GUI/HUD art is read back for bitmap-array cells and must stay exact.
+        std::string lower = path;
+        for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+        tex->allowCompression = lower.find("gui/") == std::string::npos &&
+                                lower.find("hud") == std::string::npos &&
+                                lower.find("font") == std::string::npos;
+    }
     std::string extension = resolvedPath;
     for (char& c : extension) c = (char)std::tolower((unsigned char)c);
     if (extension.ends_with(".bm8")) tex->loadBM8(data.data(), data.size());
@@ -878,6 +887,45 @@ Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {
     stats.textures++;
     Console::instance().printf(LogLevel::Debug, "Texture loaded: %s (%dx%d)", path, tex->width, tex->height);
     return tex;
+}
+
+float Renderer::textureAnisotropy() {
+    if (!GLEW_EXT_texture_filter_anisotropic) return 1.0f;
+    GLfloat maxAniso = 1.0f;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+    const float level = std::clamp(Console::instance().getFloatVariable("$pref::OpenGL::anisotropy", 1.0f), 0.0f, 1.0f);
+    return std::max(1.0f, 1.0f + level * (maxAniso - 1.0f));
+}
+
+void Renderer::reloadTextureCache() {
+    if (!SDL_GL_GetCurrentContext()) return;
+    const float aniso = textureAnisotropy();
+    GLint previous = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    for (auto& entry : impl->textures) {
+        Texture* tex = entry.second;
+        if (!tex || !tex->loaded || !tex->id) continue;
+        if (tex->allowCompression && !tex->sourcePath.empty()) {
+            std::vector<uint8_t> data;
+            if (Engine::instance().fs().readTextureFile(tex->sourcePath.c_str(), data, nullptr) && !data.empty()) {
+                const bool clamp = tex->clampToEdge;
+                tex->keepGlId = true;
+                const bool wasAlpha = tex->hasAlpha;
+                std::string lower = tex->sourcePath;
+                for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+                if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".bm8") == 0) tex->loadBM8(data.data(), data.size());
+                else tex->load(data.data(), data.size());
+                tex->keepGlId = false;
+                tex->clampToEdge = clamp;
+                (void)wasAlpha;
+                continue;  // loadRaw applied anisotropy
+            }
+        }
+        glBindTexture(GL_TEXTURE_2D, tex->id);
+        if (GLEW_EXT_texture_filter_anisotropic)
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
+    }
+    glBindTexture(GL_TEXTURE_2D, (GLuint)previous);
 }
 
 void Renderer::clearMissingTextureCache() {
@@ -1254,7 +1302,24 @@ void Texture::loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t chann
     if (!id) glGenTextures(1, &id);
     glBindTexture(GL_TEXTURE_2D, id);
     GLenum fmt = (channels == 4) ? GL_RGBA : GL_RGB;
-    glTexImage2D(GL_TEXTURE_2D, 0, (GLint)fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, pixels);
+    GLint internalFormat = (GLint)fmt;
+    if (allowCompression && w >= 64 && h >= 64 && (w % 4) == 0 && (h % 4) == 0 &&
+        Console::instance().getFloatVariable("$pref::OpenGL::allowCompression", 0.0f) != 0.0f &&
+        GLEW_ARB_texture_compression && GLEW_EXT_texture_compression_s3tc) {
+        // DXT1 for opaque images, DXT5 when any pixel has alpha.
+        bool opaque = channels != 4;
+        if (!opaque) {
+            opaque = true;
+            for (size_t i = 3, n = (size_t)w * h * 4; i < n; i += 4)
+                if (pixels[i] != 255) { opaque = false; break; }
+        }
+        internalFormat = opaque ? GL_COMPRESSED_RGB_S3TC_DXT1_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        const bool nicest = std::strcmp(Console::instance().getStringVariable("$pref::OpenGL::compressionHint", ""), "GL_NICEST") == 0;
+        glHint(GL_TEXTURE_COMPRESSION_HINT_ARB, nicest ? GL_NICEST : GL_FASTEST);
+    }
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, w, h, 0, fmt, GL_UNSIGNED_BYTE, pixels);
+    if (GLEW_EXT_texture_filter_anisotropic)
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, Renderer::textureAnisotropy());
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     const GLint wrap = clampToEdge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
@@ -1283,8 +1348,10 @@ void Texture::setClampToEdge(bool clamp) {
 }
 
 void Texture::destroy() {
-    if (id && SDL_GL_GetCurrentContext()) glDeleteTextures(1, &id);
-    id = 0;
+    if (!keepGlId) {
+        if (id && SDL_GL_GetCurrentContext()) glDeleteTextures(1, &id);
+        id = 0;
+    }
     width = height = format = 0;
     loaded = false;
     hasAlpha = false;

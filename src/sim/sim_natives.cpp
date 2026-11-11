@@ -384,6 +384,11 @@ void registerSimNatives(TorqueScript& ts) {
     });
     // TextureManager holds keep a mission's textures resident between
     // missions; Torch's texture cache keeps none to release.
+    // Options > Textures: re-upload cached textures with the new compression / anisotropy prefs.
+    ts.registerNative("flushTextureCache", [](const std::vector<VMValue>&) -> VMValue {
+        Engine::instance().renderer().reloadTextureCache();
+        return VMValue(1);
+    });
     ts.registerNative("clearTextureHolds", [](const std::vector<VMValue>&) -> VMValue {
         return VMValue(1);
     });

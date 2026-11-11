@@ -784,6 +784,8 @@ void GuiRenderer::refresh() {
 
 static Texture* t2Bitmap(Renderer& r, const std::string& name);
 
+static bool serverBrowserResizeCursorActive(GuiControl* canvas, int mx, int my);
+
 void GuiRenderer::render() {
     if (!canvas) return;
     auto& r = Engine::instance().renderer();
@@ -883,7 +885,12 @@ void GuiRenderer::render() {
     if (softwareCursor) {
         int mx = 0, my = 0;
         mapMouse(plat.input().mouseX, plat.input().mouseY, mx, my);
-        ScriptObject* cursor = defaultCursor_.empty() ? nullptr : ScriptEngine::instance().findObject(defaultCursor_.c_str());
+        // Over a server browser column edge (or while dragging one): retail's LeftRightCursor.
+        ScriptObject* cursor = nullptr;
+        if (serverBrowserResizeCursorActive(canvas, mx, my))
+            cursor = ScriptEngine::instance().findObject("LeftRightCursor");
+        if (!cursor)
+            cursor = defaultCursor_.empty() ? nullptr : ScriptEngine::instance().findObject(defaultCursor_.c_str());
         Texture* tex = cursor ? t2Bitmap(r, Fields::string(cursor, "bitmapName")) : nullptr;
         if (tex) {
             int hx = 0, hy = 0;
@@ -2420,6 +2427,33 @@ static float drawFancyArrayHeader(Renderer& r, const GuiControl& ctl, const std:
         columnX += width;
     }
     return headerH;
+}
+
+// True when the pointer is within a few pixels of a resizable column edge in a visible server
+// browser's header, or such a resize drag is in progress.
+static bool serverBrowserResizeCursorActive(GuiControl* canvas, int mx, int my) {
+    std::function<bool(GuiControl*)> visit = [&](GuiControl* ctl) -> bool {
+        if (!ctl || !ctl->visible) return false;
+        if (ctl->className == "GuiServerBrowser") {
+            if (ctl->sbResizeCol >= 0) return true;
+            const auto [ax, ay] = guiControlAbsolutePosition(ctl, canvas);
+            float headerH = 0;
+            textListRowHeight(*ctl, &headerH);
+            if (headerH == 0) headerH = 20;
+            if ((float)my >= ay && (float)my < ay + headerH) {
+                float ex = ax;
+                const size_t nc = std::min(ctl->sbColumns.size(), ctl->listColumns.size());
+                for (size_t ci = 0; ci + 1 < nc; ci++) {
+                    ex += ctl->sbColumns[ci].width;
+                    if (std::fabs((float)mx - ex) <= 3.0f) return true;
+                }
+            }
+        }
+        for (GuiControl* child : ctl->children)
+            if (visit(child)) return true;
+        return false;
+    };
+    return visit(canvas);
 }
 
 void GuiRenderer::renderControl(GuiControl* ctl) {
