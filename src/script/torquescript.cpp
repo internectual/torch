@@ -275,6 +275,7 @@ struct TorqueScript::Impl {
     VMValue parseWhile();
     VMValue parseDo();
     VMValue parseSwitch();
+    bool inCaseLabel = false;
     VMValue parseReturn();
     VMValue parseBreak();
     VMValue parseContinue();
@@ -1292,11 +1293,21 @@ VMValue TorqueScript::Impl::parseSwitch() {
     bool switchBroken = false;
     while (peekToken().type != TSTokenType::RBrace && peekToken().type != TSTokenType::Eof) {
         if (match(TSTokenType::Case)) {
-            VMValue caseVal = parseExpression();
+            // "case 0 or 3 or 7:" lists alternatives; the word "or" is not a logical
+            // operator inside a case label.
+            bool eq = false;
+            for (;;) {
+                const bool savedCaseLabel = inCaseLabel;
+                inCaseLabel = true;
+                VMValue caseVal = parseExpression();
+                inCaseLabel = savedCaseLabel;
+                eq = eq || (isStrSwitch
+                    ? (strcasecmp(val.toString().c_str(), caseVal.toString().c_str()) == 0)
+                    : (val.toDouble() == caseVal.toDouble()));
+                if (peekToken().type == TSTokenType::Ident && peekToken().text == "or") { nextToken(); continue; }
+                break;
+            }
             expect(TSTokenType::Colon);
-            bool eq = isStrSwitch
-                ? (strcasecmp(val.toString().c_str(), caseVal.toString().c_str()) == 0)
-                : (val.toDouble() == caseVal.toDouble());
             if (eq) {
                 matched = true;
                 while (peekToken().type != TSTokenType::Case && peekToken().type != TSTokenType::Default &&
@@ -1573,7 +1584,7 @@ VMValue TorqueScript::Impl::parseLogicalOr() {
     VMValue lhs = parseLogicalAnd();
     // TS also accepts the word forms: "a or b" / "a and b"
     while (peekToken().type == TSTokenType::Or ||
-           (peekToken().type == TSTokenType::Ident && peekToken().text == "or")) {
+           (!inCaseLabel && peekToken().type == TSTokenType::Ident && peekToken().text == "or")) {
         nextToken();
         const bool evaluateRhs = evaluating && !lhs.toBool();
         const bool savedEvaluating = evaluating;

@@ -77,6 +77,7 @@ struct InputState {
     int32_t mouseWheel{};
     std::string textInput; // consumed text this frame (SDL_TEXT_INPUT)
     std::vector<int> keyPressQueue; // edge-triggered keydowns this frame (scancodes)
+    std::vector<int> keyRepeatQueue; // OS auto-repeat keydowns this frame (scancodes)
     bool focusLost = false;
 };
 

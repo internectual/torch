@@ -294,6 +294,8 @@ struct GuiControl {
     int sbLastClickRow = -1;
     double sbLastClickAt = 0;
     int sbPressCol = -1;
+    int sbResizeCol = -1;   // header column whose right edge is being dragged
+    float sbResizeStartX = 0;
     float sbPressX = 0;
     bool sbDragActive = false;
     int sbDropCol = -1;

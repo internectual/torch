@@ -1752,6 +1752,10 @@ bool Engine::init(int argc, char* argv[]) {
         scr->ts()->setGlobal("$keyboard", VMValue(0));
         scr->ts()->setGlobal("$mouse", VMValue(1));
         scr->ts()->setGlobal("$joystick", VMValue(2));
+        // Gate the Options > Graphics anisotropy slider / compression menu.
+        scr->ts()->setGlobal("$AnisotropySupported", VMValue(GLEW_EXT_texture_filter_anisotropic ? 1 : 0));
+        scr->ts()->setGlobal("$TextureCompressionSupported",
+                             VMValue((GLEW_ARB_texture_compression && GLEW_EXT_texture_compression_s3tc) ? 1 : 0));
     }
 
     // Set up $Game::argc and $Game::argv from command-line args (for console_start.cs)
@@ -2560,7 +2564,7 @@ void Engine::run() {
                     }
                 }
                 // Backspace
-                if (plat->input().keysDown[SCANCODE_BACKSPACE] && !prevBS) {
+                if (plat->input().keysDown[SCANCODE_BACKSPACE] && (!prevBS || std::count(plat->input().keyRepeatQueue.begin(), plat->input().keyRepeatQueue.end(), (int)SCANCODE_BACKSPACE))) {
                     if (entry && !entry->text.empty()) entry->text.pop_back();
                 }
                 prevBS = plat->input().keysDown[SCANCODE_BACKSPACE];

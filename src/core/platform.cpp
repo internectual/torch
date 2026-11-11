@@ -137,6 +137,7 @@ bool Platform::processEvents() {
     inputState.mouseWheel = 0;
     inputState.textInput.clear();
     inputState.keyPressQueue.clear();
+    inputState.keyRepeatQueue.clear();
     inputState.joystickButtonPressQueue.clear();
     inputState.focusLost = false;
 
@@ -160,6 +161,7 @@ bool Platform::processEvents() {
                     const bool wasDown = inputState.keysDown[e.key.scancode];
                     inputState.keysDown[e.key.scancode] = true;
                     if (!wasDown) inputState.keyPressQueue.push_back(e.key.scancode);
+                    else if (e.key.repeat) inputState.keyRepeatQueue.push_back(e.key.scancode);
                 }
                 break;
             case SDL_EVENT_KEY_UP:

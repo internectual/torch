@@ -2032,6 +2032,8 @@ bool ScriptEngine::init() {
     tsInstance = new TorqueScript;
     // Audio::AudioTypes: the channel ids alxSetChannelVolume takes. Without
     // these the options volume sliders all land on the default channel.
+    // Retail Linux: OptionsDlg/clientDefaults list GSM only for voice.
+    tsInstance->setGlobal("$platform", VMValue("linux"));
     tsInstance->setGlobal("$DefaultAudioType", VMValue(AudioSystem::DefaultAudioType));
     tsInstance->setGlobal("$ChatAudioType", VMValue(AudioSystem::ChatAudioType));
     tsInstance->setGlobal("$RadioAudioType", VMValue(AudioSystem::ChatAudioType));

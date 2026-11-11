@@ -2306,6 +2306,74 @@ static std::pair<float, float> guiControlAbsolutePosition(const GuiControl* ctl,
 // array (3 state columns x left cap / middle / right cap rows; the normal
 // tab's art is 16px tall, 6px below its cell top), labelled in the header
 // font -- an icon column's label is a bitmap name. Returns the header height.
+// Server browser columns: keep sbColumns (rows) and listColumns (header, min/max) in
+// step, and make the columns span the whole pane. Spare width goes to columns
+// below their max (weighted by width) and the rest to the last column; a
+// shortfall shrinks columns toward their minimum.
+static void setServerBrowserColumnWidth(GuiControl& ctl, size_t i, float w) {
+    if (i < ctl.sbColumns.size()) ctl.sbColumns[i].width = w;
+    if (i < ctl.listColumns.size()) ctl.listColumns[i].width = w;
+}
+
+static void fitServerBrowserColumns(GuiControl& ctl, float availW) {
+    const size_t n = std::min(ctl.sbColumns.size(), ctl.listColumns.size());
+    if (n == 0 || availW <= 0) return;
+    float sum = 0;
+    for (size_t i = 0; i < n; ++i) sum += ctl.sbColumns[i].width;
+    float delta = availW - sum;
+    if (std::fabs(delta) < 0.5f) return;
+    for (int pass = 0; pass < 4 && std::fabs(delta) >= 0.5f; ++pass) {
+        float weight = 0;
+        std::vector<float> room(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            const auto& lc = ctl.listColumns[i];
+            const float w = ctl.sbColumns[i].width;
+            room[i] = delta > 0 ? (lc.maxWidth > 0 ? std::max(0.0f, lc.maxWidth - w) : 0.0f)
+                                : std::max(0.0f, w - std::max(lc.minWidth, 2.0f));
+            if (room[i] > 0) weight += w;
+        }
+        if (weight <= 0) break;
+        float used = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (room[i] <= 0) continue;
+            const float share = std::min(room[i], std::fabs(delta) * ctl.sbColumns[i].width / weight);
+            const float signedShare = delta > 0 ? share : -share;
+            setServerBrowserColumnWidth(ctl, i, ctl.sbColumns[i].width + signedShare);
+            used += signedShare;
+        }
+        delta -= used;
+    }
+    if (delta > 0.5f) setServerBrowserColumnWidth(ctl, n - 1, ctl.sbColumns[n - 1].width + delta);
+}
+
+// Drag the right edge of column `col` to `newW`; the columns to its right give or
+// take the difference so the total stays the pane width.
+static void resizeServerBrowserColumn(GuiControl& ctl, size_t col, float newW) {
+    const size_t n = std::min(ctl.sbColumns.size(), ctl.listColumns.size());
+    if (col + 1 >= n) return;
+    const auto& lc = ctl.listColumns[col];
+    newW = std::max(newW, std::max(lc.minWidth, 2.0f));
+    if (lc.maxWidth > 0) newW = std::min(newW, lc.maxWidth);
+    float d = newW - ctl.sbColumns[col].width;
+    if (d > 0) {
+        float avail = 0;
+        for (size_t i = col + 1; i < n; ++i)
+            avail += std::max(0.0f, ctl.sbColumns[i].width - std::max(ctl.listColumns[i].minWidth, 2.0f));
+        d = std::min(d, avail);
+        float need = d;
+        for (size_t i = col + 1; i < n && need > 0; ++i) {
+            const float give = std::min(need, std::max(0.0f, ctl.sbColumns[i].width - std::max(ctl.listColumns[i].minWidth, 2.0f)));
+            setServerBrowserColumnWidth(ctl, i, ctl.sbColumns[i].width - give);
+            need -= give;
+        }
+    } else if (d < 0) {
+        const auto& nx = ctl.listColumns[col + 1];
+        if (nx.maxWidth > 0) d = std::max(d, -(nx.maxWidth - ctl.sbColumns[col + 1].width));
+        setServerBrowserColumnWidth(ctl, col + 1, ctl.sbColumns[col + 1].width - d);
+    }
+    setServerBrowserColumnWidth(ctl, col, ctl.sbColumns[col].width + d);
+}
+
 static float drawFancyArrayHeader(Renderer& r, const GuiControl& ctl, const std::string& bitmap,
                                   float x, float y) {
     constexpr float headerH = 16.0f, artTop = 6.0f;
@@ -3354,13 +3422,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             const std::string passwordField = GuiShared::field(*ctl, "password");
             const bool masked = passwordField == "1" || strcasecmp(passwordField.c_str(), "true") == 0;
             const std::string display = masked ? std::string(ctl->text.size(), '*') : ctl->text;
-            float sc = font->defaultScale;
-            float textH = font->charHeight * sc;
-            float textY = y + (ctl->extentY - textH) * 0.5f;
             // Use the profile font face/size and honor its font color
             auto* prof = getProfile(ctl->profileName);
             Font* ef = prof ? getProfileFont(prof) : nullptr;
             if (!ef) ef = font;
+            // Center the profile font's glyph box vertically in the field.
+            float textH = ef->charHeight * ef->defaultScale;
+            float textY = y + ((float)ctl->extentY - textH) * 0.5f;
             ef->render(display.c_str(), x + textOffX, textY, tc, 1.0f);
             // Cursor when focused
             if (ctl == gr->getFocused()) {
@@ -3908,8 +3976,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             // Side strips: 16x238 gradient with the rounded bottom corner,
             // anchored to the bottom; the right strip is the left mirrored.
             if (Texture* end = getShellTex(r, (std::string(skinPre) + "frame_end.png").c_str())) {
+                // Short panes squeeze the whole fade into the pane instead of
+                // cropping its top (which left a hard edge under the titlebar).
                 float eh = std::min((float)end->height, ph);
-                float v0 = 1.0f - eh / (float)end->height;
+                float v0 = 0.0f;
                 float ew = (float)end->width;
                 r.drawTexturedRectUV({x, y + ph - eh, 0}, {x + ew, y + ph, 0}, end->id, 0, v0, 1, 1);
                 r.drawTexturedRectUV({x + pw - ew, y + ph - eh, 0}, {x + pw, y + ph, 0}, end->id, 1, v0, 0, 1);
@@ -3994,7 +4064,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         ColorF black{0.02f, 0.02f, 0.02f, 1};
                         float tw = paneTitleFont->measure(ctl->text.c_str()).x;
                         paneTitleFont->render(ctl->text.c_str(), tbx + (tbw - tw) * 0.5f,
-                                     y + 7.5f, black, 1.0f);
+                                     y + ((float)cL.h - (float)paneTitleFont->charHeight) * 0.5f, black, 1.0f);
                     } else {
                         const float titleY = ty + (bh - (float)paneTitleFont->charHeight) * 0.5f;
                         paneTitleFont->render(ctl->text.c_str(), tx, titleY, txc, 1.0f);
@@ -4028,7 +4098,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         ColorF black{0.02f, 0.02f, 0.02f, 1};
                         float tw = paneTitleFont->measure(ctl->text.c_str()).x;
                         paneTitleFont->render(ctl->text.c_str(), tbx + (tbw - tw) * 0.5f,
-                                     y + 7.5f, black, 1.0f);
+                                     y + (th - (float)paneTitleFont->charHeight) * 0.5f, black, 1.0f);
                     } else {
                         float tx = tbx + lw + 4;
                         float titleY = y + (th - (float)paneTitleFont->charHeight) * 0.5f;
@@ -4047,7 +4117,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         ColorF black{0.02f, 0.02f, 0.02f, 1};
                         float tw = font->measure(ctl->text.c_str()).x;
                         font->render(ctl->text.c_str(), tbx + (tbw - tw) * 0.5f,
-                                     y + 7.5f, black, 1.0f);
+                                     y + (th - (float)font->charHeight) * 0.5f, black, 1.0f);
                     } else {
                         float tx = tbx + 8, ty = y + 2;
                         float toX, toY;
@@ -4209,20 +4279,34 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         const float bx = x + inset, bw = ctl->extentX - inset * 2.0f;
         float slimH = 20.0f;
         float slimY = y + (ctl->extentY - slimH) * 0.5f;
-        if (!drawShellNinePatch(r, "shll_pulldown", bx, slimY, bw, slimH)) {
-            Texture* bgTex = getShellTex(r, "shll_entryfield.png");
-            if (bgTex && bgTex->loaded)
-                r.drawTexturedRect({bx, slimY, 0}, {bx + bw, slimY + slimH, 0}, bgTex->id);
-            else
+        // shll_pulldown.png is a T2 bitmap array: band 0 = left cap, band 1 =
+        // middle fill (5 states each), band 2 = arrow button + right cap
+        // (3 states). Cells are drawn at native height, centred on the control;
+        // the art carries its own light rim and glow margin.
+        {
+            Texture* pdTex = nullptr;
+            const std::vector<T2Cell>* pc = t2SkinArray(r, "shll_pulldown.png", pdTex);
+            if (pc && pdTex && pc->size() >= 13) {
+                const int st = ctl->menuOpen ? 2 : (ctl->hovered ? 1 : 0);
+                const T2Cell& cl = (*pc)[st];
+                const T2Cell& cm = (*pc)[5 + st];
+                const T2Cell& cr = (*pc)[10 + st];
+                const float ch = (float)cl.h;
+                const float cy = y + (ctl->extentY - ch) * 0.5f;
+                const float tw = (float)pdTex->width, th = (float)pdTex->height;
+                auto cell = [&](const T2Cell& c, float dx, float dw) {
+                    if (dw <= 0) return;
+                    r.drawTexturedRectUV({dx, cy, 0}, {dx + dw, cy + ch, 0}, pdTex->id,
+                        c.x / tw, c.y / th, (c.x + c.w) / tw, (c.y + c.h) / th);
+                };
+                const float rx = x + ctl->extentX - (float)cr.w;
+                cell(cl, x, (float)cl.w);
+                cell(cm, x + cl.w, rx - (x + cl.w));
+                cell(cr, rx, (float)cr.w);
+            } else if (!drawShellNinePatch(r, "shll_pulldown", bx, slimY, bw, slimH)) {
                 r.drawRectFill({bx, slimY, 0}, {bx + bw, slimY + slimH, 0}, fc);
+            }
         }
-        // Dropdown arrow indicator (triangle pointing down)
-        float arrX = bx + bw - 16;
-        float arrY = slimY + (slimH - 8) * 0.5f;
-        r.drawRectFill({arrX, arrY, 0}, {arrX + 11, arrY + 8, 0}, {0.25f, 0.5f, 0.5f, 1});
-        r.drawRectFill({arrX + 2, arrY + 2, 0}, {arrX + 9, arrY + 3, 0}, {0.08f, 0.28f, 0.28f, 1});
-        r.drawRectFill({arrX + 3, arrY + 4, 0}, {arrX + 8, arrY + 5, 0}, {0.08f, 0.28f, 0.28f, 1});
-        r.drawRectFill({arrX + 4, arrY + 6, 0}, {arrX + 7, arrY + 7, 0}, {0.08f, 0.28f, 0.28f, 1});
         Font* popFont = prof ? getProfileFont(prof) : font;
         if (popFont && !ctl->text.empty()) {
             // Horizontally centered; truncate with "..." when too wide for the arrow area
@@ -4508,6 +4592,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         for (auto& c : pc) c = {1, 1, 1, 1};
         if (prof) profileFontColors(prof, pc);
         if (retail) {
+            fitServerBrowserColumns(*ctl, availW);
             headerH = drawFancyArrayHeader(r, *ctl, headerBitmap, x, y);
             const std::string rowHeight = GuiShared::field(*ctl, "rowHeight");
             if (!rowHeight.empty() && atof(rowHeight.c_str()) > 0) rowH = (float)atof(rowHeight.c_str());
@@ -6645,7 +6730,20 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         }
         if (y - ay < headerH) {
             // The sort happens on release unless the press turns into a column drag.
-            if (col >= 0) {
+            // Near a column's right edge: resize it instead of sorting.
+            int edgeCol = -1;
+            {
+                float ex = ax;
+                const size_t nc = std::min(hit->sbColumns.size(), hit->listColumns.size());
+                for (size_t ci = 0; ci + 1 < nc; ci++) {
+                    ex += hit->sbColumns[ci].width;
+                    if (std::fabs((float)x - ex) <= 3.0f) { edgeCol = (int)ci; break; }
+                }
+            }
+            if (edgeCol >= 0) {
+                hit->sbResizeCol = edgeCol;
+                hit->sbResizeStartX = (float)x;
+            } else if (col >= 0) {
                 hit->sbPressCol = col;
                 hit->sbPressX = (float)x;
                 hit->sbDragActive = false;
@@ -7045,6 +7143,14 @@ bool GuiRenderer::handleDrag(int x, int y) {
                 GuiRenderer::setFrameSetRowOffset(ctl, ctl->frameDragIndex, (int)std::lround(y - frameY));
             return true;
         }
+        if (ctl->sbResizeCol >= 0) {
+            const float dx = (float)x - ctl->sbResizeStartX;
+            const size_t rc = (size_t)ctl->sbResizeCol;
+            const float before = rc < ctl->sbColumns.size() ? ctl->sbColumns[rc].width : 0;
+            resizeServerBrowserColumn(*ctl, rc, before + dx);
+            ctl->sbResizeStartX += rc < ctl->sbColumns.size() ? ctl->sbColumns[rc].width - before : 0;
+            return true;
+        }
         if (ctl->sbPressCol >= 0) {
             // Dragging a server browser column header: the column under the pointer is where it will land.
             if (!ctl->sbDragActive && std::fabs((float)x - ctl->sbPressX) > 5.0f) ctl->sbDragActive = true;
@@ -7198,6 +7304,17 @@ void GuiRenderer::handleDragRelease() {
     }
     std::function<void(GuiControl*)> clearDrag = [&](GuiControl* ctl) {
         if (!ctl) return;
+        if (ctl->sbResizeCol >= 0) {
+            const size_t rc = (size_t)ctl->sbResizeCol;
+            ctl->sbResizeCol = -1;
+            if (auto* ts = Engine::instance().script().ts(); ts && rc < ctl->sbColumns.size()) {
+                // Retail's GMJ_Browser::onColumnResize stores the width in $pref::ServerBrowser::Column[].
+                ts->execute((ctl->name + ".onColumnResize(" + std::to_string(rc) + "," +
+                             std::to_string((int)std::lround(ctl->sbColumns[rc].width)) + ",\"" +
+                             serverBrowserColumnKey(*ctl, rc) + "\");").c_str(), "server-browser-column-resize");
+                ts->execute("export(\"$pref::*\", \"prefs/ClientPrefs.cs\", false);", "server-browser-column-resize-save");
+            }
+        }
         if (ctl->sbPressCol >= 0) {
             const int from = ctl->sbPressCol, to = ctl->sbDropCol;
             const bool moved = ctl->sbDragActive && to >= 0 && to != from && from < (int)ctl->sbColumns.size() &&
@@ -7256,6 +7373,11 @@ void GuiRenderer::handleDragRelease() {
 
 void GuiRenderer::handleKeyboard() {
     auto& input = Engine::instance().platform().input();
+    // Held keys re-fire via the OS auto-repeat events (retail repeats them too).
+    auto repeated = [&](int sc) {
+        for (int r : input.keyRepeatQueue) if (r == sc) return true;
+        return false;
+    };
     static bool prevBS = false, prevEnter = false, prevEsc = false;
     static bool prevLeft = false, prevRight = false, prevHome = false, prevEnd = false, prevDelete = false;
     static bool prevListUp = false, prevListDown = false, prevTab = false;
@@ -7424,22 +7546,22 @@ void GuiRenderer::handleKeyboard() {
             }
         }
 
-        if (input.keysDown[SCANCODE_BACKSPACE] && !prevBS) {
+        if (input.keysDown[SCANCODE_BACKSPACE] && (!prevBS || repeated(SCANCODE_BACKSPACE))) {
             if (focusedCtrl->cursorPos > 0 && !focusedCtrl->text.empty()) {
                 focusedCtrl->text.erase(focusedCtrl->cursorPos - 1, 1);
                 focusedCtrl->cursorPos--;
                 textChanged = true;
             }
         }
-        if (input.keysDown[SCANCODE_LEFT] && !prevLeft && focusedCtrl->cursorPos > 0)
+        if (input.keysDown[SCANCODE_LEFT] && (!prevLeft || repeated(SCANCODE_LEFT)) && focusedCtrl->cursorPos > 0)
             --focusedCtrl->cursorPos;
-        if (input.keysDown[SCANCODE_RIGHT] && !prevRight &&
+        if (input.keysDown[SCANCODE_RIGHT] && (!prevRight || repeated(SCANCODE_RIGHT)) &&
             focusedCtrl->cursorPos < (int)focusedCtrl->text.size())
             ++focusedCtrl->cursorPos;
-        if (input.keysDown[SCANCODE_HOME] && !prevHome) focusedCtrl->cursorPos = 0;
-        if (input.keysDown[SCANCODE_END] && !prevEnd)
+        if (input.keysDown[SCANCODE_HOME] && (!prevHome || repeated(SCANCODE_HOME))) focusedCtrl->cursorPos = 0;
+        if (input.keysDown[SCANCODE_END] && (!prevEnd || repeated(SCANCODE_END)))
             focusedCtrl->cursorPos = (int)focusedCtrl->text.size();
-        if (input.keysDown[SCANCODE_DELETE] && !prevDelete &&
+        if (input.keysDown[SCANCODE_DELETE] && (!prevDelete || repeated(SCANCODE_DELETE)) &&
             focusedCtrl->cursorPos < (int)focusedCtrl->text.size()) {
             focusedCtrl->text.erase(focusedCtrl->cursorPos, 1);
             textChanged = true;
@@ -7480,8 +7602,8 @@ void GuiRenderer::handleKeyboard() {
         if (selectedList && selectedList->visible &&
             (selectedList->className == "GuiListBoxCtrl" ||
              selectedList->className == "GuiTextListCtrl")) {
-            const bool up = input.keysDown[SCANCODE_UP] && !prevListUp;
-            const bool down = input.keysDown[SCANCODE_DOWN] && !prevListDown;
+            const bool up = input.keysDown[SCANCODE_UP] && (!prevListUp || repeated(SCANCODE_UP));
+            const bool down = input.keysDown[SCANCODE_DOWN] && (!prevListDown || repeated(SCANCODE_DOWN));
             if ((up || down) && !selectedList->listRows.empty()) {
                 int row = selectedList->selectedRow;
                 if (row < 0) row = down ? 0 : (int)selectedList->listRows.size() - 1;
