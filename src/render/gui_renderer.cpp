@@ -2374,9 +2374,10 @@ static void resizeServerBrowserColumn(GuiControl& ctl, size_t col, float newW) {
             need -= give;
         }
     } else if (d < 0) {
-        const auto& nx = ctl.listColumns[col + 1];
-        if (nx.maxWidth > 0) d = std::max(d, -(nx.maxWidth - ctl.sbColumns[col + 1].width));
-        setServerBrowserColumnWidth(ctl, col + 1, ctl.sbColumns[col + 1].width - d);
+        // Freed width goes to the last column, which has no maximum: when the pane is
+        // wider than the columns' maximums every column sits at its max, so the
+        // neighbour could not take it and the drag would do nothing.
+        setServerBrowserColumnWidth(ctl, n - 1, ctl.sbColumns[n - 1].width - d);
     }
     setServerBrowserColumnWidth(ctl, col, ctl.sbColumns[col].width + d);
 }
@@ -7344,8 +7345,9 @@ void GuiRenderer::handleDragRelease() {
             if (auto* ts = Engine::instance().script().ts(); ts && rc < ctl->sbColumns.size()) {
                 // Retail's GMJ_Browser::onColumnResize stores the width in $pref::ServerBrowser::Column[].
                 ts->execute((ctl->name + ".onColumnResize(" + std::to_string(rc) + "," +
-                             std::to_string((int)std::lround(ctl->sbColumns[rc].width)) + ",\"" +
-                             serverBrowserColumnKey(*ctl, rc) + "\");").c_str(), "server-browser-column-resize");
+                             std::to_string((int)std::lround(ctl->sbColumns[rc].width)) + "," +
+                             (rc < ctl->listColumns.size() ? std::to_string(ctl->listColumns[rc].id) : std::string("0")) +
+                             ");").c_str(), "server-browser-column-resize");
                 ts->execute("export(\"$pref::*\", \"prefs/ClientPrefs.cs\", false);", "server-browser-column-resize-save");
             }
         }

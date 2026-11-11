@@ -152,6 +152,10 @@ bool Platform::processEvents() {
                 inputState.textInput += e.text.text;
                 break;
             case SDL_EVENT_KEY_DOWN:
+                if (e.key.scancode == SDL_SCANCODE_PRINTSCREEN) {
+                    if (!e.key.repeat && onPrintScreen) onPrintScreen();
+                    break;
+                }
                 if ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT) &&
                     onToggleFullscreen) {
                     if (!e.key.repeat) onToggleFullscreen();

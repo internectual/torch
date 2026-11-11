@@ -2787,6 +2787,19 @@ bool ScriptEngine::init() {
         snprintf(text, sizeof(text), "%.3f", heading);
         return VMValue(text);
     });
+    // The t2launch hook's hook_hud_demo_compass_markers(north, east, south, west, strip):
+    // the hook records the script's bitmap control IDs so its native compass can
+    // replace them. Torch draws the horizon compass itself (radar_hud.cpp) from the
+    // same textures, so the IDs are only validated like the hook does.
+    tsInstance->registerNative("hook_hud_demo_compass_markers", [](const auto& args) -> VMValue {
+        if (args.size() != 5) return VMValue("expected north, east, south, west, and strip bitmap IDs");
+        for (const auto& id : args) {
+            const std::string text = id.toString();
+            if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos || std::atoll(text.c_str()) <= 0)
+                return VMValue("invalid bitmap control ID");
+        }
+        return VMValue("ok");
+    });
     // memPatch(address, bytes [, sha256:<hex>]): see script/mem_patch.h. Only
     // torch.cfg's memPatch setting enables writes; scripts can't change it.
     tsInstance->registerNative("memPatch", [](const auto& args) -> VMValue {

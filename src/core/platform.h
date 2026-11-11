@@ -103,6 +103,9 @@ public:
     std::pair<int, int> desktopSize() const;
     // Alt+Enter: called instead of delivering the key.
     std::function<void()> onToggleFullscreen;
+    // Print Screen: handled with the raw SDL event, so it works in every mode,
+    // with any GUI up, and with the developer panel open.
+    std::function<void()> onPrintScreen;
     // Developer panel. While enabled the frame is drawn into an offscreen
     // target covering the window's upper-left; swapBuffers() copies it there
     // and then calls onDevPanelDraw (window-space, origin top-left) to draw

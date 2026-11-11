@@ -1040,6 +1040,24 @@ bool Engine::init(int argc, char* argv[]) {
         devPanel.draw(*ren, *plat, w, h, pw, ph);
     };
     plat->onFrameComposed = [this] { ren->flushQueuedScreenshots(); };
+    // Print Screen: the whole window as composed (scene, GUI and dev panel) into
+    // <output>/screenshots/torch_<date>_<time>.png, taken just before the buffer swap.
+    plat->onPrintScreen = [this] {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_r(&now, &local);
+        char stamp[48];
+        std::strftime(stamp, sizeof(stamp), "screenshots/torch_%Y%m%d_%H%M%S.png", &local);
+        const std::string outputDir = Console::instance().getStringVariable("outputDir", "");
+        std::string path;
+        if (!TorchPath::safeOutputPath(outputDir.c_str(), stamp, path)) {
+            Console::instance().printf(LogLevel::Error, "Unsafe screenshot path: %s", stamp);
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        ren->queueScreenshot(path);
+    };
     {
         DevPanel::Hooks hooks;
         hooks.cmdArgs = &cmdArgs;
@@ -3134,17 +3152,21 @@ void Engine::run() {
                     input.fire = (tsInput->getGlobal("$mvTriggerCount0").toInt() & 1) != 0;
                     input.altFire = (tsInput->getGlobal("$mvTriggerCount1").toInt() & 1) != 0;
                 } else {
+                    // Mouse buttons drive the player only while the mouse is captured for
+                    // play. With the cursor up (lobby, vote and team menus, target finder)
+                    // a click belongs to the GUI and must not also fire the weapon.
+                    const bool mouseForGame = plat->isRelativeMouse() && !(gui && gui->isCursorOn());
                     auto boundActionDown = [&](const char* action) {
                         const int binding = s_bindings[action];
                         if (binding >= 0 && binding < (int)(sizeof(keys) / sizeof(keys[0])))
                             return keys[binding] != 0;
                         const int button = -binding;
-                        return binding < 0 && button > 0 &&
+                        return mouseForGame && binding < 0 && button > 0 &&
                                button < (int)(sizeof(mButtons) / sizeof(mButtons[0])) &&
                                mButtons[button] != 0;
                     };
-                    input.fire = boundActionDown("fire") || mButtons[1];
-                    input.altFire = boundActionDown("altfire") || mButtons[3];
+                    input.fire = boundActionDown("fire") || (mouseForGame && mButtons[1]);
+                    input.altFire = boundActionDown("altfire") || (mouseForGame && mButtons[3]);
                 }
                 input.reload = boundKeyDown("reload");
                 const bool demoPlayback = g->isDemoPlaying();
