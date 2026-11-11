@@ -788,14 +788,15 @@ void DevPanel::drawLinkView(const Rect& area, int which) {
 void DevPanel::drawRight(const Rect& area) {
     fill(area, kPane.r, kPane.g, kPane.b);
     const float barH = rowH + 8;
+    const Rect tabArea{area.x, area.y, area.w, barH};
     switch (bottomTab) {
         case 0:
             rightTab = std::clamp(rightTab, 0, 2);
-            rightTab = tabBar({area.x, area.y, area.w, barH}, {"Session", "Settings", "WON"}, rightTab);
+            rightTab = tabBar(tabArea, {"Session", "Settings", "WON"}, rightTab);
             break;
-        case 1: tabBar({area.x, area.y, area.w, barH}, {"Objects"}, 0); break;
-        case 2: tabBar({area.x, area.y, area.w, barH}, {"Telnet"}, 0); break;
-        default: tabBar({area.x, area.y, area.w, barH}, {"Debugger"}, 0); break;
+        case 1: tabBar(tabArea, {"Objects"}, 0); break;
+        case 2: tabBar(tabArea, {"Telnet"}, 0); break;
+        default: tabBar(tabArea, {"Debugger"}, 0); break;
     }
     const Rect body{area.x, area.y + barH, area.w, area.h - barH};
     clipBegin(body);
@@ -810,6 +811,18 @@ void DevPanel::drawRight(const Rect& area) {
         default: drawLinkOptions(body, 1); break;
     }
     clipEnd();
+
+    // Keep the tab strip in the foreground after scrollable pages (especially
+    // WON's long settings form) draw their content.
+    const bool pressed = in.pressed;
+    in.pressed = false;
+    switch (bottomTab) {
+        case 0: tabBar(tabArea, {"Session", "Settings", "WON"}, rightTab); break;
+        case 1: tabBar(tabArea, {"Objects"}, 0); break;
+        case 2: tabBar(tabArea, {"Telnet"}, 0); break;
+        default: tabBar(tabArea, {"Debugger"}, 0); break;
+    }
+    in.pressed = pressed;
 }
 
 void DevPanel::drawBottom(const Rect& area) {
