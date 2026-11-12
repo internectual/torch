@@ -1547,9 +1547,10 @@ void Renderer::flushQueuedScreenshots() {
     // is drawn around it; Platform::swapBuffers flushes then.
     if (g_sceneFramebuffer) return;
     for (const std::string& path : pendingScreenshots) {
-        if (screenshot(path.c_str()))
+        if (screenshot(path.c_str())) {
             Console::instance().printf(LogLevel::Info, "Screenshot saved: %s", path.c_str());
-        else
+            if (onScreenshotSaved) onScreenshotSaved(path);
+        } else
             Console::instance().printf(LogLevel::Error, "Screenshot failed: %s", path.c_str());
     }
     pendingScreenshots.clear();

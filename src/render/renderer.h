@@ -671,6 +671,7 @@ public:
     // Console screenshots are taken just before the next buffer swap, when
     // the back buffer holds the finished frame.
     void queueScreenshot(const std::string& path) { pendingScreenshots.push_back(path); }
+    std::function<void(const std::string&)> onScreenshotSaved; // called with the path after a queued shot is written
     void flushQueuedScreenshots();
     std::vector<std::string> pendingScreenshots;
     bool screenshot(const char* path, const char* metaData);

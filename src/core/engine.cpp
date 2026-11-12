@@ -1040,6 +1040,12 @@ bool Engine::init(int argc, char* argv[]) {
         devPanel.draw(*ren, *plat, w, h, pw, ph);
     };
     plat->onFrameComposed = [this] { ren->flushQueuedScreenshots(); };
+    // Copy the saved file's full path to the clipboard.
+    ren->onScreenshotSaved = [this](const std::string& path) {
+        std::error_code ec;
+        const auto abs = std::filesystem::absolute(path, ec);
+        plat->setClipboardText(ec ? path : abs.string());
+    };
     // Print Screen: the whole window as composed (scene, GUI and dev panel) into
     // <output>/screenshots/torch_<date>_<time>.png, taken just before the buffer swap.
     plat->onPrintScreen = [this] {
@@ -3342,8 +3348,12 @@ void Engine::run() {
                             (float)camTarget.x, (float)camTarget.y, (float)camTarget.z,
                             missionName);
                     }
-                    if (safePath && ren->screenshot(snapPath.c_str(), meta))
+                    if (safePath && ren->screenshot(snapPath.c_str(), meta)) {
                         Console::instance().printf(LogLevel::Info, "Snapshot saved: %s", snapPath.c_str());
+                        std::error_code ec;
+                        const auto abs = std::filesystem::absolute(snapPath, ec);
+                        plat->setClipboardText(ec ? snapPath : abs.string());
+                    }
                     else
                         Console::instance().printf(LogLevel::Error, "Snapshot failed: %s", snapPath);
                 }
