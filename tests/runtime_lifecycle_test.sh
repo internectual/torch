@@ -105,6 +105,10 @@ fi
 # The dedicated server is the retail DedicatedServer launch: run from the
 # source tree it reads torch.cfg (the Tribes 2 dataDir and init script),
 # hosts the mission, opens its UDP port and takes TorqueScript on stdin.
+server_mod="$log_dir/server-mod"
+server_prefs="$server_mod/prefs/ServerPrefs.cs"
+mkdir -p "$(dirname "$server_prefs")"
+printf '$Host::Port = 0;\n' >"$server_prefs"
 install=$(sed -n 's/^dataDir = //p' "$source_dir/torch.cfg" 2>/dev/null)
 install=${install/#\~/$HOME}
 install_archive=${install%%#*}
@@ -117,6 +121,7 @@ else
 fi
 if ! (cd "$source_dir" && (sleep 8; printf 'quit();\n') | timeout --kill-after=3s 120s \
     "$server" -nologin -output "$log_dir/server-output" \
+    -mod "$server_mod" -serverprefs prefs/ServerPrefs.cs \
     -mission TWL_Minotaur CTF) >"$log_dir/server.out" 2>&1; then
     printf 'dedicated server smoke failed\n' >&2
     exit 1

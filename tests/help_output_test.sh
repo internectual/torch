@@ -9,8 +9,10 @@ server_help=$($server --help)
 
 for option in "-demo <file.rec>" "--demo <file.rec>" "-playdemo <file.rec>" \
     "-demo-mode" "-demo-master-server <url>" "-mapper <map>" "-output <dir>" "-mod <path>" "-exec,-e <file>" \
+    "-width <pixels>" "-height <pixels>" "-online" "-nologin" "-shapeviewer,-sv" "-previewImg <path>" \
     "demoMasterServer" "demoAllowConnect" "demoAllowWatch" "default: empty = LAN" \
     "isDemo()" "isDemoPlaying()" \
+    "-version,-v,--version" "-help,--help,-h" "Alt+Enter" "Print Screen" "F12" \
     "-quit-after-frames <n>" 'connect("host:port")' \
     "watchServer <host:port>" "loadMission <name>" \
     "-won <off|local|remote>" "-won-server <host:port>" "-won-verifier <file>" "-won-master-sources <list>" "-t2-build <n>" \
