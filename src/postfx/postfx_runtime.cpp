@@ -1127,6 +1127,7 @@ std::vector<std::string> Runtime::listPresets() const {
 }
 
 std::string Runtime::presetName() const { return impl_->presetPath; }
+std::string Runtime::presetDirectory() const { return impl_->presetDir; }
 std::string Runtime::lastError() const { return impl_->error; }
 
 }  // namespace PostFx

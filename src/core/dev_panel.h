@@ -115,6 +115,9 @@ private:
     std::string treeFilter;
     // Inspector
     float inspectScroll = 0;
+    // Effects tab
+    float effectsScroll = 0;
+    std::string fxSaveName;
     bool showInternals = false;
     // Session
     std::string initPath, argsText;
@@ -145,6 +148,7 @@ private:
     void drawObjectsTab(const Rect& area);
     void drawSessionTab(const Rect& area);
     void drawSettingsTab(const Rect& area);
+    void drawEffectsTab(const Rect& area);
     void applyHookOption(const std::string& key, const std::string& value);
     // WON emulator, targeted release, service status and the CD key tools.
     void drawWonTab(const Rect& area);
@@ -168,6 +172,8 @@ private:
     void clipEnd();
     bool button(const Rect& a, const char* label, bool enabled = true);
     bool checkbox(const Rect& a, const char* label, bool& value);
+    // Horizontal slider; true when the value changed. step > 0 snaps to it.
+    bool slider(const Rect& a, const char* idText, float& value, float minimum, float maximum, float step);
     bool radio(const Rect& a, const char* label, int& value, int me);
     int tabBar(const Rect& a, const std::vector<std::string>& names, int active);
     bool textField(const Rect& a, const char* id, std::string& value, const char* hint = "");

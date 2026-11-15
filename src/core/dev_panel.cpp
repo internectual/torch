@@ -144,6 +144,34 @@ bool DevPanel::checkbox(const Rect& a, const char* label, bool& value) {
     return toggled;
 }
 
+bool DevPanel::slider(const Rect& a, const char* idText, float& value, float minimum, float maximum, float step) {
+    const uint32_t id = idOf(idText);
+    const bool inside = a.contains(in.mx, in.my);
+    if (inside && in.pressed) activeId = id;
+    bool changed = false;
+    if (activeId == id) {
+        if (in.down) {
+            const float t = std::clamp((in.mx - a.x) / std::max(a.w, 1.0f), 0.0f, 1.0f);
+            float v = minimum + t * (maximum - minimum);
+            if (step > 0.0f) v = std::round((v - minimum) / step) * step + minimum;
+            v = std::clamp(v, minimum, maximum);
+            if (v != value) { value = v; changed = true; }
+        } else {
+            activeId = 0;
+        }
+    }
+    const float range = maximum - minimum;
+    const float t = range > 0.0f ? std::clamp((value - minimum) / range, 0.0f, 1.0f) : 0.0f;
+    const Rect track{a.x, a.y + a.h * 0.5f - 3, a.w, 6};
+    fill(track, kField.r, kField.g, kField.b);
+    outline(track, kBorder.r, kBorder.g, kBorder.b);
+    fill({track.x, track.y, track.w * t, track.h}, kAccent.r, kAccent.g, kAccent.b, 0.7f);
+    const bool hot = inside || activeId == id;
+    fill({a.x + t * (a.w - 8), a.y + 2, 8, a.h - 4}, hot ? kAccent.r : kDim.r, hot ? kAccent.g : kDim.g,
+         hot ? kAccent.b : kDim.b);
+    return changed;
+}
+
 bool DevPanel::radio(const Rect& a, const char* label, int& value, int me) {
     const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
     const bool inside = a.contains(in.mx, in.my);
@@ -526,6 +554,144 @@ void DevPanel::applyHookOption(const std::string& key, const std::string& value)
     if (hooks.saveConfig) hooks.saveConfig("hook." + key, options.get(key));
 }
 
+void DevPanel::drawEffectsTab(const Rect& area) {
+    auto& fx = PostFx::Runtime::instance();
+    if (in.wheel && area.contains(in.mx, in.my)) effectsScroll -= in.wheel * rowH * 3;
+    const float gx = area.x + pad, gw = area.w - pad * 2 - 12;
+    float y = area.y + pad * 2 - effectsScroll;
+    const float top = y;
+
+    if (!fx.available()) {
+        group({gx, y, gw, pad * 2 + rowH * 2}, "Post-processing effects");
+        text(ui, "Unavailable: ReShade effects need an OpenGL 4.3 context.", gx + pad, y + pad + 2, kDim.r, kDim.g, kDim.b);
+        text(ui, "Torch asks for 4.5, then 4.3, before falling back to 3.3.", gx + pad, y + pad + rowH + 2, kDim.r, kDim.g, kDim.b);
+        return;
+    }
+    auto& options = HookOptions::instance();
+    const auto presets = fx.listPresets();
+    const auto techniques = fx.techniques();
+    const auto uniforms = fx.uniforms();
+    const std::string current = fx.presetName();
+    const std::string currentName = current.empty() ? "(none)" : current.substr(current.find_last_of('/') + 1);
+
+    // Preset controls.
+    {
+        const float h = pad * 2 + rowH * 4 + 4;
+        group({gx, y, gw, h}, "Preset");
+        float ry = y + pad;
+        const float rx = gx + pad, rw = gw - pad * 2;
+        bool on = options.getBool("postfx.enabled");
+        if (checkbox({rx, ry, rw, rowH}, "Apply effects", on)) applyHookOption("postfx.enabled", on ? "1" : "0");
+        ry += rowH;
+        keyValueRow({rx, ry, rw, rowH}, "Loaded", currentName, false, 90);
+        ry += rowH;
+        const float bw = 110;
+        if (button({rx, ry, bw, rowH}, "Reload effects", fx.hasPreset())) fx.reload();
+        if (button({rx + bw + 6, ry, 70, rowH}, "Save", fx.hasPreset())) fx.savePreset(current);
+        if (button({rx + bw + 82, ry, 70, rowH}, "Unload", fx.hasPreset())) {
+            fx.unload();
+            applyHookOption("postfx.preset", "");
+        }
+        ry += rowH + 4;
+        text(ui, "Save as", rx, ry + (rowH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+        const float labelW = 64, saveW = 70;
+        const bool entered = textField({rx + labelW, ry, rw - labelW - saveW - 6, rowH}, "fx-save-name", fxSaveName, "preset name");
+        const bool clicked = button({rx + rw - saveW, ry, saveW, rowH}, "Save as", !fxSaveName.empty());
+        if ((entered || clicked) && !fxSaveName.empty()) {
+            std::string name = fxSaveName;
+            if (name.size() < 4 || name.substr(name.size() - 4) != ".ini") name += ".ini";
+            if (fx.savePreset(name)) {
+                applyHookOption("postfx.preset", name);
+                fxSaveName.clear();
+            }
+        }
+        y += h + pad;
+    }
+
+    // Presets found in the presets folder.
+    {
+        const size_t rows = std::max<size_t>(presets.size(), 1);
+        group({gx, y, gw, pad * 2 + rowH * (float)rows}, "Presets");
+        float ry = y + pad;
+        if (presets.empty()) {
+            text(ui, ("No .ini files in " + fx.presetDirectory()).c_str(), gx + pad, ry + (rowH - ui->charHeight) * 0.5f,
+                 kDim.r, kDim.g, kDim.b);
+        }
+        for (const auto& name : presets) {
+            const bool active = !current.empty() && current.size() >= name.size() &&
+                                current.compare(current.size() - name.size(), name.size(), name) == 0;
+            if (button({gx + pad, ry, gw - pad * 2, rowH - 2}, ((active ? "> " : "   ") + name).c_str())) {
+                if (fx.loadPreset(name)) applyHookOption("postfx.preset", name);
+            }
+            ry += rowH;
+        }
+        y += pad * 2 + rowH * (float)rows + pad;
+    }
+
+    // Techniques of the loaded effect files.
+    if (!techniques.empty()) {
+        group({gx, y, gw, pad * 2 + rowH * (float)techniques.size()}, "Techniques");
+        float ry = y + pad;
+        for (const auto& t : techniques) {
+            bool on = t.enabled;
+            if (checkbox({gx + pad, ry, gw - pad * 2, rowH}, (t.name + "  (" + t.effect + ")").c_str(), on))
+                fx.setTechniqueEnabled(t.name, on);
+            ry += rowH;
+        }
+        y += pad * 2 + rowH * (float)techniques.size() + pad;
+    }
+
+    // Uniforms, grouped by effect file; one row per component.
+    if (!uniforms.empty()) {
+        float rows = 0;
+        std::string lastEffect;
+        for (const auto& u : uniforms) {
+            if (u.effect != lastEffect) { rows += 1; lastEffect = u.effect; }
+            rows += u.isBool ? 1 : (float)u.components;
+        }
+        group({gx, y, gw, pad * 2 + rowH * rows}, "Settings");
+        float ry = y + pad;
+        lastEffect.clear();
+        for (const auto& u : uniforms) {
+            if (u.effect != lastEffect) {
+                text(ui, u.effect.c_str(), gx + pad, ry + (rowH - ui->charHeight) * 0.5f, kAccent.r, kAccent.g, kAccent.b);
+                ry += rowH;
+                lastEffect = u.effect;
+            }
+            const float rx = gx + pad, rw = gw - pad * 2;
+            if (u.isBool) {
+                bool on = u.value[0] != 0.0f;
+                if (checkbox({rx, ry, rw, rowH}, u.label.c_str(), on)) {
+                    float v = on ? 1.0f : 0.0f;
+                    fx.setUniform(u.effect, u.name, &v, 1);
+                }
+                ry += rowH;
+                continue;
+            }
+            static const char* kComponent[4] = {".x", ".y", ".z", ".w"};
+            const float lo = u.minimum, hi = u.maximum > u.minimum ? u.maximum : u.minimum + 1.0f;
+            const float step = u.isInt ? 1.0f : u.step;
+            for (int c = 0; c < u.components; ++c, ry += rowH) {
+                std::string label = u.label + (u.components > 1 ? kComponent[c] : "");
+                const float labelW = std::min(200.0f, rw * 0.38f), valueW = 60;
+                text(ui, fit(ui, label, labelW - 8), rx, ry + (rowH - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
+                float v = u.value[c];
+                if (slider({rx + labelW, ry, rw - labelW - valueW, rowH}, (u.effect + "/" + u.name + kComponent[c]).c_str(),
+                           v, lo, hi, step)) {
+                    float next[4] = {u.value[0], u.value[1], u.value[2], u.value[3]};
+                    next[c] = v;
+                    fx.setUniform(u.effect, u.name, next, u.components);
+                }
+                char value[32];
+                snprintf(value, sizeof(value), "%.3g", u.value[c]);
+                text(ui, value, rx + rw - valueW + 6, ry + (rowH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+            }
+        }
+        y += pad * 2 + rowH * rows + pad;
+    }
+    scrollBar({area.x, area.y, area.w, area.h}, y - top + pad, area.h, effectsScroll, "fx-scroll");
+}
+
 void DevPanel::drawSettingsTab(const Rect& area) {
     float y = area.y + pad * 2;
     const float groupW = area.w - pad * 2;
@@ -582,48 +748,6 @@ void DevPanel::drawSettingsTab(const Rect& area) {
             }
             y += h + pad * 2;
             start = end;
-        }
-    }
-    // Loaded ReShade effects: technique switches and uniform values.
-    {
-        auto& fx = PostFx::Runtime::instance();
-        const auto techniques = fx.techniques();
-        auto uniforms = fx.uniforms();
-        if (fx.available() && (!techniques.empty() || !uniforms.empty())) {
-            constexpr size_t kMaxUniformRows = 10;
-            if (uniforms.size() > kMaxUniformRows) uniforms.resize(kMaxUniformRows);
-            const float h = pad * 2 + rowH * (float)(1 + techniques.size() + uniforms.size());
-            group({area.x + pad, y, groupW, h}, "Post-processing effects");
-            float oy = y + pad;
-            if (button({area.x + pad * 2, oy, 120, rowH}, "Reload effects", true)) fx.reload();
-            oy += rowH;
-            for (const auto& t : techniques) {
-                bool on = t.enabled;
-                if (checkbox({area.x + pad * 2, oy, groupW - pad * 2, rowH}, (t.name + "  (" + t.effect + ")").c_str(), on))
-                    fx.setTechniqueEnabled(t.name, on);
-                oy += rowH;
-            }
-            for (const auto& u : uniforms) {
-                const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
-                if (u.isBool) {
-                    bool on = u.value[0] != 0.0f;
-                    if (checkbox(row, u.label.c_str(), on)) { float v = on ? 1.0f : 0.0f; fx.setUniform(u.effect, u.name, &v, 1); }
-                } else {
-                    const float range = u.maximum - u.minimum;
-                    const float step = u.isInt ? 1.0f : (u.step > 0.0f ? u.step : std::max(range / 50.0f, 0.001f));
-                    char label[128];
-                    snprintf(label, sizeof(label), "%s: %g", u.label.c_str(), u.value[0]);
-                    text(ui, label, row.x, row.y + (row.h - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
-                    const float bw = rowH + 6;
-                    float next[4] = {u.value[0], u.value[1], u.value[2], u.value[3]};
-                    bool changed = false;
-                    if (button({row.right() - bw * 2 - 4, oy, bw, rowH}, "-", true)) { next[0] = std::max(u.minimum, u.value[0] - step); changed = true; }
-                    if (button({row.right() - bw, oy, bw, rowH}, "+", true)) { next[0] = std::min(u.maximum, u.value[0] + step); changed = true; }
-                    if (changed) fx.setUniform(u.effect, u.name, next, u.components);
-                }
-                oy += rowH;
-            }
-            y += h + pad * 2;
         }
     }
     // Panel text size
@@ -884,8 +1008,8 @@ void DevPanel::drawRight(const Rect& area) {
     const Rect tabArea{area.x, area.y, area.w, barH};
     switch (bottomTab) {
         case 0:
-            rightTab = std::clamp(rightTab, 0, 2);
-            rightTab = tabBar(tabArea, {"Session", "Settings", "WON"}, rightTab);
+            rightTab = std::clamp(rightTab, 0, 3);
+            rightTab = tabBar(tabArea, {"Session", "Settings", "Effects", "WON"}, rightTab);
             break;
         case 1: tabBar(tabArea, {"Objects"}, 0); break;
         case 2: tabBar(tabArea, {"Telnet"}, 0); break;
@@ -897,6 +1021,7 @@ void DevPanel::drawRight(const Rect& area) {
         case 0:
             if (rightTab == 0) drawSessionTab(body);
             else if (rightTab == 1) drawSettingsTab(body);
+            else if (rightTab == 2) drawEffectsTab(body);
             else drawWonTab(body);
             break;
         case 1: drawObjectsTab(body); break;
@@ -910,7 +1035,7 @@ void DevPanel::drawRight(const Rect& area) {
     const bool pressed = in.pressed;
     in.pressed = false;
     switch (bottomTab) {
-        case 0: tabBar(tabArea, {"Session", "Settings", "WON"}, rightTab); break;
+        case 0: tabBar(tabArea, {"Session", "Settings", "Effects", "WON"}, rightTab); break;
         case 1: tabBar(tabArea, {"Objects"}, 0); break;
         case 2: tabBar(tabArea, {"Telnet"}, 0); break;
         default: tabBar(tabArea, {"Debugger"}, 0); break;

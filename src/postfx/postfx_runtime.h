@@ -63,7 +63,9 @@ public:
     // enabled). Returns {file, error}; an empty error means it compiled.
     std::vector<std::pair<std::string, std::string>> checkAll();
     std::vector<std::string> listPresets() const;
-    std::string presetName() const;
+    std::string presetName() const;       // path of the loaded preset, or empty
+    std::string presetDirectory() const;  // where presets are listed from
+    bool hasPreset() const { return !presetName().empty(); }
     std::string lastError() const;
     // Mouse position in pixels for source="mousepoint".
     void setMouse(float x, float y, bool left) { mouseX_ = x; mouseY_ = y; mouseDown_ = left; }
