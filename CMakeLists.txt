@@ -170,6 +170,7 @@ set(TORCH_ENGINE_SOURCES
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
+    src/script/render_modifiers.cpp
     src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
@@ -727,6 +728,8 @@ target_link_libraries(torch_dts_triggers_test PRIVATE PkgConfig::GLEW OpenGL::GL
 torch_add_unit_test(torch_remote_command_test torch_remote_command tests/remote_command_test.cpp)
 
 torch_add_unit_test(torch_eye_candy_test torch_eye_candy tests/eye_candy_test.cpp)
+torch_add_unit_test(torch_render_rules_test torch_render_rules tests/render_rules_test.cpp)
+torch_add_unit_test(torch_hook_options_test torch_hook_options tests/hook_options_test.cpp)
 
 torch_add_won_test(torch_mem_patch_test torch_mem_patch
     tests/mem_patch_test.cpp src/script/mem_patch.cpp)

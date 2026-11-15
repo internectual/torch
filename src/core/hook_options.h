@@ -1,0 +1,96 @@
+#pragma once
+// Hook options shared with t2launch (t2options.py). Same keys and defaults, so
+// a script that asks hook_option("ui.vertical_fill") behaves the same in both
+// engines. Only options torch can honor are listed. Stored in torch.cfg as
+// "hook.<key>"; the dev panel Settings tab edits them.
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+struct HookOptionInfo {
+    enum Type { Bool, Float, Text };
+    const char* key;
+    const char* group;
+    const char* label;
+    Type type;
+    const char* defaultValue;
+    float minimum, maximum;  // Float only
+};
+
+class HookOptions {
+public:
+    static HookOptions& instance() {
+        static HookOptions options;
+        return options;
+    }
+
+    static const std::vector<HookOptionInfo>& table() {
+        static const std::vector<HookOptionInfo> t = {
+            {"ui.hud_get_value", "Interface", "HUD bars report their value", HookOptionInfo::Bool, "1", 0, 0},
+            {"ui.vertical_fill", "Interface", "HUD bars honour verticalFill", HookOptionInfo::Bool, "1", 0, 0},
+            {"ui.bar_flip", "Interface", "HUD bars honour flipVertical and flipHorizontal", HookOptionInfo::Bool, "1", 0, 0},
+            {"render.datablock_rules", "Render modifiers", "Datablock modifier rules", HookOptionInfo::Text, "", 0, 0},
+            {"render.object_rules", "Render modifiers", "Object modifier rules", HookOptionInfo::Text, "", 0, 0},
+            {"render.sky_rotation_speed", "Render modifiers", "Sky rotation speed (radians/sec)", HookOptionInfo::Float,
+             "0", -20.0f, 20.0f},
+        };
+        return t;
+    }
+
+    static const HookOptionInfo* find(const std::string& key) {
+        for (const auto& info : table())
+            if (key == info.key) return &info;
+        return nullptr;
+    }
+
+    bool known(const std::string& key) const { return find(key) != nullptr; }
+
+    std::string get(const std::string& key) const {
+        const HookOptionInfo* info = find(key);
+        if (!info) return std::string();
+        const size_t i = static_cast<size_t>(info - table().data());
+        return set_[i] ? values_[i] : std::string(info->defaultValue);
+    }
+    bool getBool(const std::string& key) const {
+        const std::string v = get(key);
+        return v == "1" || v == "true" || v == "on";
+    }
+    float getFloat(const std::string& key) const { return static_cast<float>(atof(get(key).c_str())); }
+
+    // Validate and store. Returns false for an unknown key. The stored value
+    // is normalized: bools to 0/1, floats clamped to the option's range.
+    bool set(const std::string& key, const std::string& value) {
+        const HookOptionInfo* info = find(key);
+        if (!info) return false;
+        const size_t i = static_cast<size_t>(info - table().data());
+        std::string v = value;
+        if (info->type == HookOptionInfo::Bool) {
+            v = (value == "1" || value == "true" || value == "on") ? "1" : "0";
+        } else if (info->type == HookOptionInfo::Float) {
+            char* end = nullptr;
+            float f = strtof(value.c_str(), &end);
+            if (value.empty() || *end || f != f) f = static_cast<float>(atof(info->defaultValue));
+            f = std::clamp(f, info->minimum, info->maximum);
+            v = format(f);
+        }
+        values_[i] = v;
+        set_[i] = true;
+        ++revision_;
+        return true;
+    }
+
+    // Bumped on every change, so loaders (rule files) can notice an edit.
+    unsigned revision() const { return revision_; }
+
+private:
+    HookOptions() : values_(table().size()), set_(table().size(), false) {}
+    static std::string format(float f) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%g", f);
+        return buf;
+    }
+    std::vector<std::string> values_;
+    std::vector<bool> set_;
+    unsigned revision_ = 0;
+};

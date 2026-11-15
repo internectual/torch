@@ -1,3 +1,4 @@
+#include "core/hook_options.h"
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/dts_loader.h"
@@ -1449,6 +1450,9 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
         float speed = 0.0f;
         if (auto* ts = Engine::instance().script().ts())
             speed = EyeCandy::skyRotationSpeed(ts->getGlobal("$pref::skyRotationSpeed").toString());
+        // The hook option render.sky_rotation_speed wins over the pref when set.
+        if (const float option = HookOptions::instance().getFloat("render.sky_rotation_speed"); option != 0.0f)
+            speed = option;
         rotation.advance(speed, Engine::instance().timer().now());
         shader->setUniform("uSkyRotation", Point2F{std::cos(rotation.angle), std::sin(rotation.angle)});
     }

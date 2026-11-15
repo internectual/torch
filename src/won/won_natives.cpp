@@ -1,3 +1,4 @@
+#include "core/hook_options.h"
 #include "won/won_natives.h"
 
 #include "script/script_engine.h"
@@ -127,6 +128,7 @@ void registerWonNatives(TorqueScript& ts) {
             return VMValue(std::string(""));
         });
     ts.registerNative("hook_option", [arg](const auto& a) -> VMValue {
+        if (HookOptions::instance().known(arg(a, 0))) return VMValue(HookOptions::instance().get(arg(a, 0)));
         // Server-side T2CSRI authentication is opt-in (t2launch's server.tribesnext_auth): it refuses clients that
         // present no TribesNext account, which is every client of a plain local server.
         if (arg(a, 0) == "server.tribesnext_auth") return VMValue(std::string(WonRuntime::instance().settings().tribesnextServerAuth ? "1" : "0"));

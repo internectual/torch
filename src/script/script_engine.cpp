@@ -2092,6 +2092,12 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("setSkyColor", setScriptSkyColor);
     tsInstance->registerNative("setSkyMaterial", setScriptSkyMaterialList);
     tsInstance->registerNative("setSkyMaterialList", setScriptSkyMaterialList);
+    // torchRefreshSky(useSkyTextures): reload the live sky from the current material list.
+    tsInstance->registerNative("torchRefreshSky", [](const auto& args) -> VMValue {
+        if (!Engine::instance().hasGame()) return VMValue(0);
+        const bool use = args.empty() || args[0].toInt() != 0;
+        return VMValue(Engine::instance().game().world().refreshSky(use) ? 1 : 0);
+    });
     tsInstance->registerNative("setSunDirection", setScriptSunDirection);
     tsInstance->registerNative("setSunColor", setScriptSunColor);
     tsInstance->registerNative("setSunAmbient", setScriptSunAmbient);
@@ -3867,7 +3873,22 @@ bool ScriptEngine::init() {
     });
 
     // T2 compatibility stubs (functions called by startup scripts)
-    vmInstance->registerNativeFunction("audioSetDriver", [](const auto& args) -> VMValue {
+    auto initializeAudioFromPrefs = [](AudioSystem& audio) {
+        auto& console = Console::instance();
+        const std::string output = console.getStringVariable("$pref::Audio::OutputDevice", "");
+        const std::string input = console.getStringVariable("$pref::Audio::InputDevice", "");
+        if (audio.isInitialized()) audio.setOutputDevice(output);
+        else audio.config().outputDevice = output;
+        if (audio.isInitialized()) audio.setInputDevice(input);
+        else audio.config().inputDevice = input;
+        audio.setMicrophoneGain(console.getFloatVariable("$pref::Audio::MicrophoneGain", 1.0f));
+        audio.setMicrophoneGate(console.getFloatVariable("$pref::Audio::MicrophoneGate", 0.0f));
+        const float boost = console.getFloatVariable("$pref::Audio::OutputBoost", 1.0f);
+        const bool ok = audio.isInitialized() || audio.init();
+        if (ok) audio.setOutputBoost(boost);
+        return ok;
+    };
+    vmInstance->registerNativeFunction("audioSetDriver", [initializeAudioFromPrefs](const auto& args) -> VMValue {
 #ifdef TORCH_DEDICATED
         return VMValue(0);
 #else
@@ -3877,7 +3898,7 @@ bool ScriptEngine::init() {
         const std::string driver = args.empty() ? "" : args[0].toString();
         if (driver.empty() || strcasecmp(driver.c_str(), "none") == 0 ||
             strcasecmp(driver.c_str(), "default") == 0) {
-            const bool ok = audio.isInitialized() || audio.init();
+            const bool ok = initializeAudioFromPrefs(audio);
             if (ok) Console::instance().setVariable("Audio::activeDriver", "None");
             return VMValue(ok ? 1 : 0);
         }
@@ -3888,12 +3909,12 @@ bool ScriptEngine::init() {
     vmInstance->registerNativeFunction("audioDetect", [](const auto&) -> VMValue {
         return VMValue(Engine::instance().audio().isInitialized() ? 1 : 0);
     });
-    vmInstance->registerNativeFunction("startAudio", [](const auto&) -> VMValue {
+    vmInstance->registerNativeFunction("startAudio", [initializeAudioFromPrefs](const auto&) -> VMValue {
 #ifdef TORCH_DEDICATED
         return VMValue(0);
 #else
         auto& audio = Engine::instance().audio();
-        return VMValue(audio.isInitialized() || audio.init() ? 1 : 0);
+        return VMValue(initializeAudioFromPrefs(audio) ? 1 : 0);
 #endif
     });
     // Render/settings stubs that store values
@@ -3915,7 +3936,7 @@ bool ScriptEngine::init() {
     prefVM("setDefaultFov", "$pref::defaultFov");
 
     // Also register these on tsInstance so the TorqueScript interpreter can find them
-    tsInstance->registerNative("audioSetDriver", [](const auto& args) -> VMValue {
+    tsInstance->registerNative("audioSetDriver", [initializeAudioFromPrefs](const auto& args) -> VMValue {
 #ifdef TORCH_DEDICATED
         return VMValue(0);
 #else
@@ -3925,7 +3946,7 @@ bool ScriptEngine::init() {
         const std::string driver = args.empty() ? "" : args[0].toString();
         if (driver.empty() || strcasecmp(driver.c_str(), "none") == 0 ||
             strcasecmp(driver.c_str(), "default") == 0) {
-            const bool ok = audio.isInitialized() || audio.init();
+            const bool ok = initializeAudioFromPrefs(audio);
             if (ok) Console::instance().setVariable("Audio::activeDriver", "None");
             return VMValue(ok ? 1 : 0);
         }
@@ -3936,12 +3957,12 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("audioDetect", [](const auto&) -> VMValue {
         return VMValue(Engine::instance().audio().isInitialized() ? 1 : 0);
     });
-    tsInstance->registerNative("startAudio", [](const auto&) -> VMValue {
+    tsInstance->registerNative("startAudio", [initializeAudioFromPrefs](const auto&) -> VMValue {
 #ifdef TORCH_DEDICATED
         return VMValue(0);
 #else
         auto& audio = Engine::instance().audio();
-        return VMValue(audio.isInitialized() || audio.init() ? 1 : 0);
+        return VMValue(initializeAudioFromPrefs(audio) ? 1 : 0);
 #endif
     });
     auto prefTS = [&](const char* name, const char* prefKey) {
@@ -11420,21 +11441,35 @@ bool ScriptEngine::init() {
         if (args.empty()) return VMValue(0.0f);
         return VMValue(Engine::instance().audio().environmentf(args[0].toString()));
     });
-    // alx context queries feed the Settings→Audio page. Scripts pass bare
-    // ALC_* identifiers, which the interpreter evaluates to their own name
-    // strings, so we dispatch on args[0] here. One dummy provider/speaker
-    // keeps the provider/speaker dropdowns populated and functional.
+    // alx context queries feed the stock Settings→Audio provider dropdown.
+    // The OpenAL Soft device names are the selectable providers on this port.
     static int s_audioProvider = 0;
     static int s_audioSpeaker = 0;
     tsInstance->registerNative("alxGetContexti", [](const auto& args) -> VMValue {
         std::string which = args.empty() ? "" : args[0].toString();
-        if (which == "ALC_PROVIDER_COUNT" || which == "ALC_SPEAKER_COUNT") return VMValue(1);
+        if (which == "ALC_PROVIDER_COUNT")
+            return VMValue(static_cast<int>(AudioSystem::outputDevices().size()));
+        if (which == "ALC_SPEAKER_COUNT") return VMValue(1);
         if (which == "ALC_SPEAKER") return VMValue(s_audioSpeaker);
+        if (which == "ALC_PROVIDER") {
+            const auto devices = AudioSystem::outputDevices();
+            const auto& selected = Engine::instance().audio().config().outputDevice;
+            const auto found = std::find_if(devices.begin(), devices.end(), [&selected](const auto& d) {
+                return d.name == selected;
+            });
+            return VMValue(found == devices.end() ? 0 : static_cast<int>(found - devices.begin()));
+        }
         return VMValue(s_audioProvider);
     });
     tsInstance->registerNative("alxGetContextstr", [](const auto& args) -> VMValue {
         std::string which = args.empty() ? "" : args[0].toString();
         int idx = args.size() > 1 ? (int)args[1].toDouble() : 0;
+        if (which == "ALC_PROVIDER_NAME") {
+            const auto devices = AudioSystem::outputDevices();
+            if (idx >= 0 && static_cast<size_t>(idx) < devices.size())
+                return VMValue(devices[static_cast<size_t>(idx)].description);
+            return VMValue("");
+        }
         if (which == "ALC_SPEAKER_NAME") {
             if (idx <= 0) return VMValue("Generic Speakers");
             return VMValue("Generic Speakers %" + std::to_string(idx));
@@ -11446,9 +11481,98 @@ bool ScriptEngine::init() {
         // Setter: ALC_PROVIDER / ALC_SPEAKER / ALC_BUFFER_DYNAMIC_MEMORY_SIZE
         std::string which = args.empty() ? "" : args[0].toString();
         int val = args.size() > 1 ? (int)args[1].toDouble() : 0;
-        if (which == "ALC_PROVIDER") s_audioProvider = val;
+        if (which == "ALC_PROVIDER") {
+            const auto devices = AudioSystem::outputDevices();
+            if (val < 0 || static_cast<size_t>(val) >= devices.size()) return VMValue(0);
+            const auto& selected = devices[static_cast<size_t>(val)].name;
+            if (!Engine::instance().audio().setOutputDevice(selected)) return VMValue(0);
+            if (auto* ts = Engine::instance().script().ts())
+                ts->setGlobal("$pref::Audio::OutputDevice", VMValue(selected));
+            s_audioProvider = val;
+        }
         else if (which == "ALC_SPEAKER") s_audioSpeaker = val;
         return VMValue(1);
+    });
+    tsInstance->registerNative("torchSetAudioInputDevice", [](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue(0);
+        const auto& device = args[0].toString();
+        if (!Engine::instance().audio().setInputDevice(device)) return VMValue(0);
+        if (auto* ts = Engine::instance().script().ts())
+            ts->setGlobal("$pref::Audio::InputDevice", VMValue(device));
+        return VMValue(1);
+    });
+    tsInstance->registerNative("torchGetAudioInputDeviceCount", [](const auto&) -> VMValue {
+        return VMValue(static_cast<int>(AudioSystem::inputDevices().size()));
+    });
+    tsInstance->registerNative("torchGetAudioInputDeviceName", [](const auto& args) -> VMValue {
+        const int index = args.empty() ? -1 : args[0].toInt();
+        const auto devices = AudioSystem::inputDevices();
+        return index >= 0 && static_cast<size_t>(index) < devices.size()
+            ? VMValue(devices[static_cast<size_t>(index)].description) : VMValue("");
+    });
+    tsInstance->registerNative("torchGetAudioInputDevice", [](const auto& args) -> VMValue {
+        const int index = args.empty() ? -1 : args[0].toInt();
+        const auto devices = AudioSystem::inputDevices();
+        return index >= 0 && static_cast<size_t>(index) < devices.size()
+            ? VMValue(devices[static_cast<size_t>(index)].name) : VMValue("");
+    });
+    tsInstance->registerNative("torchSetAudioOutputBoost", [](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue(0);
+        auto& audio = Engine::instance().audio();
+        audio.setOutputBoost(args[0].toFloat());
+        if (auto* ts = Engine::instance().script().ts())
+            ts->setGlobal("$pref::Audio::OutputBoost", VMValue(audio.config().outputBoost));
+        return VMValue(audio.config().outputBoost);
+    });
+    tsInstance->registerNative("torchSetMicrophoneGain", [](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue(0);
+        auto& audio = Engine::instance().audio();
+        audio.setMicrophoneGain(args[0].toFloat());
+        if (auto* ts = Engine::instance().script().ts())
+            ts->setGlobal("$pref::Audio::MicrophoneGain", VMValue(audio.config().microphoneGain));
+        return VMValue(audio.config().microphoneGain);
+    });
+    tsInstance->registerNative("torchSetMicrophoneGate", [](const auto& args) -> VMValue {
+        if (args.empty()) return VMValue(0);
+        auto& audio = Engine::instance().audio();
+        audio.setMicrophoneGate(args[0].toFloat());
+        if (auto* ts = Engine::instance().script().ts())
+            ts->setGlobal("$pref::Audio::MicrophoneGate", VMValue(audio.config().microphoneGate));
+        return VMValue(audio.config().microphoneGate);
+    });
+    // Device pickers for the Options dialog. kind is "sinks" or "sources";
+    // records are name<TAB>description, entry 0 is the system default.
+    tsInstance->registerNative("torchAudioDevices", [](const auto& args) -> VMValue {
+        const bool input = !args.empty() && args[0].toString() == "sources";
+        std::string out;
+        for (const auto& d : input ? AudioSystem::inputDevices() : AudioSystem::outputDevices()) {
+            if (!out.empty()) out += "\n";
+            out += d.name + "\t" + d.description;
+        }
+        return VMValue(out);
+    });
+    tsInstance->registerNative("torchAudioDevice", [](const auto& args) -> VMValue {
+        const bool input = !args.empty() && args[0].toString() == "sources";
+        const auto& cfg = Engine::instance().audio().config();
+        return VMValue(input ? cfg.inputDevice : cfg.outputDevice);
+    });
+    tsInstance->registerNative("torchSetAudioDevice", [](const auto& args) -> VMValue {
+        if (args.size() < 2) return VMValue(0);
+        const bool input = args[0].toString() == "sources";
+        const std::string name = args[1].toString();
+        auto& audio = Engine::instance().audio();
+        if (!(input ? audio.setInputDevice(name) : audio.setOutputDevice(name))) return VMValue(0);
+        if (auto* ts = Engine::instance().script().ts())
+            ts->setGlobal(input ? "$pref::Audio::InputDevice" : "$pref::Audio::OutputDevice", VMValue(name));
+        return VMValue(1);
+    });
+    tsInstance->registerNative("torchAudioBoostMax", [](const auto&) -> VMValue {
+        return VMValue(Engine::instance().audio().outputLimiterSupported() ? 2.0f : 1.0f);
+    });
+    tsInstance->registerNative("torchAudioControl", [](const auto& args) -> VMValue {
+        const std::string w = args.empty() ? "" : args[0].toString();
+        const auto& cfg = Engine::instance().audio().config();
+        return VMValue(w == "boost" ? cfg.outputBoost : w == "gain" ? cfg.microphoneGain : cfg.microphoneGate);
     });
     tsInstance->registerNative("alxSetCaptureGainScale", [](const auto& args) -> VMValue {
         if (!args.empty())

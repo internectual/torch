@@ -232,6 +232,10 @@ public:
     bool setWaterColor(const std::string& target, const ColorF& color);
     bool setSkyColor(const ColorF& color);
     bool setSkyMaterialList(const std::string& materialList);
+    // Re-read the cube faces from the current material list and apply
+    // useSkyTextures to the live sky (the Sky.materialList / useSkyTextures
+    // render-modifier refresh). False when the faces cannot be resolved.
+    bool refreshSky(bool useSkyTextures);
     bool setSunDirection(const Point3F& direction);
     // Projected-shadow receivers: terrain and interior triangles inside
     // [lo, hi] that face `lightDir` (normal . lightDir < -0.05).

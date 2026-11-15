@@ -4,9 +4,11 @@
 #include "core/engine.h"
 #include "fs/file_system.h"
 #include "audio/mp3_decoder.h"
+#include "won/won_json.h"
 #include <memory>
 #include <AL/al.h>
 #include <AL/alc.h>
+#include <AL/alext.h>
 #include <AL/efx.h>
 #include <vorbis/vorbisfile.h>
 #include <cstdio>
@@ -16,6 +18,12 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <array>
+#include <chrono>
+
+#if defined(__linux__)
+#include <cstdlib>
+#endif
 
 namespace {
 Point3F safeUnit(Point3F value, Point3F fallback) {
@@ -23,9 +31,66 @@ Point3F safeUnit(Point3F value, Point3F fallback) {
     if (!std::isfinite(length) || length < 0.0001f) return fallback;
     return {value.x / length, value.y / length, value.z / length};
 }
+
+std::vector<AudioDeviceInfo> alcDeviceList(bool capture) {
+    std::vector<AudioDeviceInfo> devices{{"", "System default"}};
+    const char* list = nullptr;
+    if (!capture && alcIsExtensionPresent(nullptr, "ALC_ENUMERATE_ALL_EXT") == ALC_TRUE)
+        list = alcGetString(nullptr, ALC_ALL_DEVICES_SPECIFIER);
+    else if (alcIsExtensionPresent(nullptr, "ALC_ENUMERATION_EXT") == ALC_TRUE)
+        list = alcGetString(nullptr, capture ? ALC_CAPTURE_DEVICE_SPECIFIER : ALC_DEVICE_SPECIFIER);
+    if (!list) return devices;
+    for (const char* item = list; *item; item += std::strlen(item) + 1) {
+        const std::string name(item);
+        if (std::none_of(devices.begin(), devices.end(), [&name](const AudioDeviceInfo& d) {
+                return d.name == name;
+            }))
+            devices.push_back({name, name});
+    }
+    return devices;
+}
+
+#if defined(__linux__)
+std::vector<AudioDeviceInfo> pulseDeviceList(const char* kind) {
+    std::vector<AudioDeviceInfo> devices{{"", "System default"}};
+    const std::string command = std::string("pactl -f json list ") + kind + " 2>/dev/null";
+    FILE* pipe = popen(command.c_str(), "r");
+    if (!pipe) return {};
+    std::string output;
+    std::array<char, 4096> chunk{};
+    while (std::fgets(chunk.data(), static_cast<int>(chunk.size()), pipe)) {
+        if (output.size() > 1024 * 1024) break;
+        output += chunk.data();
+    }
+    const int status = pclose(pipe);
+    if (status != 0) return {};
+    try {
+        const auto root = won::Json::parse(output);
+        if (!root.isArray()) return {};
+        for (const auto& entry : root.items()) {
+            if (!entry.isObject()) continue;
+            const auto* name = entry.find("name");
+            const auto* description = entry.find("description");
+            if (!name || !name->isString()) continue;
+            const std::string deviceName = name->asString();
+            if (deviceName.empty() || (std::strcmp(kind, "sources") == 0 &&
+                                       deviceName.size() >= 8 &&
+                                       deviceName.compare(deviceName.size() - 8, 8, ".monitor") == 0))
+                continue;
+            const std::string label = description && description->isString()
+                ? description->asString() + " (" + deviceName + ")" : deviceName;
+            devices.push_back({deviceName, label});
+        }
+    } catch (...) {
+        return {};
+    }
+    return devices;
+}
+#endif
 }
 
 struct AudioSystem::Impl {
+    using ReopenDeviceFn = ALCboolean (*)(ALCdevice*, const ALCchar*, const ALCint*);
     using GenFiltersFn = void (*)(ALsizei, ALuint*);
     using DeleteFiltersFn = void (*)(ALsizei, const ALuint*);
     using FilteriFn = void (*)(ALuint, ALenum, ALint);
@@ -40,6 +105,13 @@ struct AudioSystem::Impl {
     using SlotfFn = void (*)(ALuint, ALenum, ALfloat);
     ALCdevice* device{};
     ALCdevice* captureDevice{};
+    ReopenDeviceFn reopenDevice{};
+    std::string activeOutput;
+    std::string activeInput;
+    int captureSampleRate = 8000;
+    int captureBufferSamples = 1024;
+    AudioCaptureGateState captureGate;
+    bool limiterSupported = false;
     bool captureRunning = false;
     float captureGainScale = 1.0f;
     ALCcontext* context{};
@@ -82,13 +154,25 @@ AudioSystem::~AudioSystem() {
 
 bool AudioSystem::init() {
     if (initialized) return true;
-    impl->device = alcOpenDevice(nullptr);
+    impl->device = alcOpenDevice(cfg.outputDevice.empty() ? nullptr : cfg.outputDevice.c_str());
+    impl->activeOutput = impl->device ? cfg.outputDevice : std::string{};
+    if (!impl->device && !cfg.outputDevice.empty()) {
+        Console::instance().printf(LogLevel::Warn,
+            "OpenAL: cannot open requested output '%s'; using system default", cfg.outputDevice.c_str());
+        impl->device = alcOpenDevice(nullptr);
+    }
     if (!impl->device) {
         Console::instance().printf(LogLevel::Warn, "OpenAL: cannot open device");
         return false;
     }
 
-    impl->context = alcCreateContext(impl->device, nullptr);
+    impl->reopenDevice = alcIsExtensionPresent(impl->device, "ALC_SOFT_reopen_device") == ALC_TRUE
+        ? reinterpret_cast<Impl::ReopenDeviceFn>(alcGetProcAddress(impl->device, "alcReopenDeviceSOFT"))
+        : nullptr;
+    impl->limiterSupported = alcIsExtensionPresent(impl->device, "ALC_SOFT_output_limiter") == ALC_TRUE;
+    const ALCint limiterAttributes[] = {ALC_OUTPUT_LIMITER_SOFT, ALC_TRUE, 0};
+    impl->context = alcCreateContext(impl->device,
+        impl->limiterSupported ? limiterAttributes : nullptr);
     if (!impl->context) {
         alcCloseDevice(impl->device);
         impl->device = nullptr;
@@ -164,6 +248,7 @@ bool AudioSystem::init() {
     }
 
     initialized = true;
+    applyListenerGain();
     return true;
 }
 
@@ -378,9 +463,139 @@ void AudioSystem::updateStreams() {
 bool AudioSystem::initCapture(int sampleRate, int bufferSamples) {
     if (!initialized || sampleRate <= 0 || bufferSamples <= 0) return false;
     destroyCapture();
-    impl->captureDevice = alcCaptureOpenDevice(nullptr, (ALCuint)sampleRate,
+    impl->captureSampleRate = sampleRate;
+    impl->captureBufferSamples = bufferSamples;
+    impl->captureDevice = alcCaptureOpenDevice(cfg.inputDevice.empty() ? nullptr : cfg.inputDevice.c_str(), (ALCuint)sampleRate,
                                                 AL_FORMAT_MONO16, (ALCsizei)bufferSamples);
+    impl->activeInput = impl->captureDevice ? cfg.inputDevice : std::string{};
+    if (!impl->captureDevice && !cfg.inputDevice.empty()) {
+        Console::instance().printf(LogLevel::Warn,
+            "OpenAL: cannot open requested input '%s'; using system default", cfg.inputDevice.c_str());
+        impl->captureDevice = alcCaptureOpenDevice(nullptr, (ALCuint)sampleRate,
+                                                    AL_FORMAT_MONO16, (ALCsizei)bufferSamples);
+    }
+    if (impl->captureDevice && impl->activeInput.empty()) impl->activeInput.clear();
     return impl->captureDevice != nullptr;
+}
+
+std::vector<AudioDeviceInfo> AudioSystem::outputDevices() {
+#if defined(__linux__)
+    static std::vector<AudioDeviceInfo> cached;
+    static auto refreshed = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (cached.empty() || now - refreshed > std::chrono::seconds(2)) {
+        auto devices = pulseDeviceList("sinks");
+        if (!devices.empty()) cached = std::move(devices);
+        refreshed = now;
+    }
+    if (!cached.empty()) return cached;
+#endif
+    return alcDeviceList(false);
+}
+
+std::vector<AudioDeviceInfo> AudioSystem::inputDevices() {
+#if defined(__linux__)
+    static std::vector<AudioDeviceInfo> cached;
+    static auto refreshed = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (cached.empty() || now - refreshed > std::chrono::seconds(2)) {
+        auto devices = pulseDeviceList("sources");
+        if (!devices.empty()) cached = std::move(devices);
+        refreshed = now;
+    }
+    if (!cached.empty()) return cached;
+#endif
+    return alcDeviceList(true);
+}
+
+bool AudioSystem::setOutputDevice(const std::string& device) {
+    if (device == cfg.outputDevice) return true;
+    if (!initialized) {
+        cfg.outputDevice = device;
+        return true;
+    }
+    if (!impl->reopenDevice) {
+        Console::instance().printf(LogLevel::Warn, "OpenAL: live output switching is unavailable");
+        return false;
+    }
+    const char* requested = device.empty() ? nullptr : device.c_str();
+    if (impl->reopenDevice(impl->device, requested, nullptr) != ALC_TRUE) {
+        if (!device.empty() && impl->reopenDevice(impl->device, nullptr, nullptr) == ALC_TRUE) {
+            Console::instance().printf(LogLevel::Warn,
+                "OpenAL: output '%s' unavailable; using system default", device.c_str());
+            impl->activeOutput.clear();
+            cfg.outputDevice = device;
+            return true;
+        }
+        Console::instance().printf(LogLevel::Warn, "OpenAL: could not switch output device");
+        return false;
+    }
+    impl->activeOutput = device;
+    cfg.outputDevice = device;
+    return true;
+}
+
+bool AudioSystem::setInputDevice(const std::string& device) {
+    if (device == cfg.inputDevice) return true;
+    if (!impl->captureDevice) {
+        cfg.inputDevice = device;
+        return true;
+    }
+    const bool wasRunning = impl->captureRunning;
+    ALCdevice* replacement = alcCaptureOpenDevice(device.empty() ? nullptr : device.c_str(),
+        static_cast<ALCuint>(impl->captureSampleRate), AL_FORMAT_MONO16,
+        static_cast<ALCsizei>(impl->captureBufferSamples));
+    std::string active = device;
+    if (!replacement && !device.empty()) {
+        replacement = alcCaptureOpenDevice(nullptr, static_cast<ALCuint>(impl->captureSampleRate),
+            AL_FORMAT_MONO16, static_cast<ALCsizei>(impl->captureBufferSamples));
+        active.clear();
+        if (replacement)
+            Console::instance().printf(LogLevel::Warn,
+                "OpenAL: input '%s' unavailable; using system default", device.c_str());
+    }
+    if (!replacement) return false;
+    if (impl->captureDevice) {
+        if (wasRunning) alcCaptureStop(impl->captureDevice);
+        alcCaptureCloseDevice(impl->captureDevice);
+    }
+    impl->captureDevice = replacement;
+    impl->activeInput = std::move(active);
+    impl->captureRunning = false;
+    impl->captureGate = {};
+    if (wasRunning) {
+        alcCaptureStart(impl->captureDevice);
+        impl->captureRunning = true;
+    }
+    cfg.inputDevice = device;
+    return true;
+}
+
+bool AudioSystem::outputLimiterSupported() const {
+    return initialized && impl->limiterSupported;
+}
+
+std::string AudioSystem::activeOutputDevice() const { return impl->activeOutput; }
+std::string AudioSystem::activeInputDevice() const { return impl->activeInput; }
+
+void AudioSystem::setOutputBoost(float boost) {
+    boost = AudioControlPolicy::clampOutputBoost(boost);
+    if (boost > 1.0f && initialized && !impl->limiterSupported) {
+        Console::instance().printf(LogLevel::Warn,
+            "Audio: output boost requires the OpenAL Soft output limiter; keeping boost at 100%%");
+        boost = 1.0f;
+    }
+    cfg.outputBoost = boost;
+    applyListenerGain();
+}
+
+void AudioSystem::setMicrophoneGain(float gain) {
+    cfg.microphoneGain = AudioControlPolicy::clampMicrophoneGain(gain);
+}
+
+void AudioSystem::setMicrophoneGate(float percent) {
+    cfg.microphoneGate = AudioControlPolicy::clampMicrophoneGate(percent);
+    impl->captureGate = {};
 }
 
 void AudioSystem::destroyCapture() {
@@ -408,7 +623,13 @@ size_t AudioSystem::captureSamples(int16_t* samples, size_t count) {
     ALCint available = 0;
     alcGetIntegerv(impl->captureDevice, ALC_CAPTURE_SAMPLES, 1, &available);
     const size_t take = std::min(count, available > 0 ? (size_t)available : 0u);
-    if (take) alcCaptureSamples(impl->captureDevice, samples, (ALCsizei)take);
+    if (take) {
+        alcCaptureSamples(impl->captureDevice, samples, (ALCsizei)take);
+        AudioControlPolicy::processCapture(samples, take, impl->captureSampleRate,
+                                           cfg.microphoneGain * impl->captureGainScale,
+                                           cfg.microphoneGate,
+                                           impl->captureGate);
+    }
     return take;
 }
 
@@ -454,16 +675,21 @@ void AudioSystem::setListenerOrientation(const Point3F& forward, const Point3F& 
 void AudioSystem::setUnderwater(bool underwater) {
     if (!initialized || underwater_ == underwater) return;
     underwater_ = underwater;
-    alListenerf(AL_GAIN, listenerGain_ * (underwater_ ? underwaterListenerGain() : 1.0f));
+    applyListenerGain();
     for (auto* source : impl->sources) {
         if (source) source->setUnderwater(underwater_, impl->hasEfx ? impl->underwaterFilter : 0);
     }
 }
 
 void AudioSystem::setListenerGain(float gain) {
-    listenerGain_ = std::clamp(gain, 0.0f, 1.0f);
+    listenerGain_ = std::clamp(std::isfinite(gain) ? gain : 1.0f, 0.0f, 1.0f);
+    applyListenerGain();
+}
+
+void AudioSystem::applyListenerGain() {
     if (initialized)
-        alListenerf(AL_GAIN, listenerGain_ * (underwater_ ? underwaterListenerGain() : 1.0f));
+        alListenerf(AL_GAIN, listenerGain_ * cfg.outputBoost *
+                             (underwater_ ? underwaterListenerGain() : 1.0f));
 }
 
 void AudioSystem::setEnvironmental(bool enabled) {

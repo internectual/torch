@@ -1,0 +1,25 @@
+#include "core/hook_options.h"
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    auto& o = HookOptions::instance();
+    // t2launch defaults.
+    assert(o.getBool("ui.hud_get_value") && o.getBool("ui.vertical_fill") && o.getBool("ui.bar_flip"));
+    assert(o.getFloat("render.sky_rotation_speed") == 0.0f);
+    assert(o.get("render.datablock_rules").empty());
+    assert(!o.known("nope") && o.get("nope").empty() && !o.set("nope", "1"));
+
+    // Bools normalize, floats clamp to t2launch's [-20, 20], junk falls back to the default.
+    assert(o.set("ui.bar_flip", "off") && !o.getBool("ui.bar_flip") && o.get("ui.bar_flip") == "0");
+    assert(o.set("render.sky_rotation_speed", "99") && o.getFloat("render.sky_rotation_speed") == 20.0f);
+    assert(o.set("render.sky_rotation_speed", "-99") && o.getFloat("render.sky_rotation_speed") == -20.0f);
+    assert(o.set("render.sky_rotation_speed", "abc") && o.getFloat("render.sky_rotation_speed") == 0.0f);
+    assert(o.set("render.sky_rotation_speed", "0.25") && o.get("render.sky_rotation_speed") == "0.25");
+
+    const unsigned before = o.revision();
+    o.set("render.object_rules", "/tmp/x.cfg");
+    assert(o.get("render.object_rules") == "/tmp/x.cfg" && o.revision() == before + 1);
+    puts("hook_options_test: ok");
+    return 0;
+}

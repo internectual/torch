@@ -7,12 +7,88 @@
 #include <functional>
 #include <unordered_map>
 #include <cstddef>
+#include <algorithm>
+#include <limits>
+
+struct AudioDeviceInfo {
+    std::string name;        // Empty selects the backend/system default.
+    std::string description; // User-facing label.
+};
+
+struct AudioCaptureGateState {
+    float envelope = 0.0f;
+    float level = 1.0f;
+    uint32_t holdSamples = 0;
+    bool enabled = false;
+};
+
+namespace AudioControlPolicy {
+inline float clampMicrophoneGain(float gain) {
+    return std::clamp(std::isfinite(gain) ? gain : 1.0f, 0.0f, 8.0f);
+}
+
+inline float clampMicrophoneGate(float percent) {
+    return std::clamp(std::isfinite(percent) ? percent : 0.0f, 0.0f, 50.0f);
+}
+
+inline float clampOutputBoost(float boost) {
+    return std::clamp(std::isfinite(boost) ? boost : 1.0f, 0.0f, 2.0f);
+}
+
+inline void processCapture(int16_t* samples, size_t count, int sampleRate,
+                           float gain, float gatePercent, AudioCaptureGateState& gate) {
+    if (!samples || count == 0) return;
+    gain = clampMicrophoneGain(gain);
+    const float threshold = clampMicrophoneGate(gatePercent) / 100.0f;
+    if (threshold <= 0.0f) {
+        for (size_t i = 0; i < count; ++i) {
+            const float scaled = std::clamp(static_cast<float>(samples[i]) * gain,
+                                            -32768.0f, 32767.0f);
+            samples[i] = static_cast<int16_t>(scaled);
+        }
+        gate = {};
+        return;
+    }
+
+    if (!gate.enabled) {
+        gate.envelope = 0.0f;
+        gate.level = 0.0f;
+        gate.holdSamples = 0;
+        gate.enabled = true;
+    }
+
+    const float rate = static_cast<float>(std::max(sampleRate, 1));
+    const uint32_t holdSamples = static_cast<uint32_t>(rate * 0.25f);
+    const float decay = std::clamp(1.0f - 1.0f / (rate * 0.02f), 0.0f, 1.0f);
+    const float openStep = 1.0f / (rate * 0.005f);
+    const float closeStep = 1.0f / (rate * 0.04f);
+    for (size_t i = 0; i < count; ++i) {
+        float value = std::clamp(static_cast<float>(samples[i]) * gain,
+                                 -32768.0f, 32767.0f) / 32768.0f;
+        const float magnitude = std::fabs(value);
+        gate.envelope = magnitude > gate.envelope ? magnitude : gate.envelope * decay;
+        if (gate.envelope >= threshold) gate.holdSamples = holdSamples;
+        else if (gate.holdSamples > 0) --gate.holdSamples;
+        const float target = gate.holdSamples > 0 ? 1.0f : 0.0f;
+        if (gate.level < target) gate.level = std::min(target, gate.level + openStep);
+        else if (gate.level > target) gate.level = std::max(target, gate.level - closeStep);
+        value *= gate.level;
+        samples[i] = static_cast<int16_t>(std::clamp(value * 32767.0f,
+                                                      -32768.0f, 32767.0f));
+    }
+}
+} // namespace AudioControlPolicy
 
 struct AudioConfig {
     bool enabled = true;
     float masterVolume = 1.0f;
     float sfxVolume = 1.0f;
     float musicVolume = 0.5f;
+    float outputBoost = 1.0f;
+    float microphoneGain = 1.0f;
+    float microphoneGate = 0.0f;
+    std::string outputDevice;
+    std::string inputDevice;
     int32_t maxSources = 32;
 };
 
@@ -193,6 +269,16 @@ public:
     void setUnderwater(bool underwater);
     void setListenerGain(float gain);
     float listenerGain() const { return listenerGain_; }
+    bool setOutputDevice(const std::string& device);
+    bool setInputDevice(const std::string& device);
+    bool outputLimiterSupported() const;
+    static std::vector<AudioDeviceInfo> outputDevices();
+    static std::vector<AudioDeviceInfo> inputDevices();
+    void setOutputBoost(float boost);
+    void setMicrophoneGain(float gain);
+    void setMicrophoneGate(float percent);
+    std::string activeOutputDevice() const;
+    std::string activeInputDevice() const;
     bool isUnderwater() const { return underwater_; }
     void setEnvironmental(bool enabled);
     void clearEnvironmentState();
@@ -279,5 +365,6 @@ private:
     AudioEnvironmentState environment_;
 
     void applyEnvironment();
+    void applyListenerGain();
     void updatePcmStream(SoundSource* stream);
 };

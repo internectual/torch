@@ -42,5 +42,16 @@ int main() {
     assert(SoundSource::clampOffsetSeconds(0.25f, 1000) == 0.25f);
     assert(SoundSource::clampOffsetSeconds(2.0f, 1000) == 1.0f);
     assert(SoundSource::clampOffsetSeconds(2.0f, 0) == 2.0f);
+
+    assert(AudioControlPolicy::clampOutputBoost(3.0f) == 2.0f);
+    assert(AudioControlPolicy::clampMicrophoneGain(-1.0f) == 0.0f);
+    assert(AudioControlPolicy::clampMicrophoneGate(80.0f) == 50.0f);
+    int16_t pcm[] = {1000, -1000};
+    AudioCaptureGateState gate;
+    AudioControlPolicy::processCapture(pcm, 2, 8000, 2.0f, 0.0f, gate);
+    assert(pcm[0] == 2000 && pcm[1] == -2000);
+    int16_t silence[] = {0, 0, 0, 0};
+    AudioControlPolicy::processCapture(silence, 4, 8000, 1.0f, 5.0f, gate);
+    assert(silence[0] == 0 && silence[3] == 0);
     return 0;
 }

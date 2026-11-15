@@ -1610,6 +1610,33 @@ bool World::setSkyMaterialList(const std::string& materialList) {
     return true;
 }
 
+bool World::refreshSky(bool useSkyTextures) {
+    skyBox.useSkyTextures = useSkyTextures;
+    if (skyMaterialList.empty()) return false;
+    auto& fs = Engine::instance().fs();
+    auto dml = fs.read(("textures/" + skyMaterialList).c_str());
+    if (dml.empty()) dml = fs.read(skyMaterialList.c_str());
+    if (dml.empty()) return false;
+    const auto entries = parseSkyMaterialList(std::string((const char*)dml.data(), dml.size()));
+    if (entries.faces.size() < 6) return false;
+    static const char* exts[] = {"", ".png", ".jpg", ".bm8"};
+    std::vector<std::string> faces;
+    for (const auto& name : entries.faces) {
+        std::string found;
+        for (const char* prefix : {"textures/", ""}) {
+            for (const char* ext : exts) {
+                const std::string path = prefix + name + ext;
+                if (!fs.read(path.c_str()).empty()) { found = path; break; }
+            }
+            if (!found.empty()) break;
+        }
+        if (found.empty()) return false;
+        faces.push_back(found);
+    }
+    skyBox.load(faces);
+    return true;
+}
+
 void World::shadowReceiversInBox(const Point3F& lo, const Point3F& hi, const Point3F& lightDir,
                                  std::vector<Point3F>& out) const {
     auto facing = [&](const Point3F& n) {
@@ -7740,12 +7767,8 @@ void Game::stopVoiceCapture() {
     if (!audio.isCapturing()) return;
     std::array<int16_t, 2048> samples{};
     while (const size_t count = audio.captureSamples(samples.data(), samples.size())) {
-        const float gain = audio.captureGainScale();
         const size_t accepted = VoiceStream::acceptedCaptureSamples(voiceCapture.samplesCaptured, count);
-        for (size_t i = 0; i < accepted; ++i) {
-            const int value = (int)std::trunc(samples[i] * gain);
-            samples[i] = (int16_t)std::clamp(value, -32768, 32767);
-        }
+        // captureGainScale is applied once, in AudioSystem::captureSamples.
         voiceCapture.pcm.insert(voiceCapture.pcm.end(), samples.begin(), samples.begin() + accepted);
         voiceCapture.samplesCaptured += accepted;
     }
@@ -7798,12 +7821,8 @@ void Game::update(float dt) {
         auto& capture = voiceCapture;
         std::array<int16_t, 2048> samples{};
         while (const size_t count = audio.captureSamples(samples.data(), samples.size())) {
-            const float gain = audio.captureGainScale();
             const size_t accepted = VoiceStream::acceptedCaptureSamples(capture.samplesCaptured, count);
-            for (size_t i = 0; i < accepted; ++i) {
-                const int value = (int)std::trunc(samples[i] * gain);
-                samples[i] = (int16_t)std::clamp(value, -32768, 32767);
-            }
+            // captureGainScale is applied once, in AudioSystem::captureSamples.
             voiceCapture.pcm.insert(voiceCapture.pcm.end(), samples.begin(), samples.begin() + accepted);
             capture.samplesCaptured += accepted;
         }

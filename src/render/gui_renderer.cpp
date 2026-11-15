@@ -1,3 +1,4 @@
+#include "core/hook_options.h"
 #include "sim/static_shapes.h"
 #include "sim/target_name.h"
 #include "sim/client_targets.h"
@@ -320,6 +321,80 @@ static std::string controlKey(const std::string& handle) {
     if (ScriptObject* object = ScriptEngine::instance().findObject(handle.c_str()))
         return ScriptEngine::instance().objectKey(object);
     return lowerKey(handle);
+}
+
+// The microphone picker, mic gain/gate and output boost live in the retail Sound and Voice panes (same
+// layout as t2launch's hook) so they look and behave like stock controls.
+static void injectTorchAudioOptions(GuiControl*) {
+    static const char kScript[] = R"TS(
+function torchPickAudioDevice(%kind, %id) {
+   torchSetAudioDevice(%kind, $Torch::AudioDev[%kind, %id]);
+}
+function OP_TorchInputMenu::onSelect(%this, %id, %text) { torchPickAudioDevice("sources", %id); }
+function torchFillAudioMenu(%menu, %kind) {
+   %menu.clear();
+   %list = torchAudioDevices(%kind);
+   %count = getRecordCount(%list);
+   %current = torchAudioDevice(%kind);
+   %selected = 0;
+   for (%i = 0; %i < %count; %i++) {
+      %rec = getRecord(%list, %i);
+      $Torch::AudioDev[%kind, %i] = getField(%rec, 0);
+      %menu.add(getSubStr(getField(%rec, 1), 0, 44), %i);
+      if (getField(%rec, 0) $= %current) %selected = %i;
+   }
+   %menu.setSelected(%selected);
+}
+function torchAudioSlider(%pane, %name, %y, %max, %value, %cmd) {
+   %s = new ShellSliderCtrl(%name) {
+      profile = "ShellSliderProfile"; horizSizing = "right"; vertSizing = "bottom";
+      position = "183 " @ %y; extent = "170 24"; minExtent = "12 24"; visible = "1";
+      range = "0 " @ %max; ticks = "100"; value = %value; command = %cmd;
+   };
+   %pane.add(%s);
+}
+function torchAudioLabel(%pane, %text, %y, %w) {
+   if (%w $= "") %w = 168;
+   %l = new GuiTextCtrl() {
+      profile = "ShellTextRightProfile"; horizSizing = "right"; vertSizing = "bottom";
+      position = "11 " @ %y; extent = %w SPC 22; minExtent = "8 8"; visible = "1"; text = %text;
+   };
+   %pane.add(%l);
+}
+function torchBuildAudioMenus() {
+   if ($Torch::AudioMenusBuilt || !isObject(OP_SoundPane) || !isObject(OP_VoicePane)) return;
+   $Torch::AudioMenusBuilt = 1;
+   if (isObject(OP_AudioBitRateMenu)) OP_AudioBitRateMenu.setVisible(false);
+   if (isObject(OP_AudioChannelsMenu)) OP_AudioChannelsMenu.setVisible(false);
+   for (%i = 0; %i < OP_SoundPane.getCount(); %i++) {
+      %o = OP_SoundPane.getObject(%i);
+      if (%o.getClassName() $= "GuiTextCtrl" && (%o.text $= "Bit Rate:" || %o.text $= "Channels:"))
+         %o.setVisible(false);
+   }
+   torchAudioLabel(OP_SoundPane, "Output boost:", 127);
+   torchAudioSlider(OP_SoundPane, OP_TorchBoostSlider, 124, torchAudioBoostMax(), torchAudioControl("boost"),
+                    "torchSetAudioOutputBoost(OP_TorchBoostSlider.getValue());");
+   torchAudioLabel(OP_VoicePane, "Microphone Device:", 312);
+   %m = new ShellPopupMenu(OP_TorchInputMenu) {
+      profile = "ShellPopupProfile"; horizSizing = "right"; vertSizing = "bottom";
+      position = "183 303"; extent = "238 36"; minExtent = "49 36"; visible = "1"; text = "Select Microphone";
+      maxLength = "255"; maxPopupHeight = "200"; buttonBitmap = "gui/shll_pulldown";
+      rolloverBarBitmap = "gui/shll_pulldownbar_rol"; selectedBarBitmap = "gui/shll_pulldownbar_act"; noButtonStyle = "0";
+   };
+   OP_VoicePane.add(%m);
+   torchAudioLabel(OP_VoicePane, "Noise gate:", 258);
+   torchAudioSlider(OP_VoicePane, OP_TorchMicGateSlider, 255, 50, torchAudioControl("gate"),
+                    "torchSetMicrophoneGate(OP_TorchMicGateSlider.getValue());");
+}
+function torchAudioOptionsWake() {
+   torchBuildAudioMenus();
+   if ($Torch::AudioMenusBuilt) {
+      torchFillAudioMenu(OP_TorchInputMenu, "sources");
+   }
+}
+torchAudioOptionsWake();
+)TS";
+    ScriptEngine::instance().executeString(kScript);
 }
 
 static void callGuiChildLifecycle(GuiControl* root, const char* suffix) {
@@ -5179,12 +5254,16 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             ctl->hudValueSet = true;
             char valueText[32];
             snprintf(valueText, sizeof(valueText), "%g", fill);
-            ctl->fields["value"] = valueText;
-            if (auto* object = ctl->scriptObject()) object->fields["value"] = VMValue(valueText);
+            if (HookOptions::instance().getBool("ui.hud_get_value")) {
+                ctl->fields["value"] = valueText;
+                if (auto* object = ctl->scriptObject()) object->fields["value"] = VMValue(valueText);
+            }
             // The fill is laid out in the subRegion and clipped to the extent.
             const EyeCandy::BarRect bar = EyeCandy::barFillRect(
-                (int32_t)x + rx, (int32_t)y + ry, rw, rh, fill, fieldTrue("verticalFill"),
-                fieldTrue("flipVertical"), fieldTrue("flipHorizontal"));
+                (int32_t)x + rx, (int32_t)y + ry, rw, rh, fill,
+                HookOptions::instance().getBool("ui.vertical_fill") && fieldTrue("verticalFill"),
+                HookOptions::instance().getBool("ui.bar_flip") && fieldTrue("flipVertical"),
+                HookOptions::instance().getBool("ui.bar_flip") && fieldTrue("flipHorizontal"));
             const float left = std::max((float)bar.x, x), top = std::max((float)bar.y, y);
             const float right = std::min((float)(bar.x + bar.width), x + ctl->extentX);
             const float bottom = std::min((float)(bar.y + bar.height), y + ctl->extentY);
@@ -7813,6 +7892,7 @@ void GuiRenderer::pushDialog(const std::string& name, int layer) {
             }
         }
         callGuiChildLifecycle(ctl, "::onWake");
+        if (name == "OptionsDlg") injectTorchAudioOptions(ctl);
         Console::instance().printf(LogLevel::Debug, "GUI: pushDialog %s (stack now %zu)", name.c_str(), dialogStack.size());
         if (name == "LaunchToolbarDlg") ++launchToolbarPushes_;
         // Keep launch chrome above most dialogs, but let modal Settings

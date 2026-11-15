@@ -59,7 +59,7 @@ inline float stepHeat(float heat, bool jetting, float seconds,
 // bottom-left corner, covering this many metres, heading up.
 constexpr float RadarRadius = 74.0f;
 constexpr float RadarInset = 104.0f;
-constexpr float RadarRange = 300.0f;
+constexpr float RadarRange = 600.0f;
 
 // A world offset (east, north) turned so a heading (radians clockwise from
 // north, as cos and sin) points up: right and forward. With -sin it turns

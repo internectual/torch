@@ -1,3 +1,5 @@
+#include "script/render_modifiers.h"
+#include "core/hook_options.h"
 #include "core/engine.h"
 #include "script/mem_patch.h"
 #include "core/t2_version.h"
@@ -412,6 +414,7 @@ bool Engine::init(int argc, char* argv[]) {
                     while (!s.empty() && (s.back()==' '||s.back()=='\t'||s.back()=='\r')) s.pop_back();
                 };
                 trim(key); trim(val);
+                if (key.rfind("hook.", 0) == 0) HookOptions::instance().set(key.substr(5), val);
                 if (key == "dataDir") dataDir = val;
                 if (key == "outputDir") outputDir = val;
                 if (key == "modPath") modPath = val;
@@ -2194,6 +2197,7 @@ void Engine::runDedicated() {
         SimState::advanceServer(SimState::simTime());
         serverNetProcess(now);
         if (scr->ts()) scr->ts()->processScheduledEvents(SimState::simTime());
+        RenderModifiers::instance().tick(now, true);
         netInterfaceProcess(now);
         for (int c; (c = getchar()) != EOF;) {
             if (c != '\n') { line += (char)c; continue; }
@@ -2716,6 +2720,7 @@ void Engine::run() {
             lastSimFrame = now;
         }
         if (scr->ts()) scr->ts()->processScheduledEvents(SimState::simTime());
+        RenderModifiers::instance().tick(now, false);
         netInterfaceProcess(now);
         SimState::advanceServer(SimState::simTime());
         serverNetProcess(now);

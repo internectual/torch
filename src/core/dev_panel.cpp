@@ -1,3 +1,4 @@
+#include "core/hook_options.h"
 #include "core/dev_panel.h"
 #include "core/config.h"
 #include "core/console.h"
@@ -516,6 +517,12 @@ void DevPanel::drawSessionTab(const Rect& area) {
     }
 }
 
+void DevPanel::applyHookOption(const std::string& key, const std::string& value) {
+    auto& options = HookOptions::instance();
+    if (!options.set(key, value)) return;
+    if (hooks.saveConfig) hooks.saveConfig("hook." + key, options.get(key));
+}
+
 void DevPanel::drawSettingsTab(const Rect& area) {
     float y = area.y + pad * 2;
     const float groupW = area.w - pad * 2;
@@ -533,6 +540,47 @@ void DevPanel::drawSettingsTab(const Rect& area) {
     if (checkbox({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Frame timing log", timing))
         Console::instance().execute(timing ? "frametiming(\"on\");" : "frametiming(\"off\");");
     y += pad * 2 + rowH * 3 + pad * 2;
+    // Hook options (same keys as t2launch's Hook tab), grouped as there.
+    {
+        auto& options = HookOptions::instance();
+        std::string lastGroup;
+        size_t start = 0;
+        const auto& table = HookOptions::table();
+        while (start < table.size()) {
+            size_t end = start;
+            while (end < table.size() && std::string(table[end].group) == table[start].group) ++end;
+            const float h = pad * 2 + rowH * (float)(end - start);
+            group({area.x + pad, y, groupW, h}, table[start].group);
+            float oy = y + pad;
+            for (size_t i = start; i < end; ++i, oy += rowH) {
+                const HookOptionInfo& info = table[i];
+                const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
+                if (info.type == HookOptionInfo::Bool) {
+                    bool on = options.getBool(info.key);
+                    if (checkbox(row, info.label, on)) applyHookOption(info.key, on ? "1" : "0");
+                } else if (info.type == HookOptionInfo::Float) {
+                    // Step buttons: the panel has no slider widget.
+                    const float step = 0.05f;
+                    const float value = options.getFloat(info.key);
+                    char label[96];
+                    snprintf(label, sizeof(label), "%s: %g", info.label, value);
+                    text(ui, label, row.x, row.y + (row.h - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
+                    const float bw = rowH + 6;
+                    if (button({row.right() - bw * 3 - 8, oy, bw, rowH}, "-", true))
+                        applyHookOption(info.key, std::to_string(value - step));
+                    if (button({row.right() - bw * 2 - 4, oy, bw, rowH}, "+", true))
+                        applyHookOption(info.key, std::to_string(value + step));
+                    if (button({row.right() - bw, oy, bw, rowH}, "0", true)) applyHookOption(info.key, "0");
+                } else {
+                    // Path options are edited in torch.cfg (hook.<key>); show the current value.
+                    const std::string v = options.get(info.key);
+                    keyValueRow(row, info.label, v.empty() ? "(none)" : v, false, std::min(220.0f, row.w * 0.45f));
+                }
+            }
+            y += h + pad * 2;
+            start = end;
+        }
+    }
     // Panel text size
     group({area.x + pad, y, groupW, pad * 2 + rowH * 3}, "Panel text size");
     ry = y + pad;
