@@ -48,6 +48,8 @@ public:
     void reload();
 
     void setEnabled(bool on) { enabled_ = on; }
+    // Leave the next frame's effects off (a screenshot taken without them).
+    void skipNextFrame() { skipNext_ = true; }
     bool enabled() const { return enabled_; }
 
     // Run the effect chain on the currently bound framebuffer (the finished
@@ -78,6 +80,7 @@ private:
     std::unique_ptr<Impl> impl_;
     bool available_ = false;
     bool enabled_ = true;
+    bool skipNext_ = false;
     float mouseX_ = 0, mouseY_ = 0;
     bool mouseDown_ = false;
 };

@@ -1585,8 +1585,10 @@ bool Engine::init(int argc, char* argv[]) {
             return;
         }
         std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+        // "raw" leaves ReShade-style post-processing out of this one shot.
+        if (argc > 2 && strcmp(argv[2], "raw") == 0) PostFx::Runtime::instance().skipNextFrame();
         ren->queueScreenshot(path);
-    }, "screenshot [path] - save a screenshot to path (default: screenshot.png)");
+    }, "screenshot [path] [raw] - save a screenshot to path (default: screenshot.png); raw omits post-processing");
 
     // DEBUG: inject a GUI mouse click through the real input path; cycles
     // JOIN -> HOST -> WARRIOR tab centers each call (scheduler drops args).

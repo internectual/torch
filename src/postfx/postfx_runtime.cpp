@@ -949,6 +949,7 @@ void Runtime::reload() {
 }
 
 void Runtime::render(int width, int height, float frameSeconds) {
+    if (skipNext_) { skipNext_ = false; return; }
     if (!available_ || !enabled_ || width <= 0 || height <= 0) return;
     Impl& d = *impl_;
     if (d.preset.techniques().empty()) return;

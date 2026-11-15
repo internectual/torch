@@ -117,7 +117,7 @@ preset in `torch.cfg`:
 
 Effects run after the 3D scene and before the HUD. Console commands:
 `postfx_preset [name]`, `postfx_reload`, `postfx_list`, `postfx_toggle <technique>`,
-`postfx_enable [0|1]`, and `postfx_check` (compiles every effect in the shaders
+`postfx_enable [0|1]`, `screenshot <path> raw` (a shot without effects), and `postfx_check` (compiles every effect in the shaders
 folder and lists failures). The dev panel's Effects tab (Pause) loads, saves and
 reloads presets, switches techniques, and edits each effect's settings with sliders. `hook.postfx.shader_path` may list several folders separated by `;` (packs such as
 SweetFX and qUINT expect the shared `ReShade.fxh` headers from another pack's
