@@ -184,7 +184,10 @@ bool Platform::processEvents() {
                 if (!mouseEnabled) break;
                 inputState.mouseX = e.button.x;
                 inputState.mouseY = e.button.y;
-                if (e.button.button > 0 && e.button.button < 8) inputState.mouseButtons[e.button.button] = true;
+                if (e.button.button > 0 && e.button.button < 8) {
+                    inputState.mouseButtons[e.button.button] = true;
+                    inputState.physicalMouseButtons[e.button.button] = true;
+                }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (!mouseEnabled) break;
@@ -192,6 +195,7 @@ bool Platform::processEvents() {
                 inputState.mouseY = e.button.y;
                 if (e.button.button > 0 && e.button.button < 8) {
                     inputState.mouseButtons[e.button.button] = false;
+                    inputState.physicalMouseButtons[e.button.button] = false;
                     inputState.consumedMouse[e.button.button] = false;
                 }
                 break;

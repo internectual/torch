@@ -907,7 +907,7 @@ static fs::path resolvePreset(const std::string& dir, const std::string& nameOrP
     if (fs::exists(p) && fs::is_regular_file(p)) return p;
     fs::path inDir = fs::path(dir) / nameOrPath;
     if (fs::exists(inDir)) return inDir;
-    inDir += ".ini";
+    if (inDir.extension() != ".ini") inDir += ".ini";
     return inDir;
 }
 

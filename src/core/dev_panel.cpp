@@ -1403,7 +1403,7 @@ void DevPanel::update(Platform& plat) {
     }
     if (!shown) {
         in = n;
-        prevLeft = is.mouseButtons[1];
+        prevLeft = is.physicalMouseButtons[1];
         return;
     }
     const bool alt = is.keysDown[ScancodeLAlt] || is.keysDown[ScancodeRAlt];
@@ -1416,7 +1416,7 @@ void DevPanel::update(Platform& plat) {
     n.over = n.over || (n.my >= glH && n.my < winH && n.mx >= 0 && n.mx < winW);
     plat.setDevPanelPointerOver(n.over);
     n.ctrl = is.keysDown[ScancodeLCtrl] || is.keysDown[ScancodeRCtrl];
-    const bool left = is.mouseButtons[1];
+    const bool left = is.physicalMouseButtons[1];
     const bool edge = left && !prevLeft;
     prevLeft = left;
     n.pressed = edge && n.over;

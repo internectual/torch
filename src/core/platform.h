@@ -64,6 +64,9 @@ struct InputState {
     // keydown event after the capture dialog has already been popped.
     bool consumedSc[512]{};
     bool mouseButtons[8]{};
+    // The real button state, never cleared by the dev panel (which clears
+    // mouseButtons so the game doesn't see clicks meant for it).
+    bool physicalMouseButtons[8]{};
     bool consumedMouse[8]{};
     bool joystickButtons[JoystickInput::MaxButtons]{};
     bool consumedJoystickButtons[JoystickInput::MaxButtons]{};
