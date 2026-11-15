@@ -8872,6 +8872,13 @@ void Game::render(float dt) {
                             orbitCenter = {orbitCenter.x + moved.x, orbitCenter.y + moved.y, orbitCenter.z + moved.z};
                         }
                         center = &orbitCenter;
+                    } else if (const GhostEntry* target = demoParser ? demoParser->getGhostTracker().getGhost(demoOrbitGhost) : nullptr;
+                               target && ObserverParity::isPositionReady(target->hasPosition)) {
+                        // No drawn box yet: orbit the ghost's position rather than
+                        // dropping the pull-back and sitting on the target.
+                        const Vec3& tp = target->hasRendered ? target->renderPos : target->position;
+                        orbitCenter = Math::torquePointToYUp({tp.x, tp.y, tp.z + 1.0f});
+                        center = &orbitCenter;
                     }
                 } else if (demoCameraMode == T2Demo::CameraOrbitPoint) {
                     orbitCenter = Math::torquePointToYUp(demoOrbitPoint);
