@@ -32,6 +32,11 @@ public:
             {"ui.bar_flip", "Interface", "HUD bars honour flipVertical and flipHorizontal", HookOptionInfo::Bool, "1", 0, 0},
             {"render.datablock_rules", "Render modifiers", "Datablock modifier rules", HookOptionInfo::Text, "", 0, 0},
             {"render.object_rules", "Render modifiers", "Object modifier rules", HookOptionInfo::Text, "", 0, 0},
+            {"postfx.enabled", "Post-processing", "ReShade-compatible effects", HookOptionInfo::Bool, "1", 0, 0},
+            {"postfx.preset", "Post-processing", "Preset (name or path)", HookOptionInfo::Text, "", 0, 0},
+            {"postfx.shader_path", "Post-processing", "Shaders folder", HookOptionInfo::Text, "", 0, 0},
+            {"postfx.texture_path", "Post-processing", "Textures folder", HookOptionInfo::Text, "", 0, 0},
+            {"postfx.preset_path", "Post-processing", "Presets folder", HookOptionInfo::Text, "", 0, 0},
             {"render.sky_rotation_speed", "Render modifiers", "Sky rotation speed (radians/sec)", HookOptionInfo::Float,
              "0", -20.0f, 20.0f},
         };

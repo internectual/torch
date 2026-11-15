@@ -94,6 +94,9 @@ public:
     // swapped.
     void setRenderFront(bool front);
     bool renderFrontEnabled() const { return renderFront; }
+    // The OpenGL context version actually created (4.5, 4.3 or 3.3).
+    int glMajor = 0, glMinor = 0;
+    bool glAtLeast(int major, int minor) const { return glMajor > major || (glMajor == major && glMinor >= minor); }
     // videoSetGammaCorrection: brightness of the finished frame, applied just
     // before the swap. 1 leaves the image untouched.
     void setGamma(float g) { gamma = g; }

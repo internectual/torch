@@ -101,6 +101,31 @@ The current SDL/OpenGL platform layer requests the X11 video backend. macOS
 build and runtime support have not been verified; the Linux instructions are
 the maintained build path.
 
+## Post-processing (ReShade effects)
+
+Torch runs ReShade FX shaders and ReShade preset files itself. ReShade the
+program is Windows-only and cannot be loaded into a native OpenGL game, so
+this is a compatible runtime built on ReShade's own effect compiler
+(`third_party/reshadefx`, BSD-3). It needs an OpenGL 4.3 context; torch asks
+for 4.5, then 4.3, and runs without effects on 3.3.
+
+Put a checkout of the ReShade shader repositories under
+`<output>/reshade-shaders/` (`Shaders/`, `Textures/`, `Presets/`) and set the
+preset in `torch.cfg`:
+
+    hook.postfx.preset = MyPreset.ini
+
+Effects run after the 3D scene and before the HUD. Console commands:
+`postfx_preset [name]`, `postfx_reload`, `postfx_list`, `postfx_toggle <technique>`,
+`postfx_enable [0|1]`. The dev panel's Settings tab lists the loaded
+techniques and their uniforms. The folder options are `hook.postfx.shader_path`,
+`hook.postfx.texture_path` and `hook.postfx.preset_path`.
+
+Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API),
+sRGB sampling/writing (`SRGBTexture`, `SRGBWriteEnable`), stencil state, and
+compute shaders. Depth is re-encoded for ReShade's linearisation, which
+assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
+
 ## Game data and configuration
 
 Torch needs an existing Tribes 2 installation. Without an override it looks

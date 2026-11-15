@@ -1,4 +1,5 @@
 #include "core/hook_options.h"
+#include "postfx/postfx_runtime.h"
 #include "core/dev_panel.h"
 #include "core/config.h"
 #include "core/console.h"
@@ -520,6 +521,8 @@ void DevPanel::drawSessionTab(const Rect& area) {
 void DevPanel::applyHookOption(const std::string& key, const std::string& value) {
     auto& options = HookOptions::instance();
     if (!options.set(key, value)) return;
+    if (key == "postfx.enabled") PostFx::Runtime::instance().setEnabled(options.getBool(key));
+    if (key == "postfx.preset" && !options.get(key).empty()) PostFx::Runtime::instance().loadPreset(options.get(key));
     if (hooks.saveConfig) hooks.saveConfig("hook." + key, options.get(key));
 }
 
@@ -579,6 +582,48 @@ void DevPanel::drawSettingsTab(const Rect& area) {
             }
             y += h + pad * 2;
             start = end;
+        }
+    }
+    // Loaded ReShade effects: technique switches and uniform values.
+    {
+        auto& fx = PostFx::Runtime::instance();
+        const auto techniques = fx.techniques();
+        auto uniforms = fx.uniforms();
+        if (fx.available() && (!techniques.empty() || !uniforms.empty())) {
+            constexpr size_t kMaxUniformRows = 10;
+            if (uniforms.size() > kMaxUniformRows) uniforms.resize(kMaxUniformRows);
+            const float h = pad * 2 + rowH * (float)(1 + techniques.size() + uniforms.size());
+            group({area.x + pad, y, groupW, h}, "Post-processing effects");
+            float oy = y + pad;
+            if (button({area.x + pad * 2, oy, 120, rowH}, "Reload effects", true)) fx.reload();
+            oy += rowH;
+            for (const auto& t : techniques) {
+                bool on = t.enabled;
+                if (checkbox({area.x + pad * 2, oy, groupW - pad * 2, rowH}, (t.name + "  (" + t.effect + ")").c_str(), on))
+                    fx.setTechniqueEnabled(t.name, on);
+                oy += rowH;
+            }
+            for (const auto& u : uniforms) {
+                const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
+                if (u.isBool) {
+                    bool on = u.value[0] != 0.0f;
+                    if (checkbox(row, u.label.c_str(), on)) { float v = on ? 1.0f : 0.0f; fx.setUniform(u.effect, u.name, &v, 1); }
+                } else {
+                    const float range = u.maximum - u.minimum;
+                    const float step = u.isInt ? 1.0f : (u.step > 0.0f ? u.step : std::max(range / 50.0f, 0.001f));
+                    char label[128];
+                    snprintf(label, sizeof(label), "%s: %g", u.label.c_str(), u.value[0]);
+                    text(ui, label, row.x, row.y + (row.h - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
+                    const float bw = rowH + 6;
+                    float next[4] = {u.value[0], u.value[1], u.value[2], u.value[3]};
+                    bool changed = false;
+                    if (button({row.right() - bw * 2 - 4, oy, bw, rowH}, "-", true)) { next[0] = std::max(u.minimum, u.value[0] - step); changed = true; }
+                    if (button({row.right() - bw, oy, bw, rowH}, "+", true)) { next[0] = std::min(u.maximum, u.value[0] + step); changed = true; }
+                    if (changed) fx.setUniform(u.effect, u.name, next, u.components);
+                }
+                oy += rowH;
+            }
+            y += h + pad * 2;
         }
     }
     // Panel text size

@@ -75,8 +75,6 @@ bool Platform::init(const PlatformConfig& config) {
         return false;
     }
 
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
@@ -99,7 +97,15 @@ bool Platform::init(const PlatformConfig& config) {
     }
     SDL_RaiseWindow(impl->window);
 
-    impl->glContext = SDL_GL_CreateContext(impl->window);
+    // Post-processing effects need GL 4.3 (ReShade's GLSL output is #version 430).
+    // Ask for the newest core context first and fall back to the 3.3 baseline.
+    static const int kVersions[][2] = {{4, 5}, {4, 3}, {3, 3}};
+    for (const auto& v : kVersions) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, v[0]);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, v[1]);
+        impl->glContext = SDL_GL_CreateContext(impl->window);
+        if (impl->glContext) { glMajor = v[0]; glMinor = v[1]; break; }
+    }
     if (!impl->glContext) {
         fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(impl->window);

@@ -1,5 +1,6 @@
 #include "script/render_modifiers.h"
 #include "core/hook_options.h"
+#include "postfx/postfx_runtime.h"
 #include "core/engine.h"
 #include "script/mem_patch.h"
 #include "core/t2_version.h"
@@ -1047,6 +1048,23 @@ bool Engine::init(int argc, char* argv[]) {
     if (!ren->init(plat->nativeWindow())) { releaseLock(); return false; }
     ren->config().width = plat->drawableWidth();
     ren->config().height = plat->drawableHeight();
+    {
+        // ReShade-compatible post-processing (needs a GL 4.3 context).
+        auto& fx = PostFx::Runtime::instance();
+        if (fx.init(plat->glMajor, plat->glMinor)) {
+            auto& opts = HookOptions::instance();
+            const std::string base = outputDir + "/reshade-shaders";
+            auto pick = [&](const char* key, const std::string& fallback) {
+                const std::string v = opts.get(key);
+                return v.empty() ? fallback : v;
+            };
+            fx.setPaths(pick("postfx.shader_path", base + "/Shaders"), pick("postfx.texture_path", base + "/Textures"),
+                        pick("postfx.preset_path", base + "/Presets"));
+            fx.setEnabled(opts.getBool("postfx.enabled"));
+            const std::string preset = opts.get("postfx.preset");
+            if (!preset.empty()) fx.loadPreset(preset);
+        }
+    }
     plat->setResizeCallback([this](int w, int h) { ren->onResize(w, h); });
     plat->onDevPanelDraw = [this](int32_t w, int32_t h, int32_t pw, int32_t ph) {
         devPanel.draw(*ren, *plat, w, h, pw, ph);
@@ -1365,6 +1383,39 @@ bool Engine::init(int argc, char* argv[]) {
     scr->setControlObjectMutationProvider([](int, int) { return false; });
 
     // Register console commands
+    con->addCommand("postfx_preset", [](int32_t argc, const char* const* argv) {
+        auto& fx = PostFx::Runtime::instance();
+        if (!fx.available()) { Console::instance().printf(LogLevel::Warn, "postfx unavailable (needs OpenGL 4.3)"); return; }
+        if (argc < 2) { Console::instance().printf(LogLevel::Info, "preset: %s", fx.presetName().c_str()); return; }
+        if (fx.loadPreset(argv[1])) {
+            HookOptions::instance().set("postfx.preset", argv[1]);
+            if (!g_configPath.empty()) persistConfigValue(g_configPath, "hook.postfx.preset", argv[1]);
+        }
+    }, "postfx_preset [name] - load a ReShade preset (.ini) or show the current one");
+    con->addCommand("postfx_reload", [](int32_t, const char* const*) {
+        PostFx::Runtime::instance().reload();
+    }, "postfx_reload - recompile the loaded preset's effects");
+    con->addCommand("postfx_list", [](int32_t, const char* const*) {
+        auto& fx = PostFx::Runtime::instance();
+        for (const auto& p : fx.listPresets()) Console::instance().printf(LogLevel::Info, "preset  %s", p.c_str());
+        for (const auto& t : fx.techniques())
+            Console::instance().printf(LogLevel::Info, "%s  %s@%s", t.enabled ? "on " : "off", t.name.c_str(), t.effect.c_str());
+    }, "postfx_list - list presets and the loaded effects' techniques");
+    con->addCommand("postfx_toggle", [](int32_t argc, const char* const* argv) {
+        if (argc < 2) return;
+        auto& fx = PostFx::Runtime::instance();
+        bool on = true;
+        for (const auto& t : fx.techniques())
+            if (t.name == argv[1]) on = !t.enabled;
+        if (!fx.setTechniqueEnabled(argv[1], on))
+            Console::instance().printf(LogLevel::Warn, "no such technique: %s", argv[1]);
+    }, "postfx_toggle <technique> - turn a technique on or off");
+    con->addCommand("postfx_enable", [](int32_t argc, const char* const* argv) {
+        const bool on = argc < 2 || atoi(argv[1]) != 0;
+        PostFx::Runtime::instance().setEnabled(on);
+        HookOptions::instance().set("postfx.enabled", on ? "1" : "0");
+    }, "postfx_enable [0|1] - turn post-processing on or off");
+
     con->addCommand("setDetailScale", [](int32_t argc, const char* const* argv) {
         if (argc > 1) {
             float v = atof(argv[1]);
@@ -3238,6 +3289,7 @@ void Engine::run() {
                 g->update(dt);
                 double t1 = Timer::now();
                 g->render(dt);  // 3D render with own beginFrame/endFrame
+                PostFx::Runtime::instance().render(plat->drawableWidth(), plat->drawableHeight(), dt);
                 if (FrameTelemetry::get().enabled()) {
                     auto& telemetry = FrameTelemetry::get();
                     telemetry.stage(FrameTelemetry::Update, (t1 - t0) * 1000.0);

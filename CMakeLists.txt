@@ -38,6 +38,7 @@ find_library(GSM_LIBRARY NAMES gsm REQUIRED)
 function(torch_link_engine_dependencies target)
     target_link_libraries(${target} PRIVATE
         torch_won
+        torch_reshadefx
         OpenGL::GL
         ZLIB::ZLIB
         PkgConfig::SDL3
@@ -171,6 +172,7 @@ set(TORCH_ENGINE_SOURCES
     src/script/dso_reader.cpp
     src/script/script_engine.cpp
     src/script/render_modifiers.cpp
+    src/postfx/postfx_runtime.cpp
     src/script/mem_patch.cpp
     src/sim/sim_natives.cpp
     src/sim/net_string_table.cpp
@@ -735,3 +737,24 @@ torch_add_won_test(torch_mem_patch_test torch_mem_patch
     tests/mem_patch_test.cpp src/script/mem_patch.cpp)
 target_include_directories(torch_mem_patch_test PRIVATE src)
 endif()
+
+# ReShade FX effect compiler (vendored, GLSL back end only) and its test.
+add_library(torch_reshadefx STATIC
+    third_party/reshadefx/effect_lexer.cpp
+    third_party/reshadefx/effect_preprocessor.cpp
+    third_party/reshadefx/effect_expression.cpp
+    third_party/reshadefx/effect_parser_exp.cpp
+    third_party/reshadefx/effect_parser_stmt.cpp
+    third_party/reshadefx/effect_symbol_table.cpp
+    third_party/reshadefx/effect_codegen_glsl.cpp)
+target_include_directories(torch_reshadefx PUBLIC third_party/reshadefx)
+target_compile_options(torch_reshadefx PRIVATE -w)
+
+add_executable(torch_reshadefx_test tests/reshadefx_test.cpp)
+target_link_libraries(torch_reshadefx_test PRIVATE torch_reshadefx)
+target_compile_definitions(torch_reshadefx_test PRIVATE
+    POSTFX_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/postfx")
+target_compile_options(torch_reshadefx_test PRIVATE -UNDEBUG)
+add_test(NAME torch_reshadefx COMMAND torch_reshadefx_test)
+
+torch_add_unit_test(torch_postfx_preset_test torch_postfx_preset tests/postfx_preset_test.cpp)
