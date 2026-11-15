@@ -128,8 +128,11 @@ sRGB sampling and writing (`SRGBTexture`, `SRGBWriteEnable`) work on RGBA8
 targets, which SMAA needs. Old effect files that use `tex2Doffset`,
 `tex2Dlodoffset` and `tex2Dgather` are mapped to the current intrinsics.
 
-Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API),
-stencil state (SMAA only uses it as an optimisation), and compute shaders. Depth is re-encoded for ReShade's linearisation, which
+Stencil state (`StencilEnable` and friends) uses one stencil buffer shared by
+all effects, as in ReShade.
+
+Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API)
+and compute shaders. Depth is re-encoded for ReShade's linearisation, which
 assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
 
 ## Game data and configuration

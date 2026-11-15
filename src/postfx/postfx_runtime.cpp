@@ -96,6 +96,36 @@ GLenum blendOp(reshadefx::blend_op o) {
     return GL_FUNC_ADD;
 }
 
+GLenum stencilFunc(reshadefx::stencil_func f) {
+    using S = reshadefx::stencil_func;
+    switch (f) {
+        case S::never: return GL_NEVER;
+        case S::less: return GL_LESS;
+        case S::equal: return GL_EQUAL;
+        case S::less_equal: return GL_LEQUAL;
+        case S::greater: return GL_GREATER;
+        case S::not_equal: return GL_NOTEQUAL;
+        case S::greater_equal: return GL_GEQUAL;
+        case S::always: return GL_ALWAYS;
+    }
+    return GL_ALWAYS;
+}
+
+GLenum stencilOp(reshadefx::stencil_op o) {
+    using S = reshadefx::stencil_op;
+    switch (o) {
+        case S::zero: return GL_ZERO;
+        case S::keep: return GL_KEEP;
+        case S::replace: return GL_REPLACE;
+        case S::increment_saturate: return GL_INCR;
+        case S::decrement_saturate: return GL_DECR;
+        case S::invert: return GL_INVERT;
+        case S::increment: return GL_INCR_WRAP;
+        case S::decrement: return GL_DECR_WRAP;
+    }
+    return GL_KEEP;
+}
+
 GLenum topology(reshadefx::primitive_topology t) {
     using T = reshadefx::primitive_topology;
     switch (t) {
@@ -179,6 +209,9 @@ struct PassRes {
     const reshadefx::pass* info = nullptr;
     std::vector<TexRes*> targets;  // empty: the default (back buffer) target
     std::vector<GLuint> samplers;  // per sampler binding
+    // A default-target pass that may leave pixels untouched (discard, blending,
+    // write mask, stencil) needs the previous image copied into its target first.
+    bool preserve = false;
 };
 
 struct TechRes {
@@ -231,6 +264,8 @@ struct Runtime::Impl {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     float frameSeconds = 0;
     bool glFailed = false;
+    GLuint stencilRb = 0;       // shared effect stencil, back buffer sized
+    bool stencilCleared = false;
     std::map<GLuint, GLuint> srgbViews;  // texture -> sRGB view of it
 
     // ---- GL resources -------------------------------------------------
@@ -284,6 +319,11 @@ struct Runtime::Impl {
         glBindFramebuffer(GL_FRAMEBUFFER, depthFbo2);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, depthTex.tex, 0);
         depthTex.width = w; depthTex.height = h; depthTex.depth = true;
+        if (stencilRb) glDeleteRenderbuffers(1, &stencilRb);
+        glGenRenderbuffers(1, &stencilRb);
+        glBindRenderbuffer(GL_RENDERBUFFER, stencilRb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, w, h);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
         width = w; height = h;
     }
 
@@ -517,6 +557,8 @@ struct Runtime::Impl {
                     error = file + ": cannot assemble pass '" + pass.name + "' of '" + tech.name + "'";
                     return false;
                 }
+                pr.preserve = pass.stencil_enable || pass.blend_enable[0] || pass.render_target_write_mask[0] != 0xF ||
+                              psCode.find("discard") != std::string::npos;
                 pr.program = compileProgram(vsCode, psCode, err);
                 if (!pr.program) { error = file + ": technique '" + tech.name + "': " + err; return false; }
                 for (const auto& name : pass.render_target_names) {
@@ -631,9 +673,26 @@ struct Runtime::Impl {
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
-        glDisable(GL_STENCIL_TEST);
         glColorMask(info.render_target_write_mask[0] & 1, info.render_target_write_mask[0] & 2,
                     info.render_target_write_mask[0] & 4, info.render_target_write_mask[0] & 8);
+        // Stencil: one buffer shared by every effect, only for passes that cover
+        // the whole back buffer; the first pass to use it each frame clears it.
+        if (info.stencil_enable && vw == width && vh == height) {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, stencilRb);
+            glEnable(GL_STENCIL_TEST);
+            if (!stencilCleared) {
+                glStencilMask(0xFF);
+                glClearStencil(0);
+                glClear(GL_STENCIL_BUFFER_BIT);
+                stencilCleared = true;
+            }
+            glStencilFunc(stencilFunc(info.stencil_comparison_func), info.stencil_reference_value, info.stencil_read_mask);
+            glStencilOp(stencilOp(info.stencil_fail_op), stencilOp(info.stencil_depth_fail_op), stencilOp(info.stencil_pass_op));
+            glStencilMask(info.stencil_write_mask);
+        } else {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+            glDisable(GL_STENCIL_TEST);
+        }
         if (info.clear_render_targets) {
             glClearColor(0, 0, 0, 0);
             glClear(GL_COLOR_BUFFER_BIT);
@@ -695,10 +754,16 @@ struct Runtime::Impl {
                         chain.emplace_back(effect.get(), &t);
         if (chain.empty()) return;
 
+        stencilCleared = false;
         captureScene(sceneFbo, w, h);
         for (auto& [effect, tech] : chain) {
             for (auto& pass : tech->passes) {
                 const int target = 1 - current;
+                if (pass.targets.empty() && pass.preserve) {
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[current]);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[target]);
+                    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                }
                 bindPass(*effect, pass, w, h, target);
                 glDrawArrays(topology(pass.info->topology), 0, (GLsizei)pass.info->num_vertices);
                 if (pass.targets.empty()) current = target;
@@ -711,6 +776,7 @@ struct Runtime::Impl {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_BLEND);
         glDisable(GL_FRAMEBUFFER_SRGB);
+        glDisable(GL_STENCIL_TEST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[current]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sceneFbo);
         glBlitFramebuffer(0, h, w, 0, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -825,6 +891,11 @@ void Runtime::render(int width, int height, float frameSeconds) {
     const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
                     cull = glIsEnabled(GL_CULL_FACE), scissor = glIsEnabled(GL_SCISSOR_TEST),
                     stencil = glIsEnabled(GL_STENCIL_TEST), framebufferSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+    GLint stFunc, stRef, stMask, stWrite, stFail, stZFail, stZPass;
+    glGetIntegerv(GL_STENCIL_FUNC, &stFunc); glGetIntegerv(GL_STENCIL_REF, &stRef);
+    glGetIntegerv(GL_STENCIL_VALUE_MASK, &stMask); glGetIntegerv(GL_STENCIL_WRITEMASK, &stWrite);
+    glGetIntegerv(GL_STENCIL_FAIL, &stFail); glGetIntegerv(GL_STENCIL_PASS_DEPTH_FAIL, &stZFail);
+    glGetIntegerv(GL_STENCIL_PASS_DEPTH_PASS, &stZPass);
     GLint prevBlendSrcRGB, prevBlendDstRGB, prevBlendSrcA, prevBlendDstA, prevEqRGB, prevEqA;
     glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrcRGB);
     glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDstRGB);
@@ -858,6 +929,7 @@ void Runtime::render(int width, int height, float frameSeconds) {
     (depth ? glEnable : glDisable)(GL_DEPTH_TEST);
     (cull ? glEnable : glDisable)(GL_CULL_FACE);
     (scissor ? glEnable : glDisable)(GL_SCISSOR_TEST);
+    glStencilFunc(stFunc, stRef, stMask); glStencilMask(stWrite); glStencilOp(stFail, stZFail, stZPass);
     (stencil ? glEnable : glDisable)(GL_STENCIL_TEST);
     (framebufferSrgb ? glEnable : glDisable)(GL_FRAMEBUFFER_SRGB);
 }
