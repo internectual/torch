@@ -36,6 +36,29 @@ int main() {
     const std::string glsl = codegen->finalize_code();
     assert(glsl.find("#version") != std::string::npos);
     if (getenv("DUMP_GLSL")) std::puts(glsl.c_str());
+    // Compute effect: a compute pass with a storage binding and a graphics pass.
+    {
+        reshadefx::preprocessor cpp;
+        cpp.add_macro_definition("BUFFER_WIDTH", "1920");
+        cpp.add_macro_definition("BUFFER_HEIGHT", "1080");
+        cpp.add_include_path(POSTFX_FIXTURE_DIR);
+        assert(cpp.append_file(std::string(POSTFX_FIXTURE_DIR) + "/ComputeTest.fx"));
+        std::unique_ptr<reshadefx::codegen> cg(reshadefx::create_codegen_glsl(false, false, false, false, true));
+        reshadefx::parser cparser;
+        const bool ok = cparser.parse(cpp.output(), cg.get());
+        if (!ok) std::fprintf(stderr, "compute parse: %s\n", cparser.errors().c_str());
+        assert(ok);
+        const auto& m = cg->module();
+        assert(m.techniques.size() == 1 && m.techniques[0].passes.size() == 2);
+        const auto& pass = m.techniques[0].passes[0];
+        assert(!pass.cs_entry_point.empty());
+        assert(pass.viewport_width == 240 && pass.viewport_height == 135);
+        assert(!pass.storage_bindings.empty() && m.storages.size() == 1);
+        std::string cs, e1, e2, e3;
+        assert(cg->assemble_code_for_entry_point(pass.cs_entry_point, cs, e1, e2));
+        if (getenv("DUMP_GLSL")) std::puts(cs.c_str());
+        assert(cs.find("local_size_x") != std::string::npos);
+    }
     std::printf("reshadefx OK: %zu bytes of GLSL, %zu uniforms\n", glsl.size(), module.uniforms.size());
     return 0;
 }

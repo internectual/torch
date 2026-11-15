@@ -131,8 +131,10 @@ targets, which SMAA needs. Old effect files that use `tex2Doffset`,
 Stencil state (`StencilEnable` and friends) uses one stencil buffer shared by
 all effects, as in ReShade.
 
-Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API)
-and compute shaders. Depth is re-encoded for ReShade's linearisation, which
+Compute shader passes (`ComputeShader`, `DispatchSizeX/Y/Z`, `storage` textures,
+`groupshared`, `barrier()`) run as GL compute programs.
+
+Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API). Depth is re-encoded for ReShade's linearisation, which
 assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
 
 ## Game data and configuration

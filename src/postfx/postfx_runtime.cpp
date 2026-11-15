@@ -178,6 +178,35 @@ GLuint compileProgram(const std::string& vs, const std::string& fs, std::string&
     return program;
 }
 
+GLuint compileComputeProgram(const std::string& src, std::string& error) {
+    GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
+    const char* text = src.c_str();
+    glShaderSource(sh, 1, &text, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char buf[2048];
+        glGetShaderInfoLog(sh, sizeof(buf), nullptr, buf);
+        error += buf;
+        glDeleteShader(sh);
+        return 0;
+    }
+    GLuint program = glCreateProgram();
+    glAttachShader(program, sh);
+    glLinkProgram(program);
+    glDeleteShader(sh);
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char buf[2048];
+        glGetProgramInfoLog(program, sizeof(buf), nullptr, buf);
+        error += buf;
+        glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
 const reshadefx::annotation* findAnnotation(const std::vector<reshadefx::annotation>& list, const char* name) {
     for (const auto& a : list)
         if (a.name == name) return &a;
@@ -202,6 +231,7 @@ struct TexRes {
     int width = 0, height = 0, levels = 1;
     bool backBuffer = false, depth = false;
     bool rgba8 = false;  // an sRGB view can be made of it
+    GLenum internalFormat = GL_RGBA8;
 };
 
 struct PassRes {
@@ -396,6 +426,7 @@ struct Runtime::Impl {
             glGenTextures(1, &res->tex);
             glBindTexture(GL_TEXTURE_2D, res->tex);
             res->rgba8 = fmt.internal == GL_RGBA8;
+            res->internalFormat = fmt.internal;
             glTexStorage2D(GL_TEXTURE_2D, res->levels, fmt.internal, res->width, res->height);
             if (!pixels.empty()) {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, res->width, res->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
@@ -552,6 +583,17 @@ struct Runtime::Impl {
                 PassRes pr;
                 pr.info = &pass;
                 std::string vsCode, psCode, err;
+                if (!pass.cs_entry_point.empty()) {
+                    std::string csCode;
+                    if (!effect.codegen->assemble_code_for_entry_point(pass.cs_entry_point, csCode, err, err)) {
+                        error = file + ": cannot assemble compute pass '" + pass.name + "' of '" + tech.name + "'";
+                        return false;
+                    }
+                    pr.program = compileComputeProgram(csCode, err);
+                    if (!pr.program) { error = file + ": technique '" + tech.name + "': " + err; return false; }
+                    tr.passes.push_back(std::move(pr));
+                    continue;
+                }
                 if (!effect.codegen->assemble_code_for_entry_point(pass.vs_entry_point, vsCode, err, err) ||
                     !effect.codegen->assemble_code_for_entry_point(pass.ps_entry_point, psCode, err, err)) {
                     error = file + ": cannot assemble pass '" + pass.name + "' of '" + tech.name + "'";
@@ -705,8 +747,13 @@ struct Runtime::Impl {
         } else {
             glDisable(GL_BLEND);
         }
-        // Samplers and textures.
-        const int source = 1 - defaultTarget;  // the buffer that holds the latest image
+        bindSamplers(effect, info, 1 - defaultTarget);
+        glUseProgram(pass.program);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 0, effect.ubo);
+    }
+
+    // Samplers and textures; `source` is the buffer holding the latest image.
+    void bindSamplers(Effect& effect, const reshadefx::pass& info, int source) {
         for (size_t i = 0; i < info.sampler_bindings.size(); ++i) {
             const auto& binding = info.sampler_bindings[i];
             const reshadefx::sampler& s = effect.module.samplers[binding.index];
@@ -722,8 +769,34 @@ struct Runtime::Impl {
             glBindTexture(GL_TEXTURE_2D, tex);
             glBindSampler(binding.entry_point_binding, effect.samplerObjects[binding.index]);
         }
+    }
+
+    // Compute pass: storage images, then dispatch the given group counts.
+    void runCompute(Effect& effect, PassRes& pass, int source) {
+        const reshadefx::pass& info = *pass.info;
+        bindSamplers(effect, info, source);
         glUseProgram(pass.program);
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, effect.ubo);
+        std::vector<TexRes*> written;
+        for (const auto& binding : info.storage_bindings) {
+            const reshadefx::storage& st = effect.module.storages[binding.index];
+            for (const auto& t : effect.module.textures) {
+                if (t.unique_name != st.texture_name) continue;
+                TexRes* r = textureFor(t, effect);
+                glBindImageTexture(binding.entry_point_binding, r->tex, st.level, GL_FALSE, 0, GL_READ_WRITE,
+                                   r->internalFormat);
+                written.push_back(r);
+                break;
+            }
+        }
+        glDispatchCompute(info.viewport_width, std::max<uint32_t>(info.viewport_height, 1),
+                          std::max<uint32_t>(info.viewport_dispatch_z, 1));
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+                        GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+        for (const auto& binding : info.storage_bindings) glBindImageTexture(binding.entry_point_binding, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+        if (info.generate_mipmaps)
+            for (TexRes* r : written)
+                if (r->levels > 1) { glBindTexture(GL_TEXTURE_2D, r->tex); glGenerateMipmap(GL_TEXTURE_2D); }
     }
 
     void run(GLuint sceneFbo, int w, int h, float mx, float my, bool mouseDown) {
@@ -759,6 +832,10 @@ struct Runtime::Impl {
         for (auto& [effect, tech] : chain) {
             for (auto& pass : tech->passes) {
                 const int target = 1 - current;
+                if (!pass.info->cs_entry_point.empty()) {
+                    runCompute(*effect, pass, current);  // compute passes never write the back buffer
+                    continue;
+                }
                 if (pass.targets.empty() && pass.preserve) {
                     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[current]);
                     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[target]);
