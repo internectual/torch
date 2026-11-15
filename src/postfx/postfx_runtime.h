@@ -65,6 +65,12 @@ public:
     // enabled). Returns {file, error}; an empty error means it compiled.
     std::vector<std::pair<std::string, std::string>> checkAll();
     std::vector<std::string> listPresets() const;
+    // Every .fx under the shaders folders and whether it is loaded. Rescanned
+    // at most every couple of seconds.
+    std::vector<std::pair<std::string, bool>> availableEffects();
+    // Compile an effect that the preset does not list (its techniques start
+    // off). Takes effect on the next frame.
+    void addEffect(const std::string& file);
     std::string presetName() const;       // path of the loaded preset, or empty
     std::string presetDirectory() const;  // where presets are listed from
     bool hasPreset() const { return !presetName().empty(); }

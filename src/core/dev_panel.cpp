@@ -689,6 +689,24 @@ void DevPanel::drawEffectsTab(const Rect& area) {
         }
         y += pad * 2 + rowH * rows + pad;
     }
+    // Effect files in the shaders folder that can be added to the chain.
+    {
+        const auto available = fx.availableEffects();
+        if (!available.empty()) {
+            group({gx, y, gw, pad * 2 + rowH * (float)available.size()}, "Effect files");
+            float ry = y + pad;
+            for (const auto& [file, loaded] : available) {
+                const float btnW = 60;
+                text(ui, fit(ui, file, gw - pad * 2 - btnW - 8), gx + pad, ry + (rowH - ui->charHeight) * 0.5f,
+                     loaded ? kText.r : kDim.r, loaded ? kText.g : kDim.g, loaded ? kText.b : kDim.b);
+                if (button({gx + gw - pad - btnW, ry, btnW, rowH - 2}, loaded ? "Loaded" : "Add", !loaded))
+                    fx.addEffect(file);
+                ry += rowH;
+            }
+            y += pad * 2 + rowH * (float)available.size() + pad;
+        }
+    }
+
     scrollBar({area.x, area.y, area.w, area.h}, y - top + pad, area.h, effectsScroll, "fx-scroll");
 }
 

@@ -294,6 +294,10 @@ struct Runtime::Impl {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     float frameSeconds = 0;
     bool glFailed = false;
+    std::vector<std::string> addedFiles;    // effects added by hand, kept across rebuilds
+    std::vector<std::string> pendingAdds;   // compiled on the next frame
+    std::vector<std::string> scanned;       // cached shader scan
+    std::chrono::steady_clock::time_point scanTime{};
     GLuint stencilRb = 0;       // shared effect stencil, back buffer sized
     bool stencilCleared = false;
     std::map<GLuint, GLuint> srgbViews;  // texture -> sRGB view of it
@@ -640,6 +644,8 @@ struct Runtime::Impl {
             const std::string file = tag.substr(at + 1);
             if (std::find(files.begin(), files.end(), file) == files.end()) files.push_back(file);
         }
+        for (const auto& file : addedFiles)
+            if (std::find(files.begin(), files.end(), file) == files.end()) files.push_back(file);
         for (const auto& file : files) {
             auto effect = std::make_unique<Effect>();
             effect->file = file;
@@ -921,6 +927,8 @@ bool Runtime::loadPreset(const std::string& nameOrPath) {
     }
     impl_->preset = Preset::parse(readFile(path));
     impl_->presetPath = path.string();
+    impl_->addedFiles.clear();
+    impl_->pendingAdds.clear();
     impl_->width = 0;  // force a rebuild with the current size on the next frame
     impl_->clearEffects();
     return true;
@@ -940,6 +948,8 @@ bool Runtime::savePreset(const std::string& nameOrPath) {
 void Runtime::unload() {
     if (!available_) return;
     impl_->clearEffects();
+    impl_->addedFiles.clear();
+    impl_->pendingAdds.clear();
     impl_->preset = Preset();
     impl_->presetPath.clear();
 }
@@ -952,7 +962,7 @@ void Runtime::render(int width, int height, float frameSeconds) {
     if (skipNext_) { skipNext_ = false; return; }
     if (!available_ || !enabled_ || width <= 0 || height <= 0) return;
     Impl& d = *impl_;
-    if (d.preset.techniques().empty()) return;
+    if (d.preset.techniques().empty() && d.addedFiles.empty() && d.pendingAdds.empty()) return;
 
     // Save the GL state the engine relies on.
     GLint prevProgram = 0, prevVao = 0, prevActive = 0, prevDraw = 0, prevRead = 0, viewport[4];
@@ -987,8 +997,26 @@ void Runtime::render(int width, int height, float frameSeconds) {
     d.ensureTargets(width, height);
     if (resized || d.effects.empty()) {
         d.buildEffects();
-        if (d.effects.empty()) d.preset = Preset();  // nothing usable: stop retrying every frame
+        if (d.effects.empty() && d.addedFiles.empty()) d.preset = Preset();  // nothing usable: stop retrying every frame
     }
+    // Effects added from the panel: compile now, inside the saved GL state.
+    for (const auto& file : d.pendingAdds) {
+        if (std::find(d.addedFiles.begin(), d.addedFiles.end(), file) == d.addedFiles.end())
+            d.addedFiles.push_back(file);
+        const bool loaded = std::any_of(d.effects.begin(), d.effects.end(),
+                                        [&](const auto& e) { return e->file == file; });
+        if (loaded) continue;
+        auto effect = std::make_unique<Effect>();
+        effect->file = file;
+        d.error.clear();
+        if (d.loadEffect(file, *effect)) {
+            d.effects.push_back(std::move(effect));
+        } else {
+            log(LogLevel::Warn, d.error);
+            if (effect->ubo) glDeleteBuffers(1, &effect->ubo);
+        }
+    }
+    d.pendingAdds.clear();
     glBindVertexArray(d.vao);
     d.run((GLuint)prevDraw, width, height, mouseX_, mouseY_, mouseDown_);
     ++d.frameCount;
@@ -1115,6 +1143,33 @@ std::vector<std::pair<std::string, std::string>> Runtime::checkAll() {
     d.preset = savedPreset;
     d.error.clear();
     return results;
+}
+
+std::vector<std::pair<std::string, bool>> Runtime::availableEffects() {
+    Impl& d = *impl_;
+    const auto now = std::chrono::steady_clock::now();
+    if (d.scanned.empty() || now - d.scanTime > std::chrono::seconds(2)) {
+        d.scanned.clear();
+        std::error_code ec;
+        for (const auto& dir : d.shaderDirs)
+            for (const auto& entry : fs::recursive_directory_iterator(dir, ec))
+                if (entry.is_regular_file() && entry.path().extension() == ".fx")
+                    d.scanned.push_back(fs::relative(entry.path(), dir, ec).string());
+        std::sort(d.scanned.begin(), d.scanned.end());
+        d.scanned.erase(std::unique(d.scanned.begin(), d.scanned.end()), d.scanned.end());
+        d.scanTime = now;
+    }
+    std::vector<std::pair<std::string, bool>> out;
+    for (const auto& file : d.scanned) {
+        const bool loaded = std::any_of(d.effects.begin(), d.effects.end(), [&](const auto& e) { return e->file == file; }) ||
+                            std::find(d.pendingAdds.begin(), d.pendingAdds.end(), file) != d.pendingAdds.end();
+        out.emplace_back(file, loaded);
+    }
+    return out;
+}
+
+void Runtime::addEffect(const std::string& file) {
+    if (available_) impl_->pendingAdds.push_back(file);
 }
 
 std::vector<std::string> Runtime::listPresets() const {
