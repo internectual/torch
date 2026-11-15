@@ -171,6 +171,7 @@ struct TexRes {
     GLuint tex = 0;
     int width = 0, height = 0, levels = 1;
     bool backBuffer = false, depth = false;
+    bool rgba8 = false;  // an sRGB view can be made of it
 };
 
 struct PassRes {
@@ -230,6 +231,7 @@ struct Runtime::Impl {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     float frameSeconds = 0;
     bool glFailed = false;
+    std::map<GLuint, GLuint> srgbViews;  // texture -> sRGB view of it
 
     // ---- GL resources -------------------------------------------------
     void freeTexture(TexRes& t) {
@@ -237,8 +239,26 @@ struct Runtime::Impl {
         t.tex = 0;
     }
 
+    // An sRGB view of an RGBA8 texture: sampling decodes to linear and, when
+    // attached as a render target with GL_FRAMEBUFFER_SRGB, writing encodes.
+    GLuint srgbView(GLuint tex, int levels) {
+        auto found = srgbViews.find(tex);
+        if (found != srgbViews.end()) return found->second;
+        GLuint view = 0;
+        glGenTextures(1, &view);
+        glTextureView(view, GL_TEXTURE_2D, tex, GL_SRGB8_ALPHA8, 0, std::max(levels, 1), 0, 1);
+        srgbViews[tex] = view;
+        return view;
+    }
+
+    void freeSrgbViews() {
+        for (auto& [tex, view] : srgbViews) glDeleteTextures(1, &view);
+        srgbViews.clear();
+    }
+
     void ensureTargets(int w, int h) {
         if (w == width && h == height && color[0]) return;
+        freeSrgbViews();
         for (int i = 0; i < 2; ++i) {
             if (color[i]) glDeleteTextures(1, &color[i]);
             if (fbo[i]) glDeleteFramebuffers(1, &fbo[i]);
@@ -312,6 +332,7 @@ struct Runtime::Impl {
         auto res = std::make_unique<TexRes>();
         if (t.semantic == "COLOR") {
             res->backBuffer = true;
+            res->rgba8 = true;
         } else if (t.semantic == "DEPTH") {
             res->depth = true;
         } else {
@@ -334,6 +355,7 @@ struct Runtime::Impl {
             res->levels = std::max<int>(1, t.levels);
             glGenTextures(1, &res->tex);
             glBindTexture(GL_TEXTURE_2D, res->tex);
+            res->rgba8 = fmt.internal == GL_RGBA8;
             glTexStorage2D(GL_TEXTURE_2D, res->levels, fmt.internal, res->width, res->height);
             if (!pixels.empty()) {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, res->width, res->height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
@@ -440,6 +462,16 @@ struct Runtime::Impl {
         for (const auto& [name, value] : preset.definitions())
             pp.add_macro_definition(name, value.empty() ? "1" : value);
         for (const auto& dir : shaderDirs) pp.add_include_path(dir);
+        // Older effects (SweetFX, SMAA, FXAA, CAS) use texture intrinsics that
+        // the current compiler spells differently; map the old names across.
+        pp.append_string(
+            "#define tex2Doffset(s, c, o) tex2D(s, c, o)\n"
+            "#define tex2Dlodoffset(s, c, o) tex2Dlod(s, c, o)\n"
+            "#define tex2Dgather(s, c, comp) ((comp) == 0 ? tex2DgatherR(s, c) : (comp) == 1 ? tex2DgatherG(s, c) : "
+            "(comp) == 2 ? tex2DgatherB(s, c) : tex2DgatherA(s, c))\n"
+            "#define tex2Dgatheroffset(s, c, o, comp) ((comp) == 0 ? tex2DgatherR(s, c, o) : (comp) == 1 ? "
+            "tex2DgatherG(s, c, o) : (comp) == 2 ? tex2DgatherB(s, c, o) : tex2DgatherA(s, c, o))\n"
+            "#line 1\n");
         if (!pp.append_file(path)) { error = file + ": " + pp.errors(); return false; }
 
         effect.codegen.reset(reshadefx::create_codegen_glsl(false, false, false, false, true));
@@ -509,6 +541,7 @@ struct Runtime::Impl {
             if (e->ubo) glDeleteBuffers(1, &e->ubo);
         }
         effects.clear();
+        freeSrgbViews();
         for (auto& [name, t] : textures) freeTexture(*t);
         textures.clear();
     }
@@ -572,8 +605,10 @@ struct Runtime::Impl {
         // Render targets.
         glBindFramebuffer(GL_FRAMEBUFFER, passFbo);
         int vw = w, vh = h;
+        const bool srgbWrite = info.srgb_write_enable;
         if (pass.targets.empty()) {
-            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color[defaultTarget], 0);
+            const GLuint attach = srgbWrite ? srgbView(color[defaultTarget], 1) : color[defaultTarget];
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, attach, 0);
             for (int i = 1; i < 8; ++i) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0);
             const GLenum one = GL_COLOR_ATTACHMENT0;
             glDrawBuffers(1, &one);
@@ -581,8 +616,9 @@ struct Runtime::Impl {
             GLenum bufs[8];
             for (int i = 0; i < 8; ++i) {
                 const bool used = i < (int)pass.targets.size();
-                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
-                                       used ? pass.targets[i]->tex : 0, 0);
+                GLuint attach = used ? pass.targets[i]->tex : 0;
+                if (used && srgbWrite && pass.targets[i]->rgba8) attach = srgbView(attach, pass.targets[i]->levels);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, attach, 0);
                 bufs[i] = GL_COLOR_ATTACHMENT0 + i;
             }
             glDrawBuffers((GLsizei)pass.targets.size(), bufs);
@@ -591,6 +627,7 @@ struct Runtime::Impl {
         if (info.viewport_width) vw = (int)info.viewport_width;
         if (info.viewport_height) vh = (int)info.viewport_height;
         glViewport(0, 0, vw, vh);
+        if (srgbWrite) glEnable(GL_FRAMEBUFFER_SRGB); else glDisable(GL_FRAMEBUFFER_SRGB);
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -619,6 +656,7 @@ struct Runtime::Impl {
                 if (t.unique_name != s.texture_name) continue;
                 TexRes* r = textureFor(t, effect);
                 tex = r->backBuffer ? color[source] : r->depth ? depthTex.tex : r->tex;
+                if (s.srgb && r->rgba8 && tex) tex = srgbView(tex, r->backBuffer ? 1 : r->levels);
                 break;
             }
             glActiveTexture(GL_TEXTURE0 + binding.entry_point_binding);
@@ -672,6 +710,7 @@ struct Runtime::Impl {
         // Back to the scene framebuffer, flipped to its native orientation.
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_BLEND);
+        glDisable(GL_FRAMEBUFFER_SRGB);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[current]);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sceneFbo);
         glBlitFramebuffer(0, h, w, 0, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -785,7 +824,7 @@ void Runtime::render(int width, int height, float frameSeconds) {
     for (int i = 0; i < 16; ++i) { glActiveTexture(GL_TEXTURE0 + i); glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex[i]); }
     const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
                     cull = glIsEnabled(GL_CULL_FACE), scissor = glIsEnabled(GL_SCISSOR_TEST),
-                    stencil = glIsEnabled(GL_STENCIL_TEST);
+                    stencil = glIsEnabled(GL_STENCIL_TEST), framebufferSrgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
     GLint prevBlendSrcRGB, prevBlendDstRGB, prevBlendSrcA, prevBlendDstA, prevEqRGB, prevEqA;
     glGetIntegerv(GL_BLEND_SRC_RGB, &prevBlendSrcRGB);
     glGetIntegerv(GL_BLEND_DST_RGB, &prevBlendDstRGB);
@@ -820,6 +859,7 @@ void Runtime::render(int width, int height, float frameSeconds) {
     (cull ? glEnable : glDisable)(GL_CULL_FACE);
     (scissor ? glEnable : glDisable)(GL_SCISSOR_TEST);
     (stencil ? glEnable : glDisable)(GL_STENCIL_TEST);
+    (framebufferSrgb ? glEnable : glDisable)(GL_FRAMEBUFFER_SRGB);
 }
 
 std::vector<TechniqueInfo> Runtime::techniques() const {

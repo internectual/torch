@@ -124,9 +124,12 @@ SweetFX and qUINT expect the shared `ReShade.fxh` headers from another pack's
 folder). The folder options are `hook.postfx.shader_path`,
 `hook.postfx.texture_path` and `hook.postfx.preset_path`.
 
+sRGB sampling and writing (`SRGBTexture`, `SRGBWriteEnable`) work on RGBA8
+targets, which SMAA needs. Old effect files that use `tex2Doffset`,
+`tex2Dlodoffset` and `tex2Dgather` are mapped to the current intrinsics.
+
 Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API),
-sRGB sampling/writing (`SRGBTexture`, `SRGBWriteEnable`), stencil state, and
-compute shaders. Depth is re-encoded for ReShade's linearisation, which
+stencil state (SMAA only uses it as an optimisation), and compute shaders. Depth is re-encoded for ReShade's linearisation, which
 assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
 
 ## Game data and configuration
