@@ -117,8 +117,11 @@ preset in `torch.cfg`:
 
 Effects run after the 3D scene and before the HUD. Console commands:
 `postfx_preset [name]`, `postfx_reload`, `postfx_list`, `postfx_toggle <technique>`,
-`postfx_enable [0|1]`. The dev panel's Settings tab lists the loaded
-techniques and their uniforms. The folder options are `hook.postfx.shader_path`,
+`postfx_enable [0|1]`, and `postfx_check` (compiles every effect in the shaders
+folder and lists failures). The dev panel's Settings tab lists the loaded
+techniques and their uniforms. `hook.postfx.shader_path` may list several folders separated by `;` (packs such as
+SweetFX and qUINT expect the shared `ReShade.fxh` headers from another pack's
+folder). The folder options are `hook.postfx.shader_path`,
 `hook.postfx.texture_path` and `hook.postfx.preset_path`.
 
 Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API),

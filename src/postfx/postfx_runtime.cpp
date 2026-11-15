@@ -218,7 +218,8 @@ struct Runtime::Impl {
     GLuint depthProgram = 0;
     int width = 0, height = 0;
     int current = 0;     // index of the colour buffer that holds the latest image
-    std::string shaderDir = "reshade-shaders/Shaders", textureDir = "reshade-shaders/Textures",
+    std::vector<std::string> shaderDirs = {"reshade-shaders/Shaders"};  // search paths, like ReShade's
+    std::string textureDir = "reshade-shaders/Textures",
                 presetDir = "reshade-shaders/Presets";
     std::string presetPath;
     Preset preset;
@@ -416,8 +417,10 @@ struct Runtime::Impl {
     }
 
     bool loadEffect(const std::string& file, Effect& effect) {
-        const fs::path path = fs::path(shaderDir) / file;
-        if (!fs::exists(path)) { effect.module = {}; error = "effect not found: " + path.string(); return false; }
+        fs::path path;
+        for (const auto& dir : shaderDirs)
+            if (fs::exists(fs::path(dir) / file)) { path = fs::path(dir) / file; break; }
+        if (path.empty()) { effect.module = {}; error = "effect not found: " + file; return false; }
 
         reshadefx::preprocessor pp;
         pp.add_macro_definition("__RESHADE__", "60703");
@@ -436,7 +439,7 @@ struct Runtime::Impl {
         pp.add_macro_definition("BUFFER_COLOR_BIT_DEPTH", "8");
         for (const auto& [name, value] : preset.definitions())
             pp.add_macro_definition(name, value.empty() ? "1" : value);
-        pp.add_include_path(shaderDir);
+        for (const auto& dir : shaderDirs) pp.add_include_path(dir);
         if (!pp.append_file(path)) { error = file + ": " + pp.errors(); return false; }
 
         effect.codegen.reset(reshadefx::create_codegen_glsl(false, false, false, false, true));
@@ -700,7 +703,19 @@ bool Runtime::init(int glMajor, int glMinor) {
 }
 
 void Runtime::setPaths(const std::string& shaders, const std::string& textures, const std::string& presets) {
-    if (!shaders.empty()) impl_->shaderDir = shaders;
+    if (!shaders.empty()) {
+        // Several folders may be given separated by ';' (packs often share one
+        // set of ReShade.fxh headers).
+        impl_->shaderDirs.clear();
+        size_t start = 0;
+        while (start <= shaders.size()) {
+            const size_t at = shaders.find(';', start);
+            const std::string dir = shaders.substr(start, at == std::string::npos ? std::string::npos : at - start);
+            if (!dir.empty()) impl_->shaderDirs.push_back(dir);
+            if (at == std::string::npos) break;
+            start = at + 1;
+        }
+    }
     if (!textures.empty()) impl_->textureDir = textures;
     if (!presets.empty()) impl_->presetDir = presets;
 }
@@ -876,6 +891,40 @@ bool Runtime::setUniform(const std::string& effect, const std::string& name, con
         }
     }
     return false;
+}
+
+std::vector<std::pair<std::string, std::string>> Runtime::checkAll() {
+    std::vector<std::pair<std::string, std::string>> results;
+    if (!available_) return results;
+    Impl& d = *impl_;
+    const Preset savedPreset = d.preset;
+    d.preset = Preset();
+    if (d.width <= 0) { d.width = 1920; d.height = 1080; }
+    std::vector<std::string> files;
+    std::error_code ec;
+    for (const auto& dir : d.shaderDirs)
+        for (const auto& entry : fs::recursive_directory_iterator(dir, ec))
+            if (entry.is_regular_file() && entry.path().extension() == ".fx")
+                files.push_back(fs::relative(entry.path(), dir, ec).string());
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    for (const auto& file : files) {
+        Effect effect;
+        effect.file = file;
+        d.error.clear();
+        const bool ok = d.loadEffect(file, effect);
+        results.emplace_back(file, ok ? std::string() : d.error);
+        for (auto& t : effect.techniques)
+            for (auto& p : t.passes)
+                if (p.program) glDeleteProgram(p.program);
+        for (GLuint sampler : effect.samplerObjects) glDeleteSamplers(1, &sampler);
+        if (effect.ubo) glDeleteBuffers(1, &effect.ubo);
+    }
+    for (auto& [name, t] : d.textures) d.freeTexture(*t);
+    d.textures.clear();
+    d.preset = savedPreset;
+    d.error.clear();
+    return results;
 }
 
 std::vector<std::string> Runtime::listPresets() const {

@@ -59,6 +59,9 @@ public:
     bool setTechniqueEnabled(const std::string& name, bool on);
     std::vector<UniformInfo> uniforms() const;
     bool setUniform(const std::string& effect, const std::string& name, const float* value, int count);
+    // Compile and link every .fx under the shaders folder (no techniques are
+    // enabled). Returns {file, error}; an empty error means it compiled.
+    std::vector<std::pair<std::string, std::string>> checkAll();
     std::vector<std::string> listPresets() const;
     std::string presetName() const;
     std::string lastError() const;

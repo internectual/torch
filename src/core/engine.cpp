@@ -1392,6 +1392,16 @@ bool Engine::init(int argc, char* argv[]) {
             if (!g_configPath.empty()) persistConfigValue(g_configPath, "hook.postfx.preset", argv[1]);
         }
     }, "postfx_preset [name] - load a ReShade preset (.ini) or show the current one");
+    con->addCommand("postfx_check", [](int32_t, const char* const*) {
+        int failed = 0, total = 0;
+        for (const auto& [file, error] : PostFx::Runtime::instance().checkAll()) {
+            ++total;
+            if (error.empty()) { Console::instance().printf(LogLevel::Info, "postfx_check OK    %s", file.c_str()); continue; }
+            ++failed;
+            Console::instance().printf(LogLevel::Warn, "postfx_check FAIL  %s: %.400s", file.c_str(), error.c_str());
+        }
+        Console::instance().printf(LogLevel::Info, "postfx_check: %d of %d effects compile", total - failed, total);
+    }, "postfx_check - compile every effect in the shaders folder and report failures");
     con->addCommand("postfx_reload", [](int32_t, const char* const*) {
         PostFx::Runtime::instance().reload();
     }, "postfx_reload - recompile the loaded preset's effects");
