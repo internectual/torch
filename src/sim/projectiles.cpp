@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 using namespace SimContainer;
 
@@ -310,6 +311,18 @@ void LinearProjectileObject::createSegments() {
         }
     } else {
         deleteTick = s0.msEnd / TickMs + DeleteWaitTicks;
+    }
+    if (std::getenv("TORCH_PROJ_TRACE")) {
+        for (int i = 0; i < numSegments; ++i) {
+            const Segment& segment = segments[i];
+            Console::instance().printf(LogLevel::Info,
+                "PROJECTILE server segment=%d start=(%.3f %.3f %.3f) end=(%.3f %.3f %.3f) "
+                "ms=%u..%u hit=%d type=0x%x object=%s normal=(%.3f %.3f %.3f)",
+                i, segment.start.x, segment.start.y, segment.start.z,
+                segment.end.x, segment.end.y, segment.end.z, segment.msStart, segment.msEnd,
+                (int)segment.cutShort, segment.endTypeMask, segment.hitObj.c_str(),
+                segment.endNormal.x, segment.endNormal.y, segment.endNormal.z);
+        }
     }
 }
 

@@ -2123,6 +2123,7 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
     const int32_t numNodes = capCount(r.s32());
     std::vector<int32_t> nodeMap(numNodes, -1);
     std::map<std::string, int> seen;
+    int matchedNodes = 0;
     for (int32_t i = 0; i < numNodes; i++) {
         const std::string name = lower(r.name());
         int count = seen[name]++;
@@ -2131,10 +2132,10 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
         }
         if (nodeMap[i] < 0) {
             Console::instance().printf(LogLevel::Warn,
-                "DSQ: sequence node '%s' not found in base shape", name.c_str());
-            return -1;
-        }
+                "DSQ: sequence node '%s' not found in base shape; skipping that node", name.c_str());
+        } else ++matchedNodes;
     }
+    if (numNodes > 0 && matchedNodes == 0) return -1;
     r.s32(); // legacy object count
     r.s32(); // old shape object count
 

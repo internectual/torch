@@ -318,6 +318,8 @@ install(TARGETS torch torch_server torch_wonemu
 
 install(FILES README.md LICENSE
     DESTINATION share/torch)
+install(FILES config/render-modifiers.datablocks.cfg config/render-modifiers.objects.cfg
+    DESTINATION share/torch/config)
 
 set(CPACK_PACKAGE_NAME "torch")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")

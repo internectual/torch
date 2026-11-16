@@ -493,8 +493,8 @@ static float hazeAt(const World& world, float dist) {
 // Static-world ray (interiors and terrain) from a to b in Y-up space, for
 // client projectile flight. Terrain hits only a downward crossing of a solid
 // square, so rays from inside underground bases and through holes pass.
-static bool castStaticRay(World& world, const Point3F& a, const Point3F& b,
-                          ProjectilePhysics::RayHit& hit) {
+bool World::castStaticRay(const Point3F& a, const Point3F& b, ProjectilePhysics::RayHit& hit) {
+    World& world = *this;
     const Point3F d{b.x - a.x, b.y - a.y, b.z - a.z};
     const float length = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
     if (length < 1e-6f) return false;
@@ -508,7 +508,11 @@ static bool castStaticRay(World& world, const Point3F& a, const Point3F& b,
     const auto* terrain = world.terrain();
     if (terrain && terrain->loaded) {
         auto below = [&](const Point3F& p) {
-            return p.y < world.getHeight(p.x, p.z) && !terrain->isEmptySquare(p.x, p.z);
+            // getHeight() also returns the highest interior surface, often a
+            // roof above an indoor projectile. Interior faces were already
+            // tested by collision().raycast above; only the terrain heightfield
+            // belongs in this crossing test.
+            return p.y < world.getTerrainHeight(p.x, p.z);
         };
         const float step = 0.5f;
         bool wasBelow = below(a);
@@ -525,10 +529,10 @@ static bool castStaticRay(World& world, const Point3F& a, const Point3F& b,
                 }
                 if (hi <= best) {
                     best = hi;
-                    hit.point = {a.x + dir.x * hi, a.y + dir.y * hi, a.z + dir.z * hi};
-                    hit.normal = terrainNormalFromHeights(
-                        world.getHeight(hit.point.x - 1.0f, hit.point.z), world.getHeight(hit.point.x + 1.0f, hit.point.z),
-                        world.getHeight(hit.point.x, hit.point.z - 1.0f), world.getHeight(hit.point.x, hit.point.z + 1.0f));
+                     hit.point = {a.x + dir.x * hi, a.y + dir.y * hi, a.z + dir.z * hi};
+                     hit.normal = terrainNormalFromHeights(
+                         world.getTerrainHeight(hit.point.x - 1.0f, hit.point.z), world.getTerrainHeight(hit.point.x + 1.0f, hit.point.z),
+                         world.getTerrainHeight(hit.point.x, hit.point.z - 1.0f), world.getTerrainHeight(hit.point.x, hit.point.z + 1.0f));
                     found = true;
                 }
                 break;
@@ -540,6 +544,11 @@ static bool castStaticRay(World& world, const Point3F& a, const Point3F& b,
     }
     if (found) hit.t = best / length;
     return found;
+}
+
+static bool castStaticRay(World& world, const Point3F& a, const Point3F& b,
+                          ProjectilePhysics::RayHit& hit) {
+    return world.castStaticRay(a, b, hit);
 }
 
 // ShapeBase::castRay: segment a -> b against each LOS-(i+9) detail (or
@@ -2427,6 +2436,12 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                 if (!looping.empty()) emitter.audioIsLooping = std::atoi(looping.c_str()) != 0;
                 if (!minDistance.empty()) emitter.audioMinDistance = (float)std::atof(minDistance.c_str());
                 if (!maxDistance.empty()) emitter.audioMaxDistance = (float)std::atof(maxDistance.c_str());
+                const std::string loopCount = getProp(obj.props, "loopCount");
+                const std::string minLoopGap = getProp(obj.props, "minLoopGap");
+                const std::string maxLoopGap = getProp(obj.props, "maxLoopGap");
+                if (!loopCount.empty()) emitter.audioLoopCount = std::atoi(loopCount.c_str());
+                if (!minLoopGap.empty()) emitter.audioMinLoopGap = std::atoi(minLoopGap.c_str());
+                if (!maxLoopGap.empty()) emitter.audioMaxLoopGap = std::atoi(maxLoopGap.c_str());
                 addObject(emitter);
                 continue;
             }
@@ -6369,7 +6384,7 @@ void World::updateParticles(float dt) {
             const bool water = !debris.data.ignoreWater;
             const ProjectilePhysics::CastRay cast = [&](const Point3F& a, const Point3F& b,
                                                         ProjectilePhysics::RayHit& hit) {
-                bool found = castStaticRay(*this, a, b, hit);
+                bool found = castStaticRay(a, b, hit);
                 if (water) {
                     // Crossing a liquid surface downward.
                     const float level = waterSurfaceAt(b.x, -b.z);
@@ -7061,6 +7076,15 @@ void World::updatePrecipitation(float dt, const Point3F& camPos) {
     if (!precipitation.active || precipitation.drops.empty()) return;
     dt = precipitationDelta(dt);
     if (dt <= 0.0f) return;
+    // The precipitation volume follows the camera vertically as well as
+    // horizontally. Mission object positions are often at world origin, far
+    // below the player's altitude on mountainous maps.
+    if (precipitation.followCam && std::isfinite(camPos.y)) {
+        const float newOriginY = camPos.y - precipitation.boxHeight * 0.5f;
+        const float deltaY = newOriginY - precipitation.origin.y;
+        for (auto& drop : precipitation.drops) drop.pos.y += deltaY;
+        precipitation.origin.y = newOriginY;
+    }
     if (precipitation.storming) {
         precipitation.stormElapsed+=dt;
         float fraction=precipitation.stormDuration>0.0f
@@ -7139,6 +7163,10 @@ void World::updatePrecipitation(float dt, const Point3F& camPos) {
 
 void World::renderPrecipitation() {
     if (!precipitation.active || !precipitation.visible || precipitation.drops.empty()) return;
+    if (auto* ts = Engine::instance().script().ts()) {
+        const VMValue preference = ts->getGlobal("$pref::precipitationOn");
+        if (!preference.toString().empty() && !preference.toBool()) return;
+    }
     auto& r = Engine::instance().renderer();
     ColorF dropColor = precipitation.color;
     uint32_t texture = 0;
@@ -11212,7 +11240,17 @@ void Game::render(float dt) {
                     if (-b * c.y - c.z < -rad * std::sqrt(b * b + 1.0f)) return true;
                     return false;
                 }();
-                shape->cullDraw = culledFromView;
+                const bool ownFirstPerson = demoLive && idx == controlGhostIndex &&
+                                            spectateGhostIndex < 0 && demoRecordedFirstPerson;
+                auto playerPreference = [](const char* name) {
+                    auto* ts = Engine::instance().script().ts();
+                    if (!ts) return true;
+                    const VMValue value = ts->getGlobal(name);
+                    return value.toString().empty() || value.toBool();
+                };
+                const bool hideOwnPlayer = ownFirstPerson &&
+                    !playerPreference("$pref::Player::renderMyPlayer");
+                shape->cullDraw = culledFromView || hideOwnPlayer;
                 if (animation) {
                     const int animationIndexNow = (int)(animation - shape->animations.data());
                     const float animationTimeNow = animationPosition * animation->duration;
@@ -11316,7 +11354,8 @@ void Game::render(float dt) {
                 // Player::updateJet loops PlayerData jetSound while jetting.
                 if (isPlayer) {
                     auto& audio = Engine::instance().audio();
-                    const bool jetOn = g->jetting && g->damageState < 1 && !demoMatchEnded &&
+                    const bool jetting = mg->prediction.initialized ? mg->prediction.jetting : g->jetting;
+                    const bool jetOn = jetting && g->damageState < 1 && !demoMatchEnded &&
                                        g->hasDatablock && audio.isInitialized();
                     const Point3F soundPos = Math::torquePointToYUp({rp.x, rp.y, rp.z});
                     auto sound = demoJetSoundSources.find(idx);
@@ -11527,8 +11566,10 @@ void Game::render(float dt) {
                 }
 
                 stageMark("weapons");
-                // Render mounted weapons for player ghosts
-                if (isPlayer) {
+                // ShapeBase mounted images include turret barrels as well as
+                // player weapons. Both use the streamed image datablock and
+                // the parent's animated mount node.
+                if (isPlayer || isTurret) {
                     for (int img = 0; img < 8; img++) {
                         int16_t dbId = g->mountedImages[img].datablockId;
                         if (dbId < 0) continue;
@@ -11592,8 +11633,11 @@ void Game::render(float dt) {
                          }
                          wShape->lighting = shape->lighting;
                          wShape->emapEnabled = false; // image datablocks carry no emap
-                         renderMountedImage(*wShape, mg->mountedImages[img].animation,
-                                            demoMatchEnded ? demoMatchEndedAt : demoTime);
+                          wShape->cullDraw = ownFirstPerson &&
+                              !playerPreference("$pref::Player::renderMyItems");
+                          renderMountedImage(*wShape, mg->mountedImages[img].animation,
+                                             demoMatchEnded ? demoMatchEndedAt : demoTime);
+                          wShape->cullDraw = false;
                          wShape->cloakTextureOverride = nullptr;
                          wShape->alphaScale = 1.0f;
                          // The image datablock's light at the image's mount:
@@ -12106,7 +12150,11 @@ void Game::startLocalGame(const char* map, std::vector<MisObject>* sceneObjects)
                 const float maxDistance = std::max(minDistance, object.audioMaxDistance);
                  source->setVolume(volume * audio.config().masterVolume *
                      audio.config().sfxVolume);
-                source->setLooping(looping);
+                 source->setLooping(looping);
+                if (looping && (object.audioMinLoopGap > 0 || object.audioMaxLoopGap > 0 ||
+                                object.audioLoopCount >= 0))
+                    source->setLoopSchedule(object.audioLoopCount, object.audioMinLoopGap,
+                                            object.audioMaxLoopGap, (uint32_t)emitterSources.size() + 1);
                 if (is3D) {
                     source->setPosition(position);
                     source->setDistance(minDistance, maxDistance);
@@ -12997,6 +13045,14 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
         // ShapeBase::updateImageState for each mounted image.
         for (int slot = 0; slot < 8; ++slot) {
             auto& image = g->mountedImages[slot];
+            const int64_t soundKey = (int64_t)index * 8 + slot;
+            if (image.datablockId < 0 || image.animationDatablock != image.datablockId) {
+                if (auto playing = s_imageStateSounds.find(soundKey); playing != s_imageStateSounds.end()) {
+                    audio.releaseSource(playing->second);
+                    s_imageStateSounds.erase(playing);
+                }
+                s_imageStateIndex.erase(soundKey);
+            }
             if (image.datablockId < 0) continue;
             if (image.animationDatablock != image.datablockId) {
                 auto block = blocks.find((uint32_t)image.datablockId);
@@ -13034,7 +13090,6 @@ void Game::updateDemoPlayerAnimation(float tickTime) {
             image.forceFire = false;
             // State-entry sounds (setImageState) play at the owner. Entering a different state ends the
             // previous state's looping sound, as ShapeBase::setImageState stops it.
-            const int64_t soundKey = (int64_t)index * 8 + slot;
             const int stateNow = image.animation.state().stateIndex;
             auto lastState = s_imageStateIndex.find(soundKey);
             const bool stateChanged = lastState == s_imageStateIndex.end() || lastState->second != stateNow;
@@ -13607,6 +13662,10 @@ void Game::generateLiveMoves() {
 
 void Game::tickLiveClient(float dt) {
     if (!demoLive || !liveConnection || !demoParser) return;
+    if (auto* ts = Engine::instance().script().ts()) {
+        demoRecordedFirstPerson = ts->getGlobal("$firstPerson").toBool();
+        liveConnection->firstPerson = demoRecordedFirstPerson;
+    }
     liveMoveClock += std::max(0.0f, dt);
     // Moves are normally built in Game::update, after this frame's input. Shell screens do not
     // run it; keep the connection fed once a whole tick is overdue.
@@ -14560,7 +14619,8 @@ static void resolveDemoAudioEmitter(MisObject& object, const std::map<uint32_t, 
     // AudioEmitter::packUpdate sends only fields that differ from
     // smDefaultDescription (volume 1, looping, 3D, distances 1..100).
     const std::pair<const char*, const char*> defaults[] = {
-        {"volume", "1"}, {"islooping", "1"}, {"is3d", "1"}, {"mindistance", "1"}, {"maxdistance", "100"}};
+        {"volume", "1"}, {"islooping", "1"}, {"is3d", "1"}, {"mindistance", "1"}, {"maxdistance", "100"},
+        {"loopcount", "-1"}, {"minloopgap", "0"}, {"maxloopgap", "0"}};
     for (const auto& [name, value] : defaults)
         if (prop(name).empty()) set(name, value);
     const V12::DecodedDataBlock* profile = block(prop("audioprofileid"));
@@ -14575,6 +14635,9 @@ static void resolveDemoAudioEmitter(MisObject& object, const std::map<uint32_t, 
         set("is3d", description->audioIs3D ? "1" : "0");
         snprintf(buf, sizeof(buf), "%g", description->audioMinDistance); set("mindistance", buf);
         snprintf(buf, sizeof(buf), "%g", description->audioMaxDistance); set("maxdistance", buf);
+        set("loopcount", std::to_string(description->audioLoopCount));
+        set("minloopgap", std::to_string(description->audioMinLoopGapMs));
+        set("maxloopgap", std::to_string(description->audioMaxLoopGapMs));
     }
 }
 

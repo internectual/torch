@@ -368,6 +368,9 @@ public:
         bool audioIsLooping = false;
         float audioMinDistance = 1.0f;
         float audioMaxDistance = 100.0f;
+        int audioLoopCount = -1;
+        int audioMinLoopGap = 0;
+        int audioMaxLoopGap = 0;
         bool audioEmitter = false;
         bool missionVolume = false;
         float volumeRadius = 0.0f;
@@ -429,6 +432,9 @@ public:
 
     float getHeight(float x, float z) const;
     float getTerrainHeight(float x, float z) const;
+    // First static-world contact for client projectile/camera segments (Y-up).
+    bool castStaticRay(const Point3F& start, const Point3F& end,
+                       ProjectilePhysics::RayHit& hit);
     float getFloorHeight(float x, float y, float z) const;
     bool spawnTransformForTeam(int teamId, Point3F& position, Point3F& rotation) const;
     bool isObjectVisible(const WorldObject& obj, const Point3F& cameraPosition) const;

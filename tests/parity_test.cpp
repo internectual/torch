@@ -1568,6 +1568,29 @@ static void testPrecipitationEnableRestoresCoverage() {
 }
 
 static void testProjectileDirectHitParity() {
+    {
+        // A horizontal shot enters the footprint of an interior roof while
+        // remaining above the terrain and below the roof. The roof does not
+        // intersect the segment and must not be mistaken for terrain.
+        World world;
+        auto* terrain = world.terrain();
+        terrain->size = 16;
+        terrain->squareSize = 1.0f;
+        terrain->worldOffset = {0, 0, 0};
+        terrain->heights.assign(16 * 16, 0.0f);
+        terrain->loaded = true;
+        const float roof[] = {5, 10, 0, 10, 10, -10, 5, 10, -10, 10, 10, 0};
+        const uint32_t indices[] = {0, 1, 2, 0, 3, 1};
+        auto& collision = const_cast<CollisionMesh&>(world.collision());
+        collision.addMesh(roof, 12, indices, 6);
+        collision.build();
+        assert(world.getHeight(6, -5) > 9.9f);
+        assert(world.getTerrainHeight(6, -5) == 0.0f);
+        ProjectilePhysics::RayHit hit;
+        assert(!world.castStaticRay({1, 1, -5}, {9, 1, -5}, hit));
+        assert(world.castStaticRay({6, 12, -5}, {6, 9, -5}, hit));
+        assert(std::fabs(hit.point.y - 10.0f) < 0.001f);
+    }
     float hitT = 0.0f;
     assert(segmentSphereHit({0, 0, 0}, {10, 0, 0}, {5, 0, 0}, 1.0f, hitT));
     assert(hitT > 0.39f && hitT < 0.41f);
@@ -1717,6 +1740,9 @@ static void testWeaponSelectionAndStateParity() {
 }
 
 static void testHudStateAndLifecycleParity() {
+    assert(HudParity::targetAcquisitionWithinDistance(40.0f, 100.0f));
+    assert(HudParity::targetAcquisitionWithinDistance(100.0f, 100.0f));
+    assert(!HudParity::targetAcquisitionWithinDistance(1000.0f, 100.0f));
     // Tribes 2 team sensor groups are 1 and 2; zero means unassigned.
     assert(HudParity::sensorGroupInRange(1, 2));
     assert(HudParity::sensorGroupInRange(2, 2));

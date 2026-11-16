@@ -4127,6 +4127,30 @@ int main() {
         assert(list->selectedRow == 2);
         providerEngine.deleteScriptObject("TestFancyList");
     }
+    {
+        // Stock lobby vote entries are action links: the selected row's id
+        // must be available to lobbyVote before the list's altCommand runs.
+        utilityScript->execute(
+            "function lobbyVote() { $lobbyVoteClicked = LobbyVoteMenu.getSelectedId(); }"
+            "new ShellTextList(LobbyVoteMenu) { position = \"100 50\"; extent = \"300 100\";"
+            " altCommand = \"lobbyVote();\"; }; TestExtentCanvas.add(LobbyVoteMenu);");
+        GuiRenderer gui;
+        GuiRenderer* previousGui = Engine::instance().gui;
+        Engine::instance().gui = &gui;
+        gui.refresh();
+        auto* list = gui.findControl("LobbyVoteMenu");
+        assert(list);
+        list->listRows = {"Change mission", "Observer"};
+        list->listRowIds = {17, 24};
+        assert(gui.handleInput(110, 52, true));
+        assert(list->selectedRow == 0);
+        assert(utilityScript->getGlobal("$lobbyVoteClicked").toInt() == 17);
+        assert(gui.handleInput(110, 72, true));
+        assert(list->selectedRow == 1);
+        assert(utilityScript->getGlobal("$lobbyVoteClicked").toInt() == 24);
+        Engine::instance().gui = previousGui;
+        assert(providerEngine.deleteScriptObject("LobbyVoteMenu"));
+    }
     for (const char* name : {"TestRadioLight", "TestRadioMedium", "TestRadioHeavy",
                              "TestCloseButton", "TestExtentCanvas"})
         assert(providerEngine.deleteScriptObject(name));
@@ -7466,6 +7490,15 @@ int main() {
         assert(clientConnection->pushMove(forwardMove));
         assert(pump([&] { return !serverSide->moves.empty(); }));
         assert(serverSide->moves.front().y == 32 && serverSide->moves.front().trigger[0]);
+
+        // The client's perspective is sent in every GameConnection packet;
+        // changing it must reach the server even after the first move.
+        clientConnection->firstPerson = false;
+        assert(clientConnection->pushMove(ClientMoveIn{}));
+        assert(pump([&] { return !serverSide->firstPerson; }));
+        clientConnection->firstPerson = true;
+        assert(clientConnection->pushMove(ClientMoveIn{}));
+        assert(pump([&] { return serverSide->firstPerson; }));
 
         // handleGamePingRequest: the server answers from $ServerName.
         {

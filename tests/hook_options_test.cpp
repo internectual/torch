@@ -4,10 +4,11 @@
 
 int main() {
     auto& o = HookOptions::instance();
-    // t2launch defaults.
+    // Torch defaults include the editable render modifier examples.
     assert(o.getBool("ui.hud_get_value") && o.getBool("ui.vertical_fill") && o.getBool("ui.bar_flip"));
     assert(o.getFloat("render.sky_rotation_speed") == 0.0f);
-    assert(o.get("render.datablock_rules").empty());
+    assert(o.get("render.datablock_rules") == "config/render-modifiers.datablocks.cfg");
+    assert(o.get("render.object_rules") == "config/render-modifiers.objects.cfg");
     assert(!o.known("nope") && o.get("nope").empty() && !o.set("nope", "1"));
 
     // Bools normalize, floats clamp to t2launch's [-20, 20], junk falls back to the default.

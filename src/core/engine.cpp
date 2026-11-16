@@ -980,6 +980,29 @@ bool Engine::init(int argc, char* argv[]) {
         }
     }
 
+    // The optional grid sky ships with T2Launch separately from the original
+    // game data. When the configured game ZIP does not contain it, use an
+    // existing launcher copy rather than requiring the ZIP to be modified.
+    // Explicit output-directory add-ons below still take precedence.
+    if (fs.read("textures/grid.dml").empty()) {
+        std::vector<std::filesystem::path> candidates;
+        if (const char* dir = std::getenv("T2LAUNCH_DIR"); dir && *dir)
+            candidates.emplace_back(std::filesystem::path(dir) / "zGridSkyBox.vl2");
+        if (const char* home = std::getenv("HOME"); home && *home)
+            candidates.emplace_back(std::filesystem::path(home) / "t2launch" / "zGridSkyBox.vl2");
+        for (const auto& path : candidates) {
+            std::error_code error;
+            if (!std::filesystem::is_regular_file(path, error)) continue;
+            auto* vl2 = new Vl2Archive;
+            if (vl2->open(path.string().c_str())) {
+                fs.addArchive(vl2);
+                Console::instance().printf(LogLevel::Info, "Mounted grid sky VL2: %s", path.string().c_str());
+                break;
+            }
+            delete vl2;
+        }
+    }
+
     // Map packs and other add-on archives dropped in the output directory's
     // mod folder (<output>/<mod>/*.vl2, where export() already writes) mount
     // last, as a mod folder would. This is how a pack the data source lacks
@@ -3077,6 +3100,7 @@ void Engine::run() {
                             continue;
                         }
                         if (device == 1 && (keyName == "xaxis" || keyName == "yaxis")) {
+                            if (!plat->isRelativeMouse() || (gui && gui->isCursorOn())) continue;
                             // The axis event value is the mouse delta.
                             const float value = keyName == "xaxis"
                                 ? (float)plat->input().mouseDeltaX
@@ -3140,7 +3164,8 @@ void Engine::run() {
                                 const int platformButton = button == 0 ? 1 : button == 1 ? 3 : button;
                                 if (platformButton < 0 || platformButton >= (int)sizeof(plat->input().mouseButtons)) continue;
                                 down = modifiedBindingDown(
-                                    plat->input().mouseButtons[platformButton], requiredModifiers,
+                                    plat->isRelativeMouse() && !(gui && gui->isCursorOn()) &&
+                                        plat->input().mouseButtons[platformButton], requiredModifiers,
                                     activeModifiers);
                             } else {
                                 continue;
@@ -3264,10 +3289,11 @@ void Engine::run() {
                     tsInput->setGlobal("$mvYaw", VMValue(0.0f));
                 } else {
                     // Player yaw is positive from +Y forward toward +X right.
-                    input.lookDelta = {
-                        (float)plat->input().mouseDeltaY * 0.002f,
-                        LiveMovePolicy::yawDeltaFromMouseX(
-                            (float)plat->input().mouseDeltaX), 0};
+                    if (plat->isRelativeMouse() && !(gui && gui->isCursorOn()))
+                        input.lookDelta = {
+                            (float)plat->input().mouseDeltaY * 0.002f,
+                            LiveMovePolicy::yawDeltaFromMouseX(
+                                (float)plat->input().mouseDeltaX), 0};
                 }
                 static int lastNumKey = 0;
                 for (int nk = 0; nk < 10; nk++) {

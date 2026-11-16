@@ -71,7 +71,7 @@ cpack --config build/CPackConfig.cmake -G TGZ -B build/packages
 ```
 
 Packages contain the `torch`, `torch_server`, and `torch_wonemu` executables,
-README, and `LICENSE`. Install the runtime dependencies separately; game data is
+README, `LICENSE`, and default render-modifier rule files. Install the runtime dependencies separately; game data is
 not bundled. To create a Debian package, provide maintainer metadata and install
 `dpkg-deb`. Replace the example maintainer address with a real contact:
 
@@ -100,6 +100,18 @@ cmake --build build-win --parallel
 The current SDL/OpenGL platform layer requests the X11 video backend. macOS
 build and runtime support have not been verified; the Linux instructions are
 the maintained build path.
+
+## Render modifiers
+
+The default rule files are `config/render-modifiers.datablocks.cfg` and
+`config/render-modifiers.objects.cfg`. The first enables the example grid sky;
+comment out its rules to keep each mission's own sky. The example requires
+`zGridSkyBox.vl2`: include it in the game data's `base/` directory, or place it
+in `<output>/base/` when using a ZIP game-data source. If the configured game
+data does not contain it, Torch also looks for an existing copy in
+`$T2LAUNCH_DIR/zGridSkyBox.vl2` or `~/t2launch/zGridSkyBox.vl2`. The sky's environment
+map also uses the stock `lush.vl2`. The settings panel shows both rule paths
+and the sky-rotation control together under Render modifiers.
 
 ## Post-processing (ReShade effects)
 

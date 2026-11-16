@@ -5543,6 +5543,16 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         up.x /= upLen; up.y /= upLen; up.z /= upLen;
                     }
                 }
+                // PlayGui's markerImageNames[0..4], indexed by NavMarkerType:
+                // triangle (mission waypoint), square (potential task),
+                // diamond (assigned task), cross (client waypoint), circle (target).
+                auto navMarkerImage = [](int type) {
+                    static const char* const kImages[GuiControl::NumNavMarkerTypes] = {
+                        "textures/small_triangle.png", "textures/small_square.png",
+                        "textures/small_diamond.png", "textures/small_cross.png",
+                        "textures/small_circle.png"};
+                    return kImages[type];
+                };
                 auto isNavMarker = [](const GhostEntry* ghost) {
                     if (!ghost) return false;
                     const std::string& className = ghost->className;
@@ -5581,8 +5591,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                  }
                  auto drawMarker = [&](const GhostEntry* ghost, int ghostIndex) {
                      if (!ghost) return;
-                      if (!Engine::instance().game().isDemoPlaying() &&
-                          Engine::instance().game().activeConnection() && !ghost->isFlag) {
+                       if ((Engine::instance().game().isLiveClient() ||
+                            (!Engine::instance().game().isDemoPlaying() &&
+                             Engine::instance().game().activeConnection())) && !ghost->isFlag) {
                          // Only targets visible to the client's sensor group.
                          if (!Engine::instance().game().isClientTargetVisible(ghost->targetId)) return;
                      }
@@ -5654,10 +5665,11 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                      }
                     // The *BeaconColor fields tint deployed beacons only; every
                     // other marker takes its sensor group's colour.
-                    if (ghost->className.find("Beacon") != std::string::npos) {
+                     if (ghost->className.find("Beacon") != std::string::npos) {
                         auto colorIt = ctl->fields.find(friendUnit ? "friendBeaconColor" : "enemyBeaconColor");
                         if (colorIt != ctl->fields.end()) parseColor(colorIt->second, color);
-                    }
+                     }
+                     color.a *= std::clamp(navFloat("opacity", 1.0f), 0.0f, 1.0f);
                     // Marker images scale from 1 down to minMarkerScale over
                     // markerScaleDistance; players use the allied/enemy triangle.
                     const float dx = world.x - cameraPos.x, dy = world.y - cameraPos.y,
@@ -5671,7 +5683,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const char* imagePath = isPlayer ? (friendUnit ? "textures/gui/hud_alliedtriangle.png"
                                                                     : "textures/gui/hud_enemytriangle.png")
                                           : ghost->isFlag ? "textures/commander/MiniIcons/com_flag_grey.png"
-                                                          : "textures/small_circle.png";
+                                          : navMarkerImage(GuiControl::NavTarget);
                     Texture* markTex = r.loadTexture(imagePath);
                     const float half = 8.0f * markScale;
                     auto drawImage = [&](float ix, float iy) {
@@ -5693,9 +5705,11 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         // The image sits imageOffset above the eye point.
                         pm.x = markerX; pm.y = markerY - imageOffset - half; pm.half = half; pm.color = color; pm.tex = markTex;
                         pm.anchorX = markerX; pm.anchorY = markerY;
-                        pm.name = TargetNames::isShown(ghost->playerName) ? ghost->playerName : std::string();
-                        pm.health = std::clamp(ghost->health / std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
-                        pm.screenDist = edgeMarker ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
+                         pm.name = TargetNames::isShown(ghost->playerName) ? ghost->playerName : std::string();
+                         pm.health = std::clamp(ghost->health / std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
+                         const bool inRange = HudParity::targetAcquisitionWithinDistance(
+                             dist, Engine::instance().game().world().visibleDistance);
+                         pm.screenDist = edgeMarker || !inRange ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
                         playerMarks.push_back(pm);
                         return;
                     }
@@ -5780,9 +5794,11 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     for (size_t i = 0; i < playerMarks.size(); ++i) {
                         const PlayerMark& pm = playerMarks[i];
                         // The allied/enemy triangle art is already green/red.
-                        if (pm.tex && pm.tex->loaded)
-                            r.drawTexturedRectUV({pm.x - pm.half, pm.y - pm.half, 0}, {pm.x + pm.half, pm.y + pm.half, 0},
-                                                 pm.tex->id, 0, 0, 1, 1);
+                         if (pm.tex && pm.tex->loaded) {
+                             const ColorF tint{1, 1, 1, pm.color.a};
+                             r.drawTexturedRectUV({pm.x - pm.half, pm.y - pm.half, 0}, {pm.x + pm.half, pm.y + pm.half, 0},
+                                                  pm.tex->id, 0, 0, 1, 1, &tint);
+                         }
                         if ((int)i != best) continue;
                         // infoOffset is from the target's marker point.
                         const float ix = pm.anchorX + infoOff.x;
@@ -5831,7 +5847,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         color={0.9f,0.55f,1.0f,0.95f};
                     }
                     if (markerType<0||!ctl->navMarkerVisible[markerType]) continue;
-                    if (target->targetId>=0&&Engine::instance().game().activeConnection()&&
+                     if (target->targetId>=0 && (Engine::instance().game().isLiveClient() ||
+                         Engine::instance().game().activeConnection()) &&
                         !Engine::instance().game().isClientTargetVisible(target->targetId)) continue;
                     const Point3F world=Math::torquePointToYUp(
                         {target->lastTargetPos[0],target->lastTargetPos[1],target->lastTargetPos[2]});
@@ -5844,10 +5861,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const float my=y+ctl->extentY*(0.5f-(cy/cw)*0.5f);
                     const float markerX=std::clamp(mx,x+5.0f,x+ctl->extentX-5.0f);
                     const float markerY=std::clamp(my,y+5.0f,y+ctl->extentY-5.0f);
-                    static const char* const kMarkerImages[GuiControl::NumNavMarkerTypes]={
-                        "textures/small_triangle.png","textures/small_square.png",
-                        "textures/small_diamond.png","textures/small_cross.png","textures/small_circle.png"};
-                    Texture* markTex=r.loadTexture(kMarkerImages[markerType]);
+                    Texture* markTex=r.loadTexture(navMarkerImage(markerType));
                     if (markTex&&markTex->loaded)
                         r.drawTexturedRectUV({markerX-8,markerY-8,0},{markerX+8,markerY+8,0},markTex->id,0,0,1,1,&color);
                     else
@@ -6932,6 +6946,14 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
                 ts->callFunction(selName, {VMValue(hit->name), VMValue(id), VMValue(hit->listRows[row])});
             if (hit->name == "OP_RemapList" && ts && ts->hasFunction(hit->name + "::doRemap"))
                 ts->callFunction(hit->name + "::doRemap", {VMValue(hit->name)});
+            // LobbyVoteMenu is the stock lobby's list of action links. Its
+            // altCommand dispatches the selected entry (including team,
+            // observer and mission-vote submenus); merely selecting the row
+            // leaves every lobby action inert.
+            if (hit->name == "LobbyVoteMenu" && !hit->altCommand.empty()) {
+                const std::string command = hit->altCommand;
+                Console::instance().execute(command.c_str());
+            }
         }
         return true;
     }

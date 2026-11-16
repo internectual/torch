@@ -16,6 +16,13 @@ inline bool navHudMarkerEligible(bool isFlag, bool playerClass, bool vehicleClas
     return isFlag || playerClass || vehicleClass || beaconClass || flagClass;
 }
 
+// The retail acquisition pass rejects targets beyond its world-space range;
+// this is distinct from the marker image's projected size.
+inline bool targetAcquisitionWithinDistance(float distance, float maximumDistance) {
+    return std::isfinite(distance) && std::isfinite(maximumDistance) &&
+           distance >= 0.0f && maximumDistance > 0.0f && distance <= maximumDistance;
+}
+
 inline const char* teamName(int teamId) {
     // Tribes 2's stock team labels are Storm and Inferno, not generic color
     // names. Team zero is the observer/unassigned team, whose scoreboard label

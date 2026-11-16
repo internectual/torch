@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <strings.h>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 
 using namespace RenderRules;
@@ -22,6 +23,23 @@ constexpr double kDedicatedInterval = 1.0 / 60.0;
 
 bool readFile(const std::string& path, std::string& out) {
     std::ifstream in(path);
+    // Default rule files are shipped with Torch. Resolve them relative to the
+    // executable when launched from a different working directory, including
+    // both build-tree and installed layouts. Explicit paths keep their usual
+    // working-directory semantics.
+    if (!in && (path == "config/render-modifiers.datablocks.cfg" ||
+                path == "config/render-modifiers.objects.cfg")) {
+        std::error_code error;
+        const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+        if (!error) {
+            const auto root = executable.parent_path().parent_path();
+            for (const auto& candidate : {root / path, root / "share" / "torch" / path}) {
+                in.clear();
+                in.open(candidate);
+                if (in) break;
+            }
+        }
+    }
     if (!in) return false;
     std::stringstream ss;
     ss << in.rdbuf();
@@ -173,24 +191,66 @@ void RenderModifiers::apply(Phase phase, bool dedicated) {
                 if (currentValue(fields, a.field) != a.value) writes.push_back({target.id, a.field, a.value, isSky(target, a.field)});
         }
     }
-    if (writes.empty()) return;
-
     // Write through TorqueScript so GUI controls, datablocks and
     // onFieldModified see exactly what a script assignment does.
     std::string script;
     for (const auto& w : writes)
         script += "$RenderModifier::obj = " + std::to_string(w.id) + "; $RenderModifier::obj." + w.field + " = " +
                   quoteForScript(w.value) + ";\n";
-    engine.executeString(script.c_str());
+    if (!script.empty()) engine.executeString(script.c_str());
 
-    // The engine reads the sky once at mission build; reload it after a Sky edit.
-    for (const auto& w : writes) {
-        if (!w.sky) continue;
-        if (Engine::instance().hasGame()) {
-            ScriptObject* sky = engine.findObject("Sky");
-            const std::string use = sky ? currentValue(sky->fields, "useSkyTextures") : std::string();
-            Engine::instance().game().world().refreshSky(!(use == "0" || strcasecmp(use.c_str(), "false") == 0));
+    // The world keeps its own copy of the material path; writing the script
+    // object's field alone does not update it. Apply all Sky writes before
+    // refreshing, including skies whose object name is not literally "Sky".
+    if (Engine::instance().hasGame()) {
+        auto& world = Engine::instance().game().world();
+        bool changed = false;
+        bool useSkyTextures = world.sky()->useSkyTextures;
+        for (const auto& w : writes) {
+            if (!w.sky) continue;
+            changed = true;
+            if (strcasecmp(w.field.c_str(), "materialList") == 0)
+                world.setSkyMaterialList(w.value);
+            else if (strcasecmp(w.field.c_str(), "useSkyTextures") == 0)
+                useSkyTextures = !(w.value == "0" || strcasecmp(w.value.c_str(), "false") == 0);
         }
-        break;
+        // A remote scene's Sky is reconstructed from a ghost, not necessarily
+        // registered as a TorqueScript object. Apply class:Sky rules to that
+        // rendered instance too, so default and user rules work during live
+        // connections and recording playback.
+        if (!dedicated && world.isLoaded()) {
+            auto value = [&](const std::string& field) -> std::string {
+                if (strcasecmp(field.c_str(), "materialList") == 0) return world.skyMaterialList;
+                if (strcasecmp(field.c_str(), "useSkyTextures") == 0) return useSkyTextures ? "1" : "0";
+                return {};
+            };
+            for (const Rule* rule : active) {
+                if (!rule->classSelector || !globMatch(rule->selector, "Sky")) continue;
+                bool matches = true;
+                for (const auto& condition : rule->conditions)
+                    if (!conditionHolds(value(condition.field), condition.op, condition.value)) {
+                        matches = false;
+                        break;
+                    }
+                if (!matches) continue;
+                for (const auto& action : rule->actions) {
+                    if (strcasecmp(action.field.c_str(), "materialList") == 0 &&
+                        world.skyMaterialList != action.value) {
+                        changed |= world.setSkyMaterialList(action.value);
+                    } else if (strcasecmp(action.field.c_str(), "useSkyTextures") == 0) {
+                        const bool enabled = !(action.value == "0" ||
+                            strcasecmp(action.value.c_str(), "false") == 0);
+                        changed |= enabled != useSkyTextures;
+                        useSkyTextures = enabled;
+                    }
+                }
+            }
+        }
+        if (changed) {
+            const bool loaded = world.refreshSky(useSkyTextures);
+            Console::instance().printf(loaded ? LogLevel::Info : LogLevel::Warn,
+                "render modifiers: sky material '%s' %s", world.skyMaterialList.c_str(),
+                loaded ? "loaded" : "could not be loaded");
+        }
     }
 }
