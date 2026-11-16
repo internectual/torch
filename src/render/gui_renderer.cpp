@@ -5273,6 +5273,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             // Compass: rotate cardinal labels with the active camera heading.
             float cx = x + ctl->extentX * 0.5f, cy = y + ctl->extentY * 0.5f;
             float radius = std::min(ctl->extentX, ctl->extentY) * 0.4f;
+            // The stock control sets textColor (green) and uses clockProfile's
+            // font; every cardinal letter reads in that one colour.
+            ColorF compassColor{0.0f, 1.0f, 0.0f, 1.0f};
+            const std::string compassTextColor = GuiShared::field(*ctl, "textColor");
+            if (!compassTextColor.empty()) parseColor(compassTextColor, compassColor);
+            compassColor.a *= std::clamp((float)std::atof(GuiShared::field(*ctl, "opacity", "1").c_str()), 0.0f, 1.0f);
+            if (Font* compassFont = getProfileFont(getProfile(ctl->profileName))) hf = compassFont;
             if (hf) {
                 const float heading = std::atan2(r.cameraTarget.x - r.cameraPos.x,
                                                  -(r.cameraTarget.z - r.cameraPos.z));
@@ -5281,9 +5288,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const float bearing = i * 3.14159265359f * 0.5f - heading;
                     const float px = cx + std::sin(bearing) * radius;
                     const float py = cy - std::cos(bearing) * radius;
-                    const ColorF color = i == 0 ? ColorF{1,0.5f,0.5f,0.9f}
-                                                : ColorF{0.6f,0.8f,0.8f,0.9f};
-                    hf->render(labels[i], px - 4, py - 6, color, 1.0f);
+                    const Point2F lw = hf->measure(labels[i], 1.0f);
+                    hf->render(labels[i], px - lw.x * 0.5f, py - lw.y * 0.5f, compassColor, 1.0f);
                 }
             }
         } else if (cn == "HudClock") {
@@ -5314,12 +5320,25 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                           y + ry + std::floor((rh - (float)clockFont->charHeight) / 2.0f), colors);
             }
         } else if (cn == "HudZoom") {
-            const int width = Engine::instance().platform().width();
-            const int height = Engine::instance().platform().height();
-            const float bar = height * 0.12f;
-            r.drawRectFill({0, 0, 0}, {(float)width, bar, 0}, {0, 0, 0, 0.78f});
-            r.drawRectFill({0, (float)height - bar, 0}, {(float)width, (float)height, 0},
-                           {0, 0, 0, 0.78f});
+            // hud.cs resizes ZoomHud to the region a zoom step will magnify
+            // and shows it for a few seconds; the profile supplies the
+            // translucent fill and the border.
+            ColorF fill{0.0f, 64.0f / 255.0f, 100.0f / 255.0f, 80.0f / 255.0f};
+            ColorF border{40.0f / 255.0f, 205.0f / 255.0f, 170.0f / 255.0f, 1.0f};
+            bool drawBorder = true;
+            if (prof) {
+                auto fi = prof->fields.find("fillColor"); if (fi != prof->fields.end()) parseColor(fi->second.toString(), fill);
+                auto bi = prof->fields.find("borderColor"); if (bi != prof->fields.end()) parseColor(bi->second.toString(), border);
+                auto bo = prof->fields.find("border");
+                if (bo != prof->fields.end()) { const std::string v = bo->second.toString(); drawBorder = v == "true" || v == "1"; }
+            }
+            r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, fill);
+            if (drawBorder) {
+                r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + 1, 0}, border);
+                r.drawRectFill({x, y + ctl->extentY - 1, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, border);
+                r.drawRectFill({x, y, 0}, {x + 1, y + ctl->extentY, 0}, border);
+                r.drawRectFill({x + ctl->extentX - 1, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, border);
+            }
         } else if (cn == "HudPulsingBitmap" || cn == "HudBitmapCtrl" ||
                    cn == "HudCrosshair") {
             Texture* tex = nullptr;
@@ -5328,16 +5347,21 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             auto colorIt = ctl->fields.find("color");
             if (colorIt != ctl->fields.end()) parseColor(colorIt->second, tint);
             if (cn == "HudPulsingBitmap") {
-                auto pulseIt = ctl->fields.find("pulse");
-                const bool pulse = pulseIt != ctl->fields.end() &&
-                    (pulseIt->second == "1" || pulseIt->second == "true");
-                if (pulse) {
-                    float rate = 1000.0f;
-                    auto rateIt = ctl->fields.find("pulseRate");
-                    if (rateIt != ctl->fields.end()) rate = std::max(1.0f, (float)std::atof(rateIt->second.c_str()));
-                    const float phase = (float)std::fmod(Engine::instance().timer().now() * 1000.0 / rate, 1.0);
-                    tint.a *= 0.35f + 0.65f * (0.5f + 0.5f * std::sin(phase * 6.2831853f));
+                // Retail: alpha = opacity * triangle wave over pulseRate ms
+                // ((ms % rate) / (rate / 2), folded at 1), only when both
+                // pulse and pulseRate are non-zero.
+                const std::string opacityText = GuiShared::field(*ctl, "opacity", "1");
+                float alpha = std::clamp((float)std::atof(opacityText.c_str()), 0.0f, 1.0f);
+                const std::string pulseText = GuiShared::field(*ctl, "pulse");
+                const int rate = std::atoi(GuiShared::field(*ctl, "pulseRate", "1000").c_str());
+                if ((pulseText == "1" || pulseText == "true") && rate > 0) {
+                    const int ms = (int)(Engine::instance().timer().now() * 1000.0);
+                    const int half = std::max(1, rate / 2);
+                    float t = (float)(ms % rate) / (float)half;
+                    if (t >= 1.0f) t = 2.0f - t;
+                    alpha *= t;
                 }
+                tint.a *= alpha;
             }
             if (tex && tex->loaded) {
                 float drawX = x, drawY = y;
