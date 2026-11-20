@@ -34,6 +34,10 @@ std::vector<DSOOpMapId> dsoOpMapCandidates(uint32_t version) {
             return {DSOOpMapId::Tribes2, DSOOpMapId::Tribes2Demo};
         case 33: case 174:
             return {DSOOpMapId::Tribes2};
+        case 85:
+            // An older compile of the same format (the demo's shapes/*.cs.dso); turd reads it
+            // with the TGE 1.0 numbering, which is the standard map here.
+            return {DSOOpMapId::Tribes2};
         default:
             return {};
     }

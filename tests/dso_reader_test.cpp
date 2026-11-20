@@ -49,6 +49,7 @@ static void opMapsDisambiguateVersion140() {
     assert(dsoSelectOpMap(140, demo)->id == DSOOpMapId::Tribes2Demo);
     assert(dsoSelectOpMap(174, demo) == nullptr);   // 174 is never the demo map
     assert(dsoSelectOpMap(9999, canon) == nullptr); // unknown version
+    assert(dsoSelectOpMap(85, canon)->id == DSOOpMapId::Tribes2); // the demo's older shapes/*.cs.dso
     assert(dsoOpMap(DSOOpMapId::Tribes2Demo).canonical(0x53) == (uint32_t)DSOOpcode::OP_FUNC_DECL);
 }
 
