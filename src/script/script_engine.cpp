@@ -4370,6 +4370,9 @@ bool ScriptEngine::init() {
         auto& fs = Engine::instance().fs();
         const std::string path = args[0].toString();
         if (fs.fileExists(path.c_str())) return VMValue(1);
+        // A compiled-only install ships name.cs.dso without name.cs; exec() runs it, so it is a file.
+        if (!(path.size() > 4 && path.compare(path.size() - 4, 4, ".dso") == 0) &&
+            fs.fileExists((path + ".dso").c_str())) return VMValue(1);
         const std::string outDir = Console::instance().getStringVariable("outputDir", "");
         const std::string modPath = Console::instance().getStringVariable("modPath", "base");
         return VMValue(!outDir.empty() && std::filesystem::is_regular_file(
