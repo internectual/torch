@@ -684,9 +684,6 @@ bool Engine::init(int argc, char* argv[]) {
                 Console::instance().setVariable("initScript", t->initScript);
             demoMode = true;
             Console::instance().setVariable("demoMode", "1");
-            Console::instance().printf(LogLevel::Warn,
-                "Demo target: the demo tag 0x%08X is the 24834 value, unverified against T2Demo.exe; "
-                "recording playback and server joins may mismatch", (unsigned)T2Version::demoTag());
         }
         Console::instance().printf(LogLevel::Info, "Targeting Tribes 2 build %u (demo tag 0x%08X, DSO marker 0x%x)",
                                    (unsigned)T2Version::build(), (unsigned)T2Version::demoTag(),
