@@ -992,6 +992,19 @@ bool Renderer::resolveTextureFrames(const char* path, std::vector<uint32_t>& fra
             if (frameName.find('/') == std::string::npos) frameCandidates.push_back(directory + frameName);
             frameCandidates.push_back(frameName);
             if (frameName.rfind("textures/", 0) != 0) frameCandidates.push_back("textures/" + frameName);
+            // A list may name a frame by one extension while the install ships another (the demo's
+            // lists say .png over .bm8 files): bitmaps resolve by their stem, as in the engine.
+            const size_t exactCandidates = frameCandidates.size();
+            for (size_t c = 0; c < exactCandidates; ++c) {
+                const std::string base = frameCandidates[c];
+                const size_t dot = base.find_last_of('.');
+                const size_t slash = base.find_last_of('/');
+                if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) continue;
+                const std::string stem = base.substr(0, dot);
+                for (const char* extension : imageExtensions)
+                    if (base.compare(dot, std::string::npos, extension) != 0)
+                        frameCandidates.push_back(stem + extension);
+            }
             for (const auto& framePath : frameCandidates) {
                 Texture* texture = loadTexture(framePath.c_str());
                 if (texture && texture->loaded) {

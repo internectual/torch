@@ -430,6 +430,23 @@ static void buildDTSObjectAnimation(DTSShape::Animation& anim, const DTSSequence
     }
 }
 
+// Every named material gets a texture slot, loaded or not. A skin replaces its material's slot
+// (DTSShape::applySkin), so a base texture the install lacks (the demo has base.lmale but no
+// base.mmale/base.hmale) must not leave its meshes at -1 and shift every later slot.
+template <class Slots>
+static void giveEveryMaterialASlot(DTSLoadResult& result, Slots& slots,
+                                   const std::vector<uint32_t>& dtsMatFlags) {
+    result.materialSlots.assign(slots.size(), -1);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i].texIdx < 0 && i < result.materialNames.size() && !result.materialNames[i].empty()) {
+            slots[i].texIdx = (int)result.textures.size();
+            result.materialFlags.push_back(i < dtsMatFlags.size() ? dtsMatFlags[i] : 0u);
+            result.textures.emplace_back();
+        }
+        result.materialSlots[i] = slots[i].texIdx;
+    }
+}
+
 static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* name) {
     DTSLoadResult result;
     if (!data || size < 4) return result;
@@ -1154,6 +1171,7 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
     } catch (const std::bad_alloc&) {}
 
     result.materialLightmapIndex.assign(result.materialNames.size(), -1);
+    giveEveryMaterialASlot(result, matSlots, dtsMatFlags);
 
     for (auto& mesh : result.meshes) {
         int mi = mesh.materialIdx;
@@ -1847,6 +1865,7 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
         Console::instance().printf(LogLevel::Warn, "DTS: OOM loading textures for '%s' (%zu materials)", name, result.materialNames.size());
     }
     result.materialLightmapIndex.assign(result.materialNames.size(), -1);
+    giveEveryMaterialASlot(result, matSlots, dtsMatFlags);
 
     for (auto& mesh : result.meshes) {
         int mi = mesh.materialIdx;

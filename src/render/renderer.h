@@ -291,7 +291,9 @@ struct DTSShape {
     std::vector<int32_t> objectNumMeshes; // per-object: number of meshes
     std::vector<MatrixF> defaultTransforms; // per-node bind pose world transforms
     std::vector<MatrixF> defaultLocalTransforms; // per-node bind pose local transforms
-    std::vector<std::string> materialNames; // original material names (for skin overrides)
+    std::vector<std::string> materialNames;
+    // Texture slot per material name index (DTS); empty means slot == material index.
+    std::vector<int> materialSlots; // original material names (for skin overrides)
     std::vector<Texture> materialTextures;
     // Non-owning runtime override used by ShapeBase cloak state.
     Texture* cloakTextureOverride = nullptr;

@@ -10,6 +10,9 @@ struct DTSLoadResult {
     std::vector<SkinInfo> skins;            // parallel to meshes
     std::vector<Texture> textures;
     std::vector<uint32_t> materialFlags;
+    // Texture slot of each material (-1 when it has no name); a material whose texture is absent
+    // still owns an unloaded slot so a skin can replace it.
+    std::vector<int> materialSlots;
     struct IflMaterial { std::string name; int32_t materialSlot = -1; };
     std::vector<IflMaterial> iflMaterials; // TSShape::IflMaterial
     struct UtilityDetail { std::string name; std::vector<int32_t> meshIndices; };

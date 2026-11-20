@@ -988,6 +988,7 @@ void DTSShape::destroy() {
     for (auto& texture : lightmaps) texture.destroy();
     meshes.clear();
     materialTextures.clear();
+    materialSlots.clear();
     lightmaps.clear();
     interiorPlanes.clear();
     interiorBSP.clear();
@@ -1765,6 +1766,7 @@ bool DTSShape::load(const uint8_t* data, size_t size) {
         lightmaps = std::move(dtsResult.lightmaps);
         materialLightmapIndex = std::move(dtsResult.materialLightmapIndex);
         materialNames = std::move(dtsResult.materialNames);
+        materialSlots = std::move(dtsResult.materialSlots);
         details = dtsResult.details;
         animations = dtsResult.animations;
         nodes = dtsResult.nodes;
@@ -2039,10 +2041,15 @@ bool DTSShape::applySkin(const std::string& skinName) {
                         // Find the texture slot for this material
                         // materialNames[i] corresponds to the i-th material in the DTS/GLB
                         // We need to find which texture slot it maps to
-                        if (i < materialTextures.size()) {
-                            materialTextures[i] = std::move(tex);
+                        // The material's own slot (DTS slots skip nothing, but older loaders compact them).
+                        const size_t slot = i < materialSlots.size() && materialSlots[i] >= 0
+                            ? (size_t)materialSlots[i] : i;
+                        if (slot < materialTextures.size()) {
+                            materialTextures[slot] = std::move(tex);
                             anyReplaced = true;
                             found = true;
+                            Console::instance().printf(LogLevel::Debug, "applySkin('%s'): material '%s' -> %s",
+                                                       skinName.c_str(), materialNames[i].c_str(), path.c_str());
                             break;
                         }
                     }
@@ -2050,6 +2057,9 @@ bool DTSShape::applySkin(const std::string& skinName) {
             }
             if (found) break;
         }
+        if (!found)
+            Console::instance().printf(LogLevel::Debug, "applySkin('%s'): no skin texture for material '%s'",
+                                       skinName.c_str(), materialNames[i].c_str());
     }
 
     if (anyReplaced)
@@ -2207,6 +2217,15 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
                 tex.bind(0);
                 if (shader) shader->setUniform("uTexture", (int32_t)0);
                 if (shader) shader->setUniform("uUseTexture", (int32_t)1);
+                if (cachedEnvFlag("TORCH_TEXDRAWLOG")) {
+                    static std::unordered_set<uint64_t> reportedDraws;
+                    const uint64_t drawKey = ((uint64_t)(uintptr_t)this << 16) ^ (uint64_t)(uint32_t)mesh.materialIndex;
+                    if (reportedDraws.insert(drawKey).second)
+                        Console::instance().printf(LogLevel::Info, "DTS draw %s material %d '%s' tex=%u %dx%d override=%d",
+                            name.c_str(), (int)mesh.materialIndex,
+                            mesh.materialIndex < (int)materialNames.size() ? materialNames[mesh.materialIndex].c_str() : "?",
+                            tex.id, tex.width, tex.height, texOverride ? 1 : 0);
+                }
                 if (cachedEnvFlag("TORCH_TEXDIAG") && materialLightmapIndex.size() == 102)
                     Console::instance().printf(LogLevel::Debug,
                         "TEXBIND mesh=%d matIdx=%d matIdx2=%d texId=%u %dx%d "
@@ -2222,6 +2241,14 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
                         (mesh.materialIndex < (int)materialNames.size() ? materialNames[mesh.materialIndex].c_str() : "?"));
             } else {
                 if (shader) shader->setUniform("uUseTexture", (int32_t)0);
+                // Once per shape and material: an untextured draw is otherwise silent.
+                static std::unordered_set<uint64_t> reportedUntextured;
+                const uint64_t key = ((uint64_t)(uintptr_t)this << 16) ^ (uint64_t)(uint32_t)mesh.materialIndex;
+                if (reportedUntextured.insert(key).second)
+                    Console::instance().printf(LogLevel::Debug,
+                        "DTS: material %d '%s' has no loaded texture (%s)", (int)mesh.materialIndex,
+                        mesh.materialIndex < (int)materialNames.size() ? materialNames[mesh.materialIndex].c_str() : "?",
+                        name.c_str());
             }
             if (mesh.materialIndex < (int)materialFlags.size())
                 flags = materialFlags[mesh.materialIndex];
@@ -2960,7 +2987,18 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
                 ? Point3F{cloakShiftU, cloakShiftV, 0.0f} : Point3F{0.0f, 0.0f, 0.0f});
             auto& tex = texOverride ? *texOverride : materialTextures[mesh.materialIndex];
             if (tex.loaded) {
-                if (const uint32_t ifl = texOverride ? 0u : iflTextureFor(mesh.materialIdx)) {
+                const uint32_t ifl = texOverride ? 0u : iflTextureFor(mesh.materialIdx);
+                if (cachedEnvFlag("TORCH_TEXDRAWLOG")) {
+                    static std::unordered_set<uint64_t> reportedSkinnedDraws;
+                    const uint64_t drawKey = ((uint64_t)(uintptr_t)this << 16) ^ (uint64_t)(uint32_t)mesh.materialIndex;
+                    if (reportedSkinnedDraws.insert(drawKey).second)
+                        Console::instance().printf(LogLevel::Info,
+                            "DTS draw(skinned) %s material %d/%d '%s' tex=%u %dx%d ifl=%u override=%d",
+                            name.c_str(), (int)mesh.materialIndex, (int)mesh.materialIdx,
+                            mesh.materialIndex < (int)materialNames.size() ? materialNames[mesh.materialIndex].c_str() : "?",
+                            tex.id, tex.width, tex.height, ifl, texOverride ? 1 : 0);
+                }
+                if (ifl) {
                     glActiveTexture(GL_TEXTURE0);
                     glBindTexture(GL_TEXTURE_2D, ifl);
                 } else {
@@ -2988,6 +3026,14 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
                 flags = materialFlags[mesh.materialIndex];
         } else {
             if (shader) shader->setUniform("uUseTexture", (int32_t)0);
+            if (cachedEnvFlag("TORCH_TEXDRAWLOG")) {
+                static std::unordered_set<uint64_t> reportedNoSlot;
+                const uint64_t slotKey = ((uint64_t)(uintptr_t)this << 16) ^ (uint64_t)(uint32_t)(mesh.materialIndex + 1);
+                if (reportedNoSlot.insert(slotKey).second)
+                    Console::instance().printf(LogLevel::Info,
+                        "DTS draw(skinned) %s mesh %d: materialIndex %d outside %zu textures (idx2 %d)",
+                        name.c_str(), (int)mi, (int)mesh.materialIndex, materialTextures.size(), (int)mesh.materialIdx);
+            }
         }
 
         // Alpha test only for Translucent or Additive materials; a faded
