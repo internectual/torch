@@ -36,8 +36,8 @@ inline constexpr Target kPresets[] = {
     {25034, 0x00330004, 0xae, "25034 (current retail)"},
     {24834, 0x00300004, 0x8c, "24834 (previous full patch)"},
     // Tribes 2 Demo (zz.ini CurrentVersion 0.24837.0.00). DSO version 140 like 24834 but
-    // with OP_FUNC_DECL = 0x53 (script/dso_opmap). The demo tag is provisional: it is the
-    // 24834 value, unconfirmed against T2Demo.exe (no literal appears in the binary).
+    // with OP_FUNC_DECL = 0x53 (script/dso_opmap). Demo recordings are not supported, so the
+    // demo tag only fills the field and is never compared against a file.
     {24837, 0x00300004, 0x8c, "24837 (Tribes 2 demo)", true, "demo_base", "console_start_demo.cs"},
 };
 
