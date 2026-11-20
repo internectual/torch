@@ -115,8 +115,13 @@ struct DSOFunction {
     std::vector<std::string> argNames;
 };
 
+struct DSOOpMap;  // dso_opmap.h
+
 struct DSOFile {
     uint32_t version{};
+    // Raw opcode byte -> canonical DSOOpcode translation for the build that
+    // produced this file; chosen by VirtualMachine::loadScript.
+    const DSOOpMap* opMap{nullptr};
     std::string filename;
 
     // String tables

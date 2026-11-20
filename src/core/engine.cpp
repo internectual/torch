@@ -658,7 +658,8 @@ bool Engine::init(int argc, char* argv[]) {
             return true;
         };
         uint32_t v = 0;
-        const std::string build = pick("build", "TORCH_T2_BUILD");
+        std::string build = pick("build", "TORCH_T2_BUILD");
+        if (build == "demo") build = "24837";
         if (!build.empty()) {
             if (number(build, v)) T2Version::selectBuild(v);
             else Console::instance().printf(LogLevel::Warn, "t2Build '%s' is not a number", build.c_str());
@@ -667,6 +668,26 @@ bool Engine::init(int argc, char* argv[]) {
         if (!tag.empty() && number(tag, v)) T2Version::state().demoTag = v;
         const std::string marker = pick("dsoMarker", "TORCH_T2_DSO_MARKER");
         if (!marker.empty() && number(marker, v)) T2Version::state().dsoMarker = v;
+        // A demo target runs from demo_base with isDemo()==1 and its compiled-only init
+        // script, unless -mod / -init chose otherwise.
+        if (const T2Version::Target* t = T2Version::presetForBuild(T2Version::build()); t && t->isDemo) {
+            bool modGiven = false, initGiven = false;
+            for (int i = 1; i + 1 < argc; ++i) {
+                modGiven |= strcmp(argv[i], "-mod") == 0;
+                initGiven |= strcmp(argv[i], "-init") == 0 || strcmp(argv[i], "-i") == 0;
+            }
+            if (!modGiven && *t->modDir) {
+                modPath = t->modDir;
+                Console::instance().setVariable("modPath", modPath.c_str());
+            }
+            if (!initGiven && *t->initScript)
+                Console::instance().setVariable("initScript", t->initScript);
+            demoMode = true;
+            Console::instance().setVariable("demoMode", "1");
+            Console::instance().printf(LogLevel::Warn,
+                "Demo target: the demo tag 0x%08X is the 24834 value, unverified against T2Demo.exe; "
+                "recording playback and server joins may mismatch", (unsigned)T2Version::demoTag());
+        }
         Console::instance().printf(LogLevel::Info, "Targeting Tribes 2 build %u (demo tag 0x%08X, DSO marker 0x%x)",
                                    (unsigned)T2Version::build(), (unsigned)T2Version::demoTag(),
                                    (unsigned)T2Version::dsoMarker());
@@ -2122,6 +2143,12 @@ bool Engine::init(int argc, char* argv[]) {
             std::string src((const char*)initData.data(), initData.size());
             scr->ts()->executeNested(src, initPath);
             Console::instance().printf(LogLevel::Info, "Init script: %s (%zu bytes)", initPath.c_str(), initData.size());
+        } else if (auto initDso = fs.read((initPath + ".dso").c_str());
+                   !initDso.empty() &&
+                   (allowClientPrefsExport(true),
+                    scr->ts()->executeDsoBytes(initDso, initPath + ".dso", initPath))) {
+            // Compiled-only install (the demo): init is console_start_demo.cs.dso.
+            Console::instance().printf(LogLevel::Info, "Init script: %s.dso (%zu bytes)", initPath.c_str(), initDso.size());
         } else {
             Console::instance().printf(LogLevel::Warn, "Init script not found: %s", initPath.c_str());
         }

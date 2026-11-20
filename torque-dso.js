@@ -1414,6 +1414,10 @@ var tge10Ops = buildOps({
   OP_UNUSED2: 3,
   OP_UNUSED3: 72
 }, 83);
+var TRIBES2_DEMO_OPS = buildOps({
+  ...tge10Ops.values,
+  OP_FUNC_DECL: 83
+}, 84);
 var tge14Ops = buildOps({
   OP_FUNC_DECL: 0,
   OP_CREATE_OBJECT: 1,
@@ -1933,6 +1937,10 @@ var blv21Ops = buildOps({
 var OPS_MAPS = {
   TGE10: tge10Ops,
   Tribes2: tge10Ops,
+  Tribes2DemoV122: TRIBES2_DEMO_OPS,
+  Tribes2DemoV123: TRIBES2_DEMO_OPS,
+  Tribes2DemoV140: TRIBES2_DEMO_OPS,
+  Tribes2V24834: tge10Ops,
   TGE14: tge14Ops,
   Constructor: constructorOps,
   TFD: tfdOps,
@@ -2086,6 +2094,10 @@ var Compiler = class {
     const versionMap = {
       TGE10: 33,
       Tribes2: 174,
+      Tribes2V24834: 140,
+      Tribes2DemoV122: 122,
+      Tribes2DemoV123: 123,
+      Tribes2DemoV140: 140,
       TGE14: 36,
       Constructor: 38,
       TFD: 33,
@@ -2839,7 +2851,7 @@ var Compiler = class {
   }
 };
 
-// ../../../tmp/torch-turd-cli.ts
+// ../../../tmp/claude-1000/-home-methodown-torch/4d83324e-670b-4183-8068-9be84350e957/scratchpad/bundle/torch-turd-cli.ts
 var import_node_fs = require("node:fs");
 var args = process.argv.slice(2);
 if (args.length < 1) {

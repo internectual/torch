@@ -55,7 +55,9 @@ grep -qE '\[INFO\] b c$' "$root/client.log"
 grep -qF $'[INFO] b\tc' "$root/client.log"
 grep -qE '\[INFO\] b:3:a$' "$root/client.log"
 grep -qF $'[INFO] a c:b c:3:a_b' "$root/client.log"
-grep -qF '[INFO] x' "$root/client.log"
+# A bare return yields the last string produced, as in Torque (retail scripts such as the demo's
+# SinglePlayerGame::pickPlayerSpawn rely on it): DsoVoid(9) ends with DsoProbe(9) == 10.
+grep -qF '[INFO] 10x' "$root/client.log"
 grep -qE '\[INFO\] 0$' "$root/client.log"
 grep -qE '\[INFO\] 7$' "$root/client.log"
 test -s "$root/out/base/scripts/probe.cs.dso"

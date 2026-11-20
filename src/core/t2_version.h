@@ -25,11 +25,20 @@ namespace T2Version {
 struct Target {
     uint32_t build, demoTag, dsoMarker;
     const char* name;
+    // Demo (isDemo) targets run from their own mod dir with a compiled-only init
+    // script and report isDemo()==1. Empty strings mean "keep the defaults".
+    bool isDemo = false;
+    const char* modDir = "";
+    const char* initScript = "";
 };
 
 inline constexpr Target kPresets[] = {
     {25034, 0x00330004, 0xae, "25034 (current retail)"},
     {24834, 0x00300004, 0x8c, "24834 (previous full patch)"},
+    // Tribes 2 Demo (zz.ini CurrentVersion 0.24837.0.00). DSO version 140 like 24834 but
+    // with OP_FUNC_DECL = 0x53 (script/dso_opmap). The demo tag is provisional: it is the
+    // 24834 value, unconfirmed against T2Demo.exe (no literal appears in the binary).
+    {24837, 0x00300004, 0x8c, "24837 (Tribes 2 demo)", true, "demo_base", "console_start_demo.cs"},
 };
 
 struct State {
@@ -73,7 +82,7 @@ inline const char* nameForDemoTag(uint32_t tag) {
     return tag == 0x00330004 ? "25034" : tag == 0x00300004 ? "24834" : "";
 }
 inline const char* nameForDsoMarker(uint32_t marker) {
-    return marker == 0xae ? "25034" : marker == 0x8c ? "24834" : "";
+    return marker == 0xae ? "25034" : marker == 0x8c ? "24834/demo" : "";
 }
 
 }  // namespace T2Version

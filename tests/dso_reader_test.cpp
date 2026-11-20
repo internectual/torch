@@ -1,4 +1,5 @@
 #include "script/dso_reader.h"
+#include "script/dso_opmap.h"
 
 #include <cassert>
 #include <cstdint>
@@ -33,8 +34,27 @@ static std::vector<uint8_t> minimalDso() {
     return data;
 }
 
+static void opMapsDisambiguateVersion140() {
+    // FUNC_DECL: canonical 0x00, demo 0x53. One declaration, no args, then RETURN.
+    // slots: FUNC name ns pkg hasBody end argc | RETURN
+    auto stream = [](uint32_t funcDecl) {
+        return std::vector<uint32_t>{funcDecl, 1, 0, 0, 1, 8, 0, (uint32_t)DSOOpcode::OP_RETURN};
+    };
+    auto canon = stream(0x00), demo = stream(0x53);
+    assert(dsoStreamDecodes(dsoOpMap(DSOOpMapId::Tribes2), canon));
+    assert(!dsoStreamDecodes(dsoOpMap(DSOOpMapId::Tribes2Demo), canon));
+    assert(dsoStreamDecodes(dsoOpMap(DSOOpMapId::Tribes2Demo), demo));
+    assert(!dsoStreamDecodes(dsoOpMap(DSOOpMapId::Tribes2), demo));
+    assert(dsoSelectOpMap(140, canon)->id == DSOOpMapId::Tribes2);
+    assert(dsoSelectOpMap(140, demo)->id == DSOOpMapId::Tribes2Demo);
+    assert(dsoSelectOpMap(174, demo) == nullptr);   // 174 is never the demo map
+    assert(dsoSelectOpMap(9999, canon) == nullptr); // unknown version
+    assert(dsoOpMap(DSOOpMapId::Tribes2Demo).canonical(0x53) == (uint32_t)DSOOpcode::OP_FUNC_DECL);
+}
+
 int main() {
     functionStorageStaysStable();
+    opMapsDisambiguateVersion140();
     DSOReader reader;
     DSOFile file;
     auto valid = minimalDso();

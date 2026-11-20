@@ -236,6 +236,9 @@ public:
 
     VMValue execute(DSOFile* dso, uint32_t startIp, const std::vector<VMValue>& args,
                     bool methodCall = false);
+    // Runs a file's top-level code (datablocks, objects, global statements),
+    // stepping over function declarations; execute() starts at a function.
+    VMValue executeTopLevel(DSOFile* dso);
     const std::vector<DSOFile*>& loadedScripts() const;
 
 private:

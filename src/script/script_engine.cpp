@@ -1,4 +1,5 @@
 #include "script/script_engine.h"
+#include "script/dso_opmap.h"
 #include "sim/client_targets.h"
 #include "render/commander_map.h"
 #include "sim/game_connection.h"
@@ -585,15 +586,22 @@ struct VMContext {
     std::unordered_map<std::string, VMValue> locals;
     std::string curVarName;
     ScriptObject* curObject{};
+    // Objects being built by nested `new`: curNewObject is the one under
+    // construction (SETCUROBJECT_NEW), createStack the registered enclosing ones.
+    struct NewObject { ScriptObject* obj; bool datablock; VMValue id; };
+    ScriptObject* curNewObject{};
+    bool curNewIsDatablock{};
+    std::vector<NewObject> createStack;
     std::string curFieldName;
     VMValue result;
 
     // Array index for SETCURVAR_ARRAY
     std::string curArrayKey;
 
-    // String builder
-    std::string strBuilder;
-    int strBuilderLen{};
+    // Torque's string stack: ADVANCE_STR* finish a segment, REWIND_STR joins the
+    // last two. The segment under construction is the top of the expression stack.
+    std::vector<std::string> strSegs;
+    std::vector<size_t> strBase;  // expression-stack height when each segment was finished
 };
 
 struct ArgFrame {
@@ -672,7 +680,7 @@ bool VirtualMachine::loadScript(const uint8_t* data, size_t size, const char* na
         delete dso;
         return false;
     }
-    if (dso->version != 33 && dso->version != 174) {
+    if (dsoOpMapCandidates(dso->version).empty()) {
         Console::instance().printf(LogLevel::Warn,
                                    "VM: unsupported DSO version %u: %s",
                                    dso->version, name ? name : "unknown");
@@ -680,10 +688,9 @@ bool VirtualMachine::loadScript(const uint8_t* data, size_t size, const char* na
         return false;
     }
 
-    // Walk opcodes to find function declarations
-    // Each code slot is either a byte opcode or an extended opcode (0xFF + u32)
-    // We need to parse opcodes and their arguments to find OP_FUNC_DECL
-
+    // Decode the code stream into slots, then pick the opcode numbering that
+    // decodes it (version 140 is ambiguous between 24834 and the demo).
+    // Each code slot is either a byte opcode or an extended opcode (0xFF + u32).
     const uint8_t* code = dso->code.data();
     size_t codeLen = dso->code.size();
     uint32_t ip = 0;
@@ -705,10 +712,24 @@ bool VirtualMachine::loadScript(const uint8_t* data, size_t size, const char* na
         ip++;
     }
 
+    dso->opMap = dsoSelectOpMap(dso->version, opcodes);
+    if (!dso->opMap) {
+        Console::instance().printf(LogLevel::Warn,
+                                   "VM: DSO v%u does not decode under any known opcode map: %s",
+                                   dso->version, name ? name : "unknown");
+        delete dso;
+        return false;
+    }
+    // Identifier operands are stored as ident-table fixups: patch each listed slot
+    // with its string offset once, and keep the slots for execute().
+    for (const auto& [slot, stringOffset] : dso->identTable)
+        if (slot < opcodes.size()) opcodes[slot] = stringOffset;
+    dso->opcodes = opcodes;
+
     // Now walk opcodes looking for OP_FUNC_DECL
     size_t i = 0;
     while (i < opcodes.size()) {
-        uint32_t op = opcodes[i];
+        const uint32_t op = dso->opMap->canonical(opcodes[i]);
         uint32_t curIp = ips[i];
 
         switch (static_cast<DSOOpcode>(op & 0xFF)) {
@@ -765,9 +786,13 @@ bool VirtualMachine::loadScript(const uint8_t* data, size_t size, const char* na
                 }
                 break;
             }
-            default:
-                i++;
+            default: {
+                // Step over the operands: a stray operand equal to the build's
+                // FUNC_DECL byte is not a declaration.
+                const uint32_t operands = dsoOperandCount(op, opcodes, i);
+                i += 1 + (operands == kDSOInvalidOp ? 0 : operands);
                 break;
+            }
         }
     }
 
@@ -851,8 +876,16 @@ static std::string dsoArrayKeySuffix(const std::string& varName, const std::stri
 }
 
 
+static constexpr uint32_t kTopLevelIp = 0xFFFFFFFFu;
+
+VMValue VirtualMachine::executeTopLevel(DSOFile* dso) {
+    return execute(dso, kTopLevelIp, {}, false);
+}
+
 VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                                 const std::vector<VMValue>& args, bool methodCall) {
+    const bool topLevel = startIp == kTopLevelIp;
+    if (topLevel) startIp = 0;
     VMContext ctx;
     ctx.dso = dso;
     ctx.ip = startIp;
@@ -860,7 +893,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
 
     // Map passed arguments to local variable names by matching to function declaration
     for (auto& fn : dso->functions) {
-        if (fn.startIp == startIp) {
+        if (!topLevel && fn.startIp == startIp) {
             // For namespaced functions, %this is the method's target object
             // (passed as args[0] from the method dispatch, before script-level args)
             bool isMethod = methodCall && !fn.ns.empty();
@@ -904,27 +937,20 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
     impl->callStack.push(ctx);
     VMContext* frame = &impl->callStack.top();
 
-    // Decode opcode stream
-    const uint8_t* code = dso->code.data();
-    size_t codeLen = dso->code.size();
+    // The slots were decoded and ident-patched once, in loadScript.
+    const std::vector<uint32_t>& opcodes = dso->opcodes;
 
-    // First, decode all opcodes with their slot positions
-    std::vector<uint32_t> opcodes;
-    std::vector<uint32_t> slotToRaw; // slot index -> raw byte position in code
-    const uint8_t* cp = code;
-    size_t cl = codeLen;
-    uint32_t slotIdx = 0;
-    while (cl > 0 && slotIdx < dso->codeSize) {
-        slotToRaw.push_back(cp - code);
-        uint32_t op = *cp++;
-        cl--;
-        if (op == 0xFF && cl >= 4) {
-            op = *(const uint32_t*)cp;
-            cp += 4; cl -= 4;
-        }
-        opcodes.push_back(op);
-        slotIdx++;
-    }
+    // Globals live in the interpreter's store so compiled and source scripts share them.
+    auto globalGet = [&](const std::string& key) -> VMValue {
+        if (auto* tsGlobals = ScriptEngine::instance().ts()) return tsGlobals->getGlobal("$" + key);
+        auto it = impl->globals.find(key);
+        return it != impl->globals.end() ? it->second : VMValue("");
+    };
+    auto globalSet = [&](const std::string& key, const VMValue& val) {
+        if (auto* tsGlobals = ScriptEngine::instance().ts()) { tsGlobals->setGlobal("$" + key, val); return; }
+        impl->globals[key] = val;
+        Console::instance().setVariable(key.c_str(), val.toString().c_str());
+    };
 
     auto identifierIndex = [&](size_t slot, uint32_t raw) -> uint32_t {
         const auto it = dso->identTable.find((uint32_t)slot);
@@ -946,15 +972,55 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
     for (auto& item : frame->exprStack) stack.push(item);
     frame->exprStack.clear();
 
+    // Torque string stack on top of the expression stack. The current string is a value
+    // produced since the last ADVANCE (the stack grew past that segment's base); otherwise empty.
+    auto strCurrent = [&]() -> std::string {
+        const size_t base = frame->strBase.empty() ? 0 : frame->strBase.back();
+        if (stack.size() > base) { std::string v = stack.top().toString(); stack.pop(); return v; }
+        return {};
+    };
+    auto strAdvance = [&](std::string segment) {
+        frame->strSegs.push_back(std::move(segment));
+        frame->strBase.push_back(stack.size());
+    };
+    auto strPopSegment = [&]() -> std::string {
+        if (frame->strSegs.empty()) return {};
+        std::string v = std::move(frame->strSegs.back());
+        frame->strSegs.pop_back();
+        frame->strBase.pop_back();
+        return v;
+    };
+
+
     size_t execIp = bodyStart;
     uint32_t safety = 0;
     const uint32_t MAX_OPS = 100000;
 
     while (execIp < opcodes.size() && safety++ < MAX_OPS) {
-        uint32_t op = opcodes[execIp];
+        // Translate this build's raw opcode numbering to the canonical enum.
+        const uint32_t rawOp = opcodes[execIp];
+        uint32_t op = dso->opMap ? dso->opMap->canonical(rawOp) : rawOp;
+        if (op == kDSOInvalidOp) {
+            Console::instance().printf(LogLevel::Warn, "VM: invalid opcode 0x%02X at IP %zu/%zu", rawOp, execIp, opcodes.size());
+            execIp++;
+            continue;
+        }
 
         switch (op) {
             // === Control flow ===
+            case (uint32_t)DSOOpcode::OP_FUNC_DECL: {
+                // Reached in top-level code: step over the declaration and body.
+                if (execIp + 6 < opcodes.size()) {
+                    const bool hasBody = opcodes[execIp + 4] != 0;
+                    const uint32_t endAddr = opcodes[execIp + 5];
+                    const uint32_t argc = opcodes[execIp + 6];
+                    execIp = hasBody && endAddr > execIp ? endAddr : execIp + 7 + argc;
+                } else {
+                    execIp = opcodes.size();
+                }
+                continue;
+            }
+
             case (uint32_t)DSOOpcode::OP_RETURN: {
                 VMValue ret;
                 if (!stack.empty()) {
@@ -976,7 +1042,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     bool cond = false;
                     if (!stack.empty()) { cond = stack.top().toBool(); stack.pop(); }
                     if (cond) execIp = opcodes[execIp + 1];
-                    else execIp++;
+                    else execIp += 2;  // skip the unused jump target
                 } else execIp++;
                 continue;
             }
@@ -986,7 +1052,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     bool cond = false;
                     if (!stack.empty()) { cond = stack.top().toBool(); stack.pop(); }
                     if (!cond) execIp = opcodes[execIp + 1];
-                    else execIp++;
+                    else execIp += 2;  // skip the unused jump target
                 } else execIp++;
                 continue;
             }
@@ -996,7 +1062,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     double val = 0;
                     if (!stack.empty()) { val = stack.top().toDouble(); stack.pop(); }
                     if (val != 0.0) execIp = opcodes[execIp + 1];
-                    else execIp++;
+                    else execIp += 2;  // skip the unused jump target
                 } else execIp++;
                 continue;
             }
@@ -1006,7 +1072,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     double val = 0;
                     if (!stack.empty()) { val = stack.top().toDouble(); stack.pop(); }
                     if (val == 0.0) execIp = opcodes[execIp + 1];
-                    else execIp++;
+                    else execIp += 2;  // skip the unused jump target
                 } else execIp++;
                 continue;
             }
@@ -1037,10 +1103,10 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
             case (uint32_t)DSOOpcode::OP_LOADIMMED_FLT: {
                 if (execIp + 1 < opcodes.size()) {
                     uint32_t idx = opcodes[execIp + 1];
-                    // Check function float table first, then global
-                    double val = 0;
-                    if (idx < dso->functionFloats.size()) val = dso->functionFloats[idx];
-                    else if (idx < dso->globalFloats.size()) val = dso->globalFloats[idx];
+                    // Function bodies index the function tables, top-level code the global ones.
+                    // (Builds whose files carry no function tables index the global ones.)
+                    const auto& floats = topLevel || dso->functionFloats.empty() ? dso->globalFloats : dso->functionFloats;
+                    double val = idx < floats.size() ? floats[idx] : 0;
                     stack.push(VMValue((float)val));
                 }
                 execIp++;
@@ -1050,17 +1116,26 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
             case (uint32_t)DSOOpcode::OP_LOADIMMED_STR: {
                 if (execIp + 1 < opcodes.size()) {
                     uint32_t idx = opcodes[execIp + 1];
-                    const char* s = "";
-                    if (idx < dso->functionStrings.size()) s = &dso->functionStrings[idx];
-                    else if (idx < dso->globalStrings.size()) s = &dso->globalStrings[idx];
+                    const auto& strs = topLevel || dso->functionStrings.empty() ? dso->globalStrings : dso->functionStrings;
+                    const char* s = idx < strs.size() ? &strs[idx] : "";
                     stack.push(VMValue(s));
                 }
                 execIp++;
                 break;
             }
 
-            case (uint32_t)DSOOpcode::OP_LOADIMMED_IDENT:
             case (uint32_t)DSOOpcode::OP_TAG_TO_STR: {
+                // A tagged string ('MsgFoo'): the same string tables as LOADIMMED_STR, yielding a net-string tag.
+                if (execIp + 1 < opcodes.size()) {
+                    const uint32_t idx = opcodes[execIp + 1];
+                    const auto& strs = topLevel || dso->functionStrings.empty() ? dso->globalStrings : dso->functionStrings;
+                    stack.push(VMValue(NetStrings::literal(idx < strs.size() ? &strs[idx] : "")));
+                }
+                execIp++;
+                break;
+            }
+
+            case (uint32_t)DSOOpcode::OP_LOADIMMED_IDENT: {
                 if (execIp + 1 < opcodes.size()) {
                     uint32_t idx = identifierIndex(execIp + 1, opcodes[execIp + 1]);
                     const char* s = "";
@@ -1109,10 +1184,9 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                         if (it != frame->locals.end())
                             stack.push(it->second);
                         else
-                            stack.push(VMValue(0));
+                            stack.push(VMValue(""));  // an unset variable is the empty string
                     } else {
-                        auto it = impl->globals.find(varKey);
-                        stack.push(it != impl->globals.end() ? it->second : VMValue(0));
+                        stack.push(globalGet(varKey));
                     }
                 }
                 break;
@@ -1122,7 +1196,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
             case (uint32_t)DSOOpcode::OP_SAVEVAR_FLT:
             case (uint32_t)DSOOpcode::OP_SAVEVAR_STR: {
                 if (!frame->curVarName.empty() && !stack.empty()) {
-                    VMValue val = stack.top(); stack.pop();
+                    VMValue val = stack.top();  // stays: assignment is an expression
                     std::string varKey = frame->curVarName;
                     if (!frame->curArrayKey.empty())
                         varKey += dsoArrayKeySuffix(frame->curVarName, frame->curArrayKey);
@@ -1130,8 +1204,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     if (frame->curVarName[0] == '%') {
                         frame->locals[varKey] = val;
                     } else {
-                        impl->globals[varKey] = val;
-                        Console::instance().setVariable(varKey.c_str(), val.toString().c_str());
+                        globalSet(varKey, val);
                     }
                 }
                 break;
@@ -1291,19 +1364,30 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                 if (execIp + 3 < opcodes.size()) {
                     uint32_t nameIdx = identifierIndex(execIp + 1, opcodes[execIp + 1]);
                     uint32_t nsIdx = identifierIndex(execIp + 2, opcodes[execIp + 2]);
-                    (void)opcodes[execIp + 3];
+                    const uint32_t callType = opcodes[execIp + 3];  // 0 function, 1 method, 2 parent
 
                     const char* name = "";
                     if (nameIdx < dso->globalStrings.size()) name = &dso->globalStrings[nameIdx];
 
+                    // Offset 0 is the no-namespace sentinel (a method call names none).
                     const char* ns = "";
-                    if (nsIdx < dso->globalStrings.size()) ns = &dso->globalStrings[nsIdx];
+                    if (nsIdx != 0 && nsIdx < dso->globalStrings.size()) ns = &dso->globalStrings[nsIdx];
 
                     // Collect arguments from current arg frame
                     std::vector<VMValue> callArgs;
                     if (!impl->argFrames.empty()) {
                         callArgs = std::move(impl->argFrames.back().args);
                         impl->argFrames.pop_back();
+                    }
+                    // obj.method(): resolve along the object's namespaces, as the source interpreter does.
+                    if (callType == 1 && !callArgs.empty() && ScriptEngine::instance().ts()) {
+                        VMValue methodResult;
+                        const std::vector<VMValue> methodRest(callArgs.begin() + 1, callArgs.end());
+                        if (ScriptEngine::instance().ts()->callObjectMethod(callArgs[0].toString(), name, methodRest, &methodResult)) {
+                            stack.push(methodResult);
+                            execIp += 3;
+                            break;
+                        }
                     }
                     // Build full function name: ns::name
                     std::string fullName;
@@ -1360,8 +1444,8 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                 break;
             }
             case (uint32_t)DSOOpcode::OP_STR_TO_NONE: {
-                // String to void - drop
-                if (!stack.empty()) stack.pop();
+                // Torque leaves the string stack alone here: a function falling off its end returns
+                // the last string produced (the demo's pickPlayerSpawn ends in a bare call).
                 break;
             }
             case (uint32_t)DSOOpcode::OP_FLT_TO_UINT: {
@@ -1417,74 +1501,113 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
 
             // === String ===
             case (uint32_t)DSOOpcode::OP_COMPARE_STR: {
-                if (stack.size() >= 2) {
-                    std::string b = stack.top().toString(); stack.pop();
-                    std::string a = stack.top().toString(); stack.pop();
-                    stack.push(VMValue(a == b ? 1 : 0));
-                }
+                // $= : the last finished segment (NUL-terminated) against the current string, ignoring case.
+                std::string b = strCurrent();
+                std::string a = strPopSegment();
+                if (const size_t nul = a.find('\0'); nul != std::string::npos) a.resize(nul);
+                stack.push(VMValue(strcasecmp(a.c_str(), b.c_str()) == 0 ? 1 : 0));
                 break;
             }
 
             case (uint32_t)DSOOpcode::OP_ADVANCE_STR: {
-                // Append the current operand to the Torque string builder.
-                // Nested concatenations use ADVANCE/REWIND pairs, so this must
-                // preserve any text already accumulated in the frame.
-                if (!stack.empty()) {
-                    frame->strBuilder += stack.top().toString();
-                    stack.pop();
-                }
+                // Finish the current segment; the next string is appended after it.
+                strAdvance(strCurrent());
                 break;
             }
 
             case (uint32_t)DSOOpcode::OP_REWIND_STR:
             case (uint32_t)DSOOpcode::OP_TERMINATE_REWIND_STR: {
-                if (!stack.empty()) {
-                    frame->strBuilder += stack.top().toString();
-                    stack.pop();
-                }
-                stack.push(VMValue(frame->strBuilder));
-                frame->strBuilder.clear();
+                // Join the last finished segment with the current one (C-string semantics).
+                std::string current = strCurrent();
+                current = strPopSegment() + current;
+                if (const size_t nul = current.find('\0'); nul != std::string::npos) current.resize(nul);
+                stack.push(VMValue(current));
                 break;
             }
 
             // === Object operations ===
             case (uint32_t)DSOOpcode::OP_CREATE_OBJECT: {
-                // Create a new script object
+                // PUSH_FRAME, className, name, ctor args... then CREATE_OBJECT(parent, isDatablock, failJump).
                 if (execIp + 3 < opcodes.size()) {
-                    uint32_t parentIdx = identifierIndex(execIp + 1, opcodes[execIp + 1]);
-                    (void)opcodes[execIp + 3];
+                    const uint32_t parentIdx = identifierIndex(execIp + 1, opcodes[execIp + 1]);
+                    const bool isDatablock = opcodes[execIp + 2] != 0;
+                    const uint32_t failJump = opcodes[execIp + 3];
+                    // Offset 0 is the no-parent sentinel (as for FUNC_DECL's namespace/package).
+                    const char* parent = parentIdx != 0 && parentIdx < dso->globalStrings.size()
+                        ? &dso->globalStrings[parentIdx] : "";
 
-                    const char* parent = "";
-                    if (parentIdx < dso->globalStrings.size()) parent = &dso->globalStrings[parentIdx];
-
-                    auto* obj = new ScriptObject;
+                    std::vector<VMValue> objectArgs;
                     if (!impl->argFrames.empty()) {
-                        auto objectArgs = std::move(impl->argFrames.back().args);
+                        objectArgs = std::move(impl->argFrames.back().args);
                         impl->argFrames.pop_back();
-                        if (!objectArgs.empty()) obj->className = objectArgs[0].toString();
-                        if (objectArgs.size() > 1) obj->name = objectArgs[1].toString();
                     }
-                    if (obj->className.empty()) obj->className = parent;
-                    frame->curObject = obj;
+                    auto* obj = new ScriptObject;
+                    if (!objectArgs.empty()) obj->className = objectArgs[0].toString();
+                    if (objectArgs.size() > 1) obj->name = objectArgs[1].toString();
+                    bool failed = obj->className.empty();
+                    // `: parent` copies the parent's fields into the new object.
+                    if (!failed && *parent) {
+                        auto& scriptEngine = ScriptEngine::instance();
+                        ScriptObject* source = isDatablock ? scriptEngine.findDataBlock(parent) : nullptr;
+                        if (!source) source = scriptEngine.findObject(parent);
+                        if (source) obj->fields = source->fields;
+                        else {
+                            Console::instance().printf(LogLevel::Error, "Unable to find parent object %s for %s.",
+                                                       parent, obj->className.c_str());
+                            failed = true;
+                        }
+                    }
+                    if (failed) {
+                        delete obj;
+                        frame->curNewObject = nullptr;
+                        // Skip the body; the jump lands at the matching END_OBJECT.
+                        execIp = failJump;
+                        continue;
+                    }
+                    if (!isDatablock && ScriptEngine::instance().ts()) ScriptEngine::instance().ts()->nameNewObject(obj);
+                    frame->curNewObject = obj;
+                    frame->curNewIsDatablock = isDatablock;
                     execIp += 3;
                 }
                 break;
             }
 
             case (uint32_t)DSOOpcode::OP_ADD_OBJECT: {
-                if (frame->curObject) {
-                    ScriptEngine::instance().addObject(frame->curObject);
+                // The object's fields are set; register it, under the enclosing
+                // object unless it is a root declaration.
+                const bool placeAtRoot = execIp + 1 < opcodes.size() && opcodes[execIp + 1] != 0;
+                auto* tsObjects = ScriptEngine::instance().ts();
+                if (frame->curNewObject && tsObjects) {
+                    ScriptObject* enclosing = placeAtRoot || frame->createStack.empty()
+                        ? nullptr : frame->createStack.back().obj;
+                    ScriptObject* obj = frame->curNewObject;
+                    const bool datablock = frame->curNewIsDatablock;
+                    VMContext::NewObject entry{obj, datablock, VMValue(0)};
+                    entry.id = datablock ? tsObjects->registerNewDatablock(obj)
+                                         : tsObjects->registerNewObject(obj, enclosing);
+                    // A redeclared datablock is merged into the existing one and freed.
+                    if (datablock) entry.obj = ScriptEngine::instance().findDataBlock(obj->name.c_str());
+                    frame->createStack.push_back(entry);
+                    frame->curNewObject = nullptr;
                 }
+                execIp += 1;  // placeAtRoot flag
                 break;
             }
 
             case (uint32_t)DSOOpcode::OP_END_OBJECT: {
-                frame->curObject = nullptr;
+                const bool placeAtRoot = execIp + 1 < opcodes.size() && opcodes[execIp + 1] != 0;
+                VMValue id(0);
+                if (!frame->createStack.empty()) {
+                    id = frame->createStack.back().id;
+                    frame->createStack.pop_back();
+                }
+                // A root `new` is an expression yielding the object's id.
+                if (placeAtRoot) stack.push(id);
+                execIp += 1;  // placeAtRoot flag
                 break;
             }
 
-            case (uint32_t)DSOOpcode::OP_SETCUROBJECT:
-            case (uint32_t)DSOOpcode::OP_SETCUROBJECT_NEW: {
+            case (uint32_t)DSOOpcode::OP_SETCUROBJECT: {
                 // Pop object name from stack
                 if (!stack.empty()) {
                     std::string name = stack.top().toString();
@@ -1493,6 +1616,10 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                 }
                 break;
             }
+
+            case (uint32_t)DSOOpcode::OP_SETCUROBJECT_NEW:
+                frame->curObject = frame->curNewObject;
+                break;
 
             case (uint32_t)DSOOpcode::OP_SETCURFIELD: {
                 if (execIp + 1 < opcodes.size()) {
@@ -1508,10 +1635,9 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
             case (uint32_t)DSOOpcode::OP_SAVEFIELD_UINT:
             case (uint32_t)DSOOpcode::OP_SAVEFIELD_FLT:
             case (uint32_t)DSOOpcode::OP_SAVEFIELD_STR: {
-                if (frame->curObject && !stack.empty()) {
+                // Assignment is an expression: the value stays for the *_TO_NONE that follows.
+                if (frame->curObject && !stack.empty())
                     ScriptEngine::instance().setObjectField(frame->curObject, frame->curFieldName, stack.top());
-                    stack.pop();
-                }
                 break;
             }
 
@@ -1521,7 +1647,12 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                 if (frame->curObject) {
                     if (const auto* value = findObjectField(frame->curObject, frame->curFieldName))
                         stack.push(*value);
-                    else stack.push(VMValue(0));
+                    else if (const GuiControl* control = frame->curObject->name.empty() ? nullptr
+                                 : Engine::instance().guiRenderer().findControl(frame->curObject->name);
+                             control && control->fields.count(frame->curFieldName))
+                        // State the renderer keeps on a control (an AVI's `done`).
+                        stack.push(VMValue(control->fields.at(frame->curFieldName)));
+                    else stack.push(VMValue(""));  // an unset field is the empty string
                 }
                 break;
             }
@@ -1532,8 +1663,10 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     uint32_t target = opcodes[execIp + 1];
                     if (stack.top().toBool())
                         execIp = target;
-                    else
-                        execIp++;
+                    else {
+                        stack.pop();  // fall-through discards the tested value
+                        execIp += 2;
+                    }
                 } else execIp++;
                 continue;
             }
@@ -1543,8 +1676,10 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     uint32_t target = opcodes[execIp + 1];
                     if (!stack.top().toBool())
                         execIp = target;
-                    else
-                        execIp++;
+                    else {
+                        stack.pop();  // fall-through discards the tested value
+                        execIp += 2;
+                    }
                 } else execIp++;
                 continue;
             }
@@ -1577,24 +1712,13 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
             // ── Array variable access ──
             case (uint32_t)DSOOpcode::OP_SETCURVAR_ARRAY:
             case (uint32_t)DSOOpcode::OP_SETCURVAR_ARRAY_CREATE: {
-                // Pop array index from stack
-                if (!stack.empty()) {
-                    frame->curArrayKey = stack.top().toString();
-                    stack.pop();
-                }
-                // Followed by the variable name (same as SETCURVAR)
-                if (execIp + 1 < opcodes.size()) {
-                    uint32_t idx = identifierIndex(execIp + 1, opcodes[execIp + 1]);
-                    const char* name = "";
-                    if (idx < dso->globalStrings.size()) name = &dso->globalStrings[idx];
-                    if (name[0] == '$')
-                        frame->curVarName = name + 1;
-                    else if (name[0] == '%')
-                        frame->curVarName = std::string("%") + (name + 1);
-                    else
-                        frame->curVarName = name;
-                }
-                execIp++;
+                // The element's variable is the array name joined with its index
+                // ($a[1,2] is $a1_2); there is no operand.
+                std::string full;
+                if (!stack.empty()) { full = stack.top().toString(); stack.pop(); }
+                frame->curArrayKey.clear();
+                if (!full.empty() && full[0] == '$') frame->curVarName = full.substr(1);
+                else frame->curVarName = full;
                 break;
             }
 
@@ -1620,22 +1744,19 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
             }
 
             // ── String builder append ops ──
-            case (uint32_t)DSOOpcode::OP_ADVANCE_STR_APPENDCHAR: {
-                if (!stack.empty()) {
-                    int32_t ch = stack.top().toInt();
-                    stack.pop();
-                    frame->strBuilder += (char)ch;
-                }
-                break;
-            }
-
-            case (uint32_t)DSOOpcode::OP_ADVANCE_STR_COMMA: {
-                frame->strBuilder += ",";
-                break;
-            }
-
+            case (uint32_t)DSOOpcode::OP_ADVANCE_STR_APPENDCHAR:
+            case (uint32_t)DSOOpcode::OP_ADVANCE_STR_COMMA:
             case (uint32_t)DSOOpcode::OP_ADVANCE_STR_NUL: {
-                // Null terminator - no-op for C++ strings
+                // Append a character to the current string and finish the segment.
+                // The character is an operand for APPENDCHAR; array indices join with '_'.
+                char ch = '_';
+                if (op == (uint32_t)DSOOpcode::OP_ADVANCE_STR_APPENDCHAR) {
+                    ch = execIp + 1 < opcodes.size() ? (char)opcodes[execIp + 1] : '\0';
+                    execIp += 1;
+                } else if (op == (uint32_t)DSOOpcode::OP_ADVANCE_STR_NUL) ch = '\0';
+                std::string current = strCurrent();
+                current.push_back(ch);
+                strAdvance(std::move(current));
                 break;
             }
 
@@ -4392,6 +4513,13 @@ bool ScriptEngine::init() {
             if (args.empty()) return VMValue("");
             std::string pattern = args[0].toString();
             Engine::instance().fs().listFiles(pattern.c_str(), s_fileList);
+            // Compiled-only installs (the demo) hold name.cs.dso / name.gui.dso: a search for a
+            // script pattern also finds those, reported under the source name exec() resolves.
+            if (pattern.size() < 4 || pattern.compare(pattern.size() - 4, 4, ".dso") != 0) {
+                std::vector<std::string> compiled;
+                Engine::instance().fs().listFiles((pattern + ".dso").c_str(), compiled);
+                for (auto& f : compiled) s_fileList.push_back(f.substr(0, f.size() - 4));
+            }
             const std::string outDir = Console::instance().getStringVariable("outputDir", "");
             const std::string modPath = Console::instance().getStringVariable("modPath", "base");
             if (!outDir.empty()) {
@@ -4521,6 +4649,10 @@ bool ScriptEngine::init() {
             std::string src((const char*)data.data(), data.size());
             auto* ts = Engine::instance().script().ts();
             if (ts) { ts->executeNested(src, execPath); }
+        } else if (auto* tsDso = Engine::instance().script().ts();
+                   tsDso && fs.fileExists((logicalPath + ".dso").c_str())) {
+            // Compiled-only installs (the demo) have name.cs.dso but no name.cs.
+            return tsDso->executeFile(logicalPath);
         } else {
             auto* ts = Engine::instance().script().ts();
             const std::string function = ts ? ts->currentFunction() : std::string();

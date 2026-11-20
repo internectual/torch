@@ -873,6 +873,78 @@ VMValue TorqueScript::Impl::parseStatement() {
     }
 }
 
+// Object creation shared by the source interpreter and the DSO VM.
+void TorqueScript::nameNewObject(ScriptObject* obj) {
+    // Auto-generate a name for unnamed controls.
+    if (obj->name.empty() && (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 ||
+                               obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
+                               obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl")) {
+        static uint32_t guiCounter = 0;
+        obj->name = "_unnamed" + std::to_string(guiCounter++);
+    }
+}
+
+VMValue TorqueScript::registerNewDatablock(ScriptObject* object) {
+    auto& engine = ScriptEngine::instance();
+    // OP_CREATE_OBJECT: a datablock declared again under its name is the
+    // same datablock, its fields set anew (a different class is refused).
+    ScriptObject* existing = engine.findDataBlock(object->name);
+    const bool redeclared = existing && strcasecmp(existing->className.c_str(), object->className.c_str()) != 0;
+    if (redeclared)
+        Console::instance().printf(LogLevel::Error, "Cannot re-declare data block %s with a different class.",
+                                   object->name.c_str());
+    if (existing) {
+        const bool reuse = !redeclared;
+        if (reuse) {
+            for (auto& [field, value] : object->fields) existing->fields[field] = value;
+            engine.dataBlockModified(existing);
+        }
+        delete object;
+        return reuse ? VMValue(existing->id) : VMValue(0);
+    }
+    // Datablocks take ids from the datablock range.
+    engine.assignDatablockId(object);
+    engine.addObject(object);
+    engine.registerDataBlock(object);
+    setGlobal("$" + object->name, VMValue(object->name));
+    setGlobal(object->name, VMValue(object->name));
+    return VMValue(object->id);
+}
+
+VMValue TorqueScript::registerNewObject(ScriptObject* obj, ScriptObject* enclosing) {
+    // OP_ADD_OBJECT: a nested object joins the enclosing SimGroup/SimSet
+    // (GUI controls link to their parent control); a top-level one
+    // joins the group named by $instantGroup.
+    auto& engine = ScriptEngine::instance();
+    engine.addObject(obj);
+    if (enclosing == obj) enclosing = nullptr;
+    if (enclosing && engine.isSimSet(enclosing)) {
+        engine.addToSet(enclosing, obj);
+        // GuiControl is a SimGroup; the GUI renderer also follows the
+        // declared parent link.
+        // By id, not name: a dialog the script builds again under the same name (the stock login
+        // dialog is rebuilt on every StartLoginProcess) must not adopt the old copy's children.
+        if (EngineClasses::isA(enclosing->className, "GuiControl") ||
+            !EngineClasses::isEngineClass(enclosing->className))
+            obj->internals["parent"] = VMValue(engine.objectKey(enclosing));
+    } else if (enclosing) {
+        obj->internals["parent"] = VMValue(engine.nameOrId(engine.objectKey(enclosing)));
+    } else if (ScriptObject* instant = engine.findObject(getGlobal("$instantGroup").toString().c_str());
+               instant && engine.isSimGroup(instant)) {
+        engine.addToSet(instant, obj);
+    }
+
+    // Set globals so script can reference the object by name (both $name and bare name)
+    if (!obj->name.empty()) {
+        setGlobal("$" + obj->name, VMValue(obj->name));
+        impl->globals[obj->name] = VMValue(obj->name);
+        impl->globalIndex.emplace(toLower(obj->name), obj->name);
+    }
+    engine.objectAdded(obj);
+    // new returns the SimObject id.
+    return VMValue(engine.objectId(obj));
+}
+
 VMValue TorqueScript::Impl::parseDatablock() {
     nextToken(); // datablock
     TSToken classToken = nextToken();
@@ -895,10 +967,6 @@ VMValue TorqueScript::Impl::parseDatablock() {
     // same datablock, its fields set anew (a different class is refused).
     auto& engine = ScriptEngine::instance();
     ScriptObject* existing = engine.findDataBlock(nameToken.text);
-    const bool redeclared = existing && strcasecmp(existing->className.c_str(), classToken.text.c_str()) != 0;
-    if (redeclared)
-        Console::instance().printf(LogLevel::Error, "Cannot re-declare data block %s with a different class.",
-                                   nameToken.text.c_str());
     auto* object = new ScriptObject;
     object->className = classToken.text;
     object->name = nameToken.text;
@@ -942,22 +1010,7 @@ VMValue TorqueScript::Impl::parseDatablock() {
         match(TSTokenType::RBrace);
     }
 
-    if (existing) {
-        const bool reuse = !redeclared;
-        if (reuse) {
-            for (auto& [field, value] : object->fields) existing->fields[field] = value;
-            engine.dataBlockModified(existing);
-        }
-        delete object;
-        return reuse ? VMValue(existing->id) : VMValue(0);
-    }
-    // Datablocks take ids from the datablock range.
-    engine.assignDatablockId(object);
-    engine.addObject(object);
-    engine.registerDataBlock(object);
-    outer->setGlobal("$" + object->name, VMValue(object->name));
-    outer->setGlobal(object->name, VMValue(object->name));
-    return VMValue(object->id);
+    return outer->registerNewDatablock(object);
 }
 
 VMValue TorqueScript::Impl::parseBlock() {
@@ -2059,7 +2112,11 @@ VMValue TorqueScript::Impl::parsePostfix() {
                     val = VMValue(live);
                 } else if (obj) {
                     auto* field = findField(obj, lastFieldName);
+                    const GuiControl* control = field || obj->name.empty() ? nullptr
+                        : Engine::instance().guiRenderer().findControl(obj->name);
                     if (field) val = *field;
+                    else if (control && control->fields.count(lastFieldName))
+                        val = VMValue(control->fields.at(lastFieldName));  // renderer state, e.g. an AVI's done
                     else val = VMValue("");
                 } else {
                     val = VMValue("");
@@ -2213,7 +2270,9 @@ VMValue TorqueScript::Impl::parsePrimary() {
                             "TS: skipping circular exec '%s'", normalized.c_str());
                         return VMValue(1);
                     }
-                    if (Engine::instance().fs().fileExists(normalized.c_str()))
+                    // Compiled-only installs (the demo) ship name.cs.dso without name.cs.
+                    if (Engine::instance().fs().fileExists(normalized.c_str()) ||
+                        Engine::instance().fs().fileExists((normalized + ".dso").c_str()))
                         return outer->executeFile(normalized);
                     const std::string function = callNames.empty()
                         ? std::string() : " [" + callNames.back() + "]";
@@ -2381,13 +2440,7 @@ VMValue TorqueScript::Impl::parsePrimary() {
             auto* obj = new ScriptObject;
             obj->className = className.text;
             if (!args.empty()) obj->name = args[0].toString();
-            // Auto-generate name for unnamed controls
-            if (obj->name.empty() && (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 ||
-                                       obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
-                                       obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl")) {
-                static uint32_t guiCounter = 0;
-                obj->name = "_unnamed" + std::to_string(guiCounter++);
-            }
+            outer->nameNewObject(obj);
 
             // Track parent-child for GUI controls (Gui*, Shell*, GameTSCtrl)
             bool isGuiControl = (obj->className.find("Gui") == 0) ||
@@ -2454,38 +2507,8 @@ VMValue TorqueScript::Impl::parsePrimary() {
                 if (peekToken().type == TSTokenType::RBrace) nextToken();
             }
 
-            // OP_ADD_OBJECT: a nested object joins the enclosing SimGroup/SimSet
-            // (GUI controls link to their parent control); a top-level one
-            // joins the group named by $instantGroup.
-            auto& engine = ScriptEngine::instance();
-            engine.addObject(obj);
             ScriptObject* enclosing = guiParentStack.empty() ? nullptr : guiParentStack.back();
-            if (enclosing == obj) enclosing = nullptr;
-            if (enclosing && engine.isSimSet(enclosing)) {
-                engine.addToSet(enclosing, obj);
-                // GuiControl is a SimGroup; the GUI renderer also follows the
-                // declared parent link.
-                // By id, not name: a dialog the script builds again under the same name (the stock login
-                // dialog is rebuilt on every StartLoginProcess) must not adopt the old copy's children.
-                if (EngineClasses::isA(enclosing->className, "GuiControl") ||
-                    !EngineClasses::isEngineClass(enclosing->className))
-                    obj->internals["parent"] = VMValue(engine.objectKey(enclosing));
-            } else if (enclosing) {
-                obj->internals["parent"] = VMValue(engine.nameOrId(engine.objectKey(enclosing)));
-            } else if (ScriptObject* instant = engine.findObject(outer->getGlobal("$instantGroup").toString().c_str());
-                       instant && engine.isSimGroup(instant)) {
-                engine.addToSet(instant, obj);
-            }
-
-            // Set globals so script can reference the object by name (both $name and bare name)
-            if (!obj->name.empty()) {
-                outer->setGlobal("$" + obj->name, VMValue(obj->name));
-                globals[obj->name] = VMValue(obj->name);
-                globalIndex.emplace(toLower(obj->name), obj->name);
-            }
-            engine.objectAdded(obj);
-            // new returns the SimObject id.
-            return VMValue(engine.objectId(obj));
+            return outer->registerNewObject(obj, enclosing);
         }
 
         default:
@@ -2767,6 +2790,38 @@ void TorqueScript::Impl::parseArgumentList(std::vector<VMValue>& args) {
     }
 }
 
+bool TorqueScript::executeDsoBytes(const std::vector<uint8_t>& dsoData, const std::string& dsoPath,
+                                   const std::string& scriptPath) {
+    auto& engine = ScriptEngine::instance();
+    if (!engine.vm() || !engine.vm()->loadScript(dsoData.data(), dsoData.size(), dsoPath.c_str()))
+        return false;
+    Console::instance().printf(LogLevel::Debug, "TS: DSO loaded successfully: %s", dsoPath.c_str());
+    // Register this file's functions (the one just loaded is last).
+    DSOFile* loaded = engine.vm()->loadedScripts().back();
+    for (auto& fn : loaded->functions) {
+        std::string fullName = fn.ns.empty() ? fn.name : fn.ns + "::" + fn.name;
+        if (!fn.package.empty()) {
+            impl->packageFunctions[toLower(fn.package)][fullName] = TSFunc{};
+            auto& stub = impl->packageFunctions[toLower(fn.package)][fullName];
+            stub.params = fn.argNames;
+            stub.filename = scriptPath;
+            stub.isDSO = true;
+            stub.dsoFunc = &fn;
+        } else if (impl->functions.find(fullName) == impl->functions.end()) {
+            TSFunc stub;
+            stub.params = fn.argNames;
+            stub.filename = scriptPath;
+            stub.isDSO = true;
+            stub.dsoFunc = &fn;
+            impl->functions[fullName] = stub;
+        }
+    }
+    // A compiled file's statements (datablocks, objects, globals, package
+    // activation) run when it is exec'd, in order, with the declarations.
+    engine.vm()->executeTopLevel(loaded);
+    return true;
+}
+
 // === Execution ===
 VMValue TorqueScript::execute(const std::string& source, const std::string& filename) {
     // Reentrancy guard: if an execution is already in flight (e.g. a click
@@ -2950,29 +3005,7 @@ VMValue TorqueScript::executeFile(const std::string& path) {
             // payload is malformed, discard it and execute the source.
             if (!sourceCache) {
                 Console::instance().printf(LogLevel::Debug, "TS: loading DSO '%s' (%zu bytes)", dsoPath.c_str(), dsoData.size());
-                auto& engine = ScriptEngine::instance();
-                if (engine.vm() && engine.vm()->loadScript(dsoData.data(), dsoData.size(), dsoPath.c_str())) {
-                Console::instance().printf(LogLevel::Debug, "TS: DSO loaded successfully: %s", dsoPath.c_str());
-                for (auto& dso : engine.vm()->loadedScripts()) {
-                    for (auto& fn : dso->functions) {
-                        std::string fullName = fn.ns.empty() ? fn.name : fn.ns + "::" + fn.name;
-                            if (!fn.package.empty()) {
-                                impl->packageFunctions[toLower(fn.package)][fullName] = TSFunc{};
-                                auto& stub = impl->packageFunctions[toLower(fn.package)][fullName];
-                                stub.params = fn.argNames;
-                                stub.filename = scriptPath;
-                                stub.isDSO = true;
-                                stub.dsoFunc = &fn;
-                            } else if (impl->functions.find(fullName) == impl->functions.end()) {
-                            TSFunc stub;
-                            stub.params = fn.argNames;
-                             stub.filename = scriptPath;
-                            stub.isDSO = true;
-                            stub.dsoFunc = &fn;
-                            impl->functions[fullName] = stub;
-                        }
-                    }
-                }
+                if (executeDsoBytes(dsoData, dsoPath, scriptPath)) {
                     impl->loadingFiles.erase(scriptPath);
                     return VMValue(1);
                 }
@@ -2983,6 +3016,12 @@ VMValue TorqueScript::executeFile(const std::string& path) {
     // Fall back to loading source
     std::vector<uint8_t> data;
     if (!Engine::instance().fs().readFile(scriptPath.c_str(), data)) {
+        // Retail demo installs ship compiled scripts only (no .cs/.gui source).
+        std::vector<uint8_t> compiled = Engine::instance().fs().read(dsoPath.c_str());
+        if (!compiled.empty() && executeDsoBytes(compiled, dsoPath, scriptPath)) {
+            impl->loadingFiles.erase(scriptPath);
+            return VMValue(1);
+        }
         Console::instance().printf(LogLevel::Error, "TS: cannot open script file '%s'", scriptPath.c_str());
         impl->loadingFiles.erase(scriptPath);
         return {};

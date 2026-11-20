@@ -111,6 +111,14 @@ public:
 
     // Nested exec: save outer state, execute source, restore outer state, return result
     VMValue executeNested(const std::string& source, const std::string& path);
+    // Loads compiled bytecode (a retail or Torch-built .dso), registers its
+    // functions and runs its top-level code. False if the VM rejects the file.
+    // Object creation shared with the DSO VM (see the .cpp).
+    void nameNewObject(ScriptObject* obj);
+    VMValue registerNewObject(ScriptObject* obj, ScriptObject* enclosing);
+    VMValue registerNewDatablock(ScriptObject* object);
+    bool executeDsoBytes(const std::vector<uint8_t>& dsoData, const std::string& dsoPath,
+                         const std::string& scriptPath);
     bool writeCompileDependencyManifest(const std::string& dsoPath,
                                         const std::string& sourcePath);
 

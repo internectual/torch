@@ -170,6 +170,7 @@ set(TORCH_ENGINE_SOURCES
     src/fs/vl2_archive.cpp
     src/fs/zip_archive.cpp
     src/script/dso_reader.cpp
+    src/script/dso_opmap.cpp
     src/script/script_engine.cpp
     src/script/render_modifiers.cpp
     src/postfx/postfx_runtime.cpp
@@ -624,6 +625,7 @@ torch_add_unit_test(torch_dso_reader_test torch_dso_reader
     tests/dso_reader_test.cpp
     tests/console_stub.cpp
     src/script/dso_reader.cpp
+    src/script/dso_opmap.cpp
 )
 
 torch_add_unit_test(torch_decal_runtime_test torch_decal_runtime tests/decal_runtime_test.cpp)
@@ -686,6 +688,14 @@ add_test(NAME torch_script_dso_roundtrip
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/script_dso_roundtrip_test.sh
         $<TARGET_FILE:torch>)
 set_tests_properties(torch_script_dso_roundtrip PROPERTIES TIMEOUT 45)
+
+add_executable(torch_dso_opmap_probe tests/dso_opmap_probe.cpp tests/console_stub.cpp
+    src/script/dso_reader.cpp src/script/dso_opmap.cpp)
+torch_configure_unit_test(torch_dso_opmap_probe)
+add_test(NAME torch_dso_opmap_targets
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/dso_opmap_targets_test.sh
+        $<TARGET_FILE:torch_dso_opmap_probe> ${CMAKE_CURRENT_SOURCE_DIR}/torque-dso.js)
+set_tests_properties(torch_dso_opmap_targets PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
 
 add_test(NAME torch_mouse_device
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/mouse_device_test.sh
