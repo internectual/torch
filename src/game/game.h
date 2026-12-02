@@ -1061,6 +1061,20 @@ public:
     // Each demo ghost's shape frame (model x upOrientation) as last drawn:
     // Player::getRenderEyeTransform's rotation when mounted.
     std::unordered_map<int, MatrixF> demoShapeFrames;
+    // hook.render.view_screens: the followed player's HUD, drawn to a texture each frame
+    // and shown on that player's screen in the world on the next frame.
+    unsigned viewScreenFbo = 0, viewScreenTexture = 0;
+    int viewScreenWidth = 0, viewScreenHeight = 0;
+    bool viewScreenHudReady = false;
+    void captureViewScreenHud();
+    int viewScreenFollowedGhost() const;
+    // The world from the followed player's eye, rendered by a second Game::render.
+    unsigned viewScreenPictureFbo = 0, viewScreenPicture = 0, viewScreenPictureDepth = 0;
+    int viewScreenPictureW = 0, viewScreenPictureH = 0;
+    bool viewPassActive_ = false;
+    Point3F viewPassEye_{}, viewPassTarget_{};  // Torque space
+    int viewPassHide_ = -1;
+    bool renderViewScreenPicture(int ghostIndex, const Point3F& eyeYUp, const Point3F& aimTorque);
     // The recorder's mHead.z (freelook yaw) and whether it pilots a vehicle.
     float demoHeadZ = 0.0f;
     bool demoPiloting = false;

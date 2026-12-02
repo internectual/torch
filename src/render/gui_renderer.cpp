@@ -5982,7 +5982,12 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                      // A file replay's local Player is not the recorder. For
                      // team IFF use the recorded viewer and target groups;
                      // leave live masks and unassigned targets as before.
-                     const bool recordedTeamIFF = game.isDemoPlaying() && !game.isLiveClient() &&
+                     // A live client never receives the server's friendly masks
+                     // (they are script state on the server), so its
+                     // Player.team() fallback would call every teammate an enemy.
+                     // Same group is the friend test there until a mask exists.
+                     const bool recordedTeamIFF = game.isDemoPlaying() &&
+                         (!game.isLiveClient() || game.getTargetFriendlyMask(listenerGroup) == 0) &&
                          listenerGroup > 0 && targetGroup > 0;
                      const bool friendUnit = recordedTeamIFF ? listenerGroup == targetGroup :
                          game.isTargetFriendly(listenerGroup, targetGroup);
@@ -6010,6 +6015,19 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                                       ((*packed >> 24) & 0xff) / 255.0f};
                          }
                      }
+                    if (playerMarker && std::getenv("TORCH_NET_TRACE")) {
+                        static std::map<int, std::string> lastTraced;
+                        char line[200];
+                        snprintf(line, sizeof(line), "viewer group %d, target group %d, friend=%d, color=%08x, live=%d",
+                                 listenerGroup, targetGroup, (int)friendUnit,
+                                 (unsigned)(color.r * 255.0f) | (unsigned)(color.g * 255.0f) << 8 | (unsigned)(color.b * 255.0f) << 16,
+                                 connection ? 1 : 0);
+                        auto& last = lastTraced[ghostIndex];
+                        if (last != line) {
+                            last = line;
+                            Console::instance().printf(LogLevel::Info, "NavHud player %d: %s", ghostIndex, line);
+                        }
+                    }
                     // The *BeaconColor fields tint deployed beacons only; every
                     // other marker takes its sensor group's colour.
                      if (ghost->className.find("Beacon") != std::string::npos) {
@@ -6159,6 +6177,19 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                          const bool inRange = HudParity::targetAcquisitionWithinDistance(
                              dist, Engine::instance().game().world().visibleDistance);
                          pm.screenDist = projection->edge || !inRange ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
+                        if (std::getenv("TORCH_NET_TRACE")) {
+                            static std::map<int, std::string> lastAcquire;
+                            char line[240];
+                            snprintf(line, sizeof(line), "name='%s' targetId=%d dist=%.0f visibleDistance=%.0f inRange=%d edge=%d reticleDist=%.0f",
+                                     ghost->playerName.c_str(), ghost->targetId, dist,
+                                     Engine::instance().game().world().visibleDistance, (int)inRange,
+                                     (int)projection->edge, std::min(pm.screenDist, 99999.0f));
+                            auto& last = lastAcquire[ghostIndex];
+                            if (last != line) {
+                                last = line;
+                                Console::instance().printf(LogLevel::Info, "NavHud acquire %d: %s", ghostIndex, line);
+                            }
+                        }
                         targetMarks.push_back(pm);
                         return;
                     }

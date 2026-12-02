@@ -898,6 +898,14 @@ void Connection::update() {
                                 targetCb(&event.targetInfo, event.targetInfo.targetId);
                              if ((event.hasAudio || event.hasVoiceStream) && audioCb)
                                  audioCb(event);
+                             if (event.hasTargetInfo && getenv("TORCH_NET_TRACE"))
+                                 Console::instance().printf(LogLevel::Info,
+                                     "NET target info %u: name=%s%s type=%s%s group=%s%d flags=%s%u",
+                                     (unsigned)event.targetInfo.targetId,
+                                     event.targetInfo.hasName ? "" : "(unset)", event.targetInfo.name.c_str(),
+                                     event.targetInfo.hasType ? "" : "(unset)", event.targetInfo.type.c_str(),
+                                     event.targetInfo.hasSensorGroup ? "" : "(unset)", event.targetInfo.sensorGroup,
+                                     event.targetInfo.hasRenderFlags ? "" : "(unset)", (unsigned)event.targetInfo.renderFlags);
                              if (event.hasTargetInfo) {
                                 auto& target = impl->nativeTargets[event.targetInfo.targetId];
                                 target.targetId = event.targetInfo.targetId;

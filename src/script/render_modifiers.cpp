@@ -91,10 +91,15 @@ void RenderModifiers::reload() {
     rules_.clear();
     auto& options = HookOptions::instance();
     struct Source { std::string path; bool frameOnly; };
-    std::vector<Source> sources = {{options.get("render.datablock_rules"), false},
-                                   {options.get("render.object_rules"), true}};
-    if (const char* legacy = getenv("T2LAUNCH_DATABLOCK_CONFIG"); legacy && *legacy)
-        sources.push_back({legacy, false});
+    // Each file has its own switch; the path stays so a file can be turned off and on again.
+    std::vector<Source> sources;
+    if (options.getBool("render.datablock_rules_enabled")) {
+        sources.push_back({options.get("render.datablock_rules"), false});
+        if (const char* legacy = getenv("T2LAUNCH_DATABLOCK_CONFIG"); legacy && *legacy)
+            sources.push_back({legacy, false});
+    }
+    if (options.getBool("render.object_rules_enabled"))
+        sources.push_back({options.get("render.object_rules"), true});
     for (const auto& source : sources) {
         if (source.path.empty()) continue;
         std::string text;

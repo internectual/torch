@@ -22,6 +22,7 @@
 #include "render/environment_commands.h"
 #include "render/projected_shadows.h"
 #include "render/object_cull.h"
+#include "render/view_screen.h"
 #include "core/hook_options.h"
 #include "render/dif_lighting_instance.h"
 #include "game/timeline_random.h"
@@ -9224,7 +9225,7 @@ void Game::render(float dt) {
     auto applyShapeBaseAudio = [&](GhostEntry& ghost, int ghostIndex, const Vec3& position,
                                    const std::map<uint32_t, ParsedDataBlock>& blocks) {
         auto& audio = eng.audio();
-        if (!audio.isInitialized()) return;
+        if (viewPassActive_ || !audio.isInitialized()) return;
         for (int slot = 0; slot < 4; ++slot) {
             const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ghostIndex)) << 3) |
                                  static_cast<uint64_t>(slot);
@@ -9740,7 +9741,15 @@ void Game::render(float dt) {
         camTarget = {0, 6, 1};
     }
     // Apply camera shake
-    const Point3F nativeShake = w ? w->cameraShakeOffset(camPos) : Point3F{};
+    // The view-screen pass renders from a player's eye: Torque-space camera, no shake.
+    if (viewPassActive_) {
+        camPos = viewPassEye_;
+        camTarget = viewPassTarget_;
+        // Orbit, chase and authored cameras above mark their position as already Y-up; this one
+        // is Torque space and must still be converted below.
+        if (!getenv("TORCH_VIEWSCREEN_NOFIX")) cameraCoordinatesConverted = false;
+    }
+    const Point3F nativeShake = w && !viewPassActive_ ? w->cameraShakeOffset(camPos) : Point3F{};
     Point3F finalCam = {camPos.x + nativeShake.x,
                         camPos.y + nativeShake.y,
                         camPos.z + nativeShake.z};
@@ -9760,7 +9769,7 @@ void Game::render(float dt) {
     // GameConnection::getControlCameraTransform: out of first person (and
     // not on a first-person-only object), the view is the oldest frame of
     // the chase queue; the queue moves on only when time passes.
-    if (demoPlaying && !cameraOverride && !chaseQueue.frames.empty() && !demoRecordedFirstPerson) {
+    if (demoPlaying && !viewPassActive_ && !cameraOverride && !chaseQueue.frames.empty() && !demoRecordedFirstPerson) {
         bool firstPersonOnly = false;
         if (const GhostEntry* control = demoParser && controlGhostIndex >= 0
                 ? demoParser->getGhostTracker().getGhost(controlGhostIndex) : nullptr;
@@ -9783,7 +9792,7 @@ void Game::render(float dt) {
     // Apply FOV from demo stream if available. The free camera is the viewer's
     // own, so it keeps their FOV rather than the recording's zoom.
     float savedFov = r.config().fov;
-    if (demoPlaying && !freeCamActive && demoCameraFov > 0 && demoCameraFov < 180) {
+    if (demoPlaying && !viewPassActive_ && !freeCamActive && demoCameraFov > 0 && demoCameraFov < 180) {
         r.config().fov = demoCameraFov;
     }
     r.setCamera(finalCam, camTarget, {0, 1, 0});
@@ -9806,6 +9815,7 @@ void Game::render(float dt) {
     if (profileDemo) glFinish();
     double zoneAt = Timer::now();
     const auto zoneMark = [&](FrameTelemetry::Zone zone) {
+        if (viewPassActive_) return;
         if (profileDemo) glFinish();
         const double now = Timer::now();
         FrameTelemetry::get().zone(zone, (now - zoneAt) * 1000.0);
@@ -9823,8 +9833,8 @@ void Game::render(float dt) {
                             eng.guiRenderer().contentShowsWorld();
     if (!shapeViewerActive && !testShapeLoaded && worldShown) {
         const char* dynShadows = Console::instance().getStringVariable("enableDynamicShadows", "1");
-        r.shadowsActive = false;
-        if (r.shadowEnabled() && (!dynShadows || atoi(dynShadows) != 0)) {
+        if (!viewPassActive_) r.shadowsActive = false;
+        if (!viewPassActive_ && r.shadowEnabled() && (!dynShadows || atoi(dynShadows) != 0)) {
             // Compute scene bounds from terrain
             Point3F sceneCenter = {0, 0, 0};
             float sceneRadius = 500.0f;
@@ -9904,7 +9914,7 @@ void Game::render(float dt) {
         }
         r.shadowsActive = true;
     }
-    else {
+    else if (!viewPassActive_) {
         r.shadowsActive = false;
     }
 
@@ -10232,6 +10242,7 @@ void Game::render(float dt) {
             const GhostEntry* g = gt.getGhost(idx);
             r.shadowCapture = nullptr;
             if (!g) continue;
+            if (viewPassActive_ && idx == viewPassHide_) continue;  // their own view has no body in it
             struct ClassTimer {
                 const GhostEntry* ghost; int index; bool enabled;
                 double start = enabled ? Timer::now() : 0.0;
@@ -11482,7 +11493,7 @@ void Game::render(float dt) {
                         // sounds (soft, hard, metal, snow, then shallow,
                         // wading, underwater, bubbles; left then right) start at 2.
                         auto& audio = Engine::instance().audio();
-                        if ((terrainFirst || interiorHit) && audio.isInitialized()) {
+                        if ((terrainFirst || interiorHit) && !viewPassActive_ && audio.isInitialized()) {
                             const Point3F soundPos = Math::torquePointToYUp({rp.x, rp.y, rp.z});
                             auto play = [&](int slot) {
                                 const int index = 2 + slot * 2 + (left ? 0 : 1);
@@ -12587,6 +12598,117 @@ void Game::render(float dt) {
     if (!livePlayerJets.empty()) finishLivePlayerJets();
     if (!liveVehicleJets.empty()) finishLiveVehicleJets();
 
+    // hook.render.view_screens: each visible player's first-person view as a screen in
+    // the world, with a reticle where they aim. Client-local and off by default.
+    if (demoPlaying && demoParser && !demoMatchEnded && !viewPassActive_ && HookOptions::instance().getBool("render.view_screens")) {
+        const GhostTracker& screenGhosts = demoParser->getGhostTracker();
+        const auto& screenBlocks = demoParser->getInitialBlock().dataBlocks;
+        const float distance = HookOptions::instance().getFloat("render.view_screen_distance");
+        const float aspect = r.config().height > 0 ? (float)r.config().width / (float)r.config().height : 1.0f;
+        int drawn = 0;
+        // Whose screen gets the world picture: the followed player's, but when that screen is not
+        // in front of the camera (you look through it, as in first person online, or it is out of
+        // reach) the nearest other player's within 60 m, so there is always one to look at.
+        int pictureIdx = -1;
+        if (HookOptions::instance().getBool("render.view_screen_picture")) {
+            const int followedIdx = viewScreenFollowedGhost();
+            float best = 60.0f * 60.0f;
+            for (int idx : screenGhosts.getAllIndices()) {
+                const GhostEntry* g = screenGhosts.getGhost(idx);
+                if (!g || !ObserverParity::isPlayerClass(g->className) || !ObserverParity::isPositionReady(g->hasPosition)) continue;
+                const Vec3& at = g->hasRendered ? g->renderPos : g->position;
+                Point3F eye = Math::torquePointToYUp({at.x, at.y, at.z + 2.1f});
+                if (auto eyeIt = demoEyePositions.find(idx); eyeIt != demoEyePositions.end()) eye = eyeIt->second;
+                if (ViewScreen::cameraInsideView(finalCam, eye)) continue;
+                if (idx == followedIdx) { pictureIdx = idx; break; }
+                const float dx = eye.x - finalCam.x, dy = eye.y - finalCam.y, dz = eye.z - finalCam.z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best) { best = d2; pictureIdx = idx; }
+            }
+        }
+        if (getenv("TORCH_VIEWSCREEN_TRACE")) {
+            static int lastPicture = -2;
+            if (pictureIdx != lastPicture) {
+                lastPicture = pictureIdx;
+                const GhostEntry* pg = pictureIdx >= 0 ? screenGhosts.getGhost(pictureIdx) : nullptr;
+                const Vec3 pp = pg ? (pg->hasRendered ? pg->renderPos : pg->position) : Vec3{0, 0, 0};
+                Console::instance().printf(LogLevel::Info,
+                    "VIEWSCREEN picture on ghost %d (followed %d) at torque %.1f %.1f %.1f", pictureIdx,
+                    viewScreenFollowedGhost(), pp.x, pp.y, pp.z);
+            }
+        }
+        for (int idx : screenGhosts.getAllIndices()) {
+            const GhostEntry* g = screenGhosts.getGhost(idx);
+            if (!g || !ObserverParity::isPlayerClass(g->className) || !ObserverParity::isPositionReady(g->hasPosition)) continue;
+            if (drawn >= 64) break;
+            const Vec3& at = g->hasRendered ? g->renderPos : g->position;
+            Point3F aimTorque;
+            if (idx == controlGhostIndex && spectateGhostIndex < 0 && demoHasOrientation && g->mountObject < 0) {
+                // The recorder's look comes from its moves, not ghost updates.
+                const Vec3 view = T2Demo::cameraDirectionFromYawPitch(renderViewYaw() + renderHeadZ(), renderViewPitch());
+                aimTorque = {view.x, view.y, view.z};
+            } else {
+                float maxLookAngle = 0.0f;
+                if (g->hasDatablock) {
+                    auto data = screenBlocks.find((uint32_t)g->datablockId);
+                    if (data != screenBlocks.end()) maxLookAngle = data->second.decoded.playerMaxLookAngle;
+                }
+                aimTorque = playerAimDirection(g->bodyYaw, g->headYaw, g->headPitch, maxLookAngle);
+            }
+            Point3F eye = Math::torquePointToYUp({at.x, at.y, at.z + 2.1f});
+            if (auto eyeIt = demoEyePositions.find(idx); eyeIt != demoEyePositions.end()) eye = eyeIt->second;
+            if (ViewScreen::cameraInsideView(finalCam, eye)) continue;  // that is the view we are looking through
+            const ViewScreen::Screen screen =
+                ViewScreen::build(eye, Math::torquePointToYUp(aimTorque), 90.0f, aspect, distance);
+            if (!screen.valid) continue;
+            const ColorF edge{0.2f, 0.9f, 1.0f, 0.9f}, ray{0.2f, 0.9f, 1.0f, 0.45f};
+            for (int i = 0; i < 4; ++i) {
+                r.drawLine(screen.corner[i], screen.corner[(i + 1) % 4], edge);
+                r.drawLine(screen.eye, screen.corner[i], ray);
+            }
+            r.drawLine(screen.eye, screen.center, {1.0f, 0.25f, 0.2f, 0.8f});
+            const int followed = viewScreenFollowedGhost();
+            if (idx == pictureIdx && renderViewScreenPicture(idx, eye, aimTorque)) {
+                // The world from their eye (upside down in GL), then their HUD just in front of it.
+                r.drawTexturedQuad(screen.corner[0], screen.corner[1], screen.corner[2], screen.corner[3],
+                                   viewScreenPicture, {1, 1, 1, 1}, 0.0f, 1.0f, 1.0f, 0.0f, false);
+            }
+            if (idx == followed && viewScreenHudReady && viewScreenTexture) {
+                // The real PlayGui and NavHud, as captured last frame, nudged toward the eye.
+                Point3F c[4];
+                for (int i = 0; i < 4; ++i)
+                    c[i] = {screen.corner[i].x + (screen.eye.x - screen.corner[i].x) * 0.004f,
+                            screen.corner[i].y + (screen.eye.y - screen.corner[i].y) * 0.004f,
+                            screen.corner[i].z + (screen.eye.z - screen.corner[i].z) * 0.004f};
+                r.drawTexturedQuad(c[0], c[1], c[2], c[3], viewScreenTexture, {1, 1, 1, 1}, 0.0f, 1.0f, 1.0f, 0.0f, false);
+            } else if (idx != followed) {
+                // No HUD state is networked for other players: a crosshair and compass tape.
+                const auto sub = [](const Point3F& a, const Point3F& b) { return Point3F{a.x - b.x, a.y - b.y, a.z - b.z}; };
+                const Point3F halfRight = sub(screen.corner[1], screen.corner[0]);
+                const Point3F halfUp = sub(screen.corner[0], screen.corner[3]);
+                const auto at = [&](float x, float y) {  // x, y in -1..1 across the screen
+                    return Point3F{screen.center.x + halfRight.x * 0.5f * x + halfUp.x * 0.5f * y,
+                                   screen.center.y + halfRight.y * 0.5f * x + halfUp.y * 0.5f * y,
+                                   screen.center.z + halfRight.z * 0.5f * x + halfUp.z * 0.5f * y};
+                };
+                const ColorF hud{0.55f, 1.0f, 0.55f, 0.95f};
+                for (const float s : {-1.0f, 1.0f}) {
+                    r.drawLine(at(0.04f * s, 0), at(0.10f * s, 0), hud);
+                    r.drawLine(at(0, 0.07f * s), at(0, 0.18f * s), hud);
+                }
+                const Point3F aimYUp = Math::torquePointToYUp(aimTorque);
+                const float heading = std::atan2(aimYUp.x, -aimYUp.z) * 180.0f / 3.14159265f;
+                for (const auto& tick : ViewScreen::headingTicks(heading)) {
+                    const float len = tick.level == 2 ? 0.10f : tick.level == 1 ? 0.07f : 0.04f;
+                    r.drawLine(at(tick.x * 0.9f, 0.92f), at(tick.x * 0.9f, 0.92f - len), hud);
+                }
+                r.drawLine(at(0, 0.97f), at(0, 0.80f), {1, 1, 1, 0.9f});
+            }
+            r.drawSprite(screen.center, 0.08f * std::max(1.0f, distance * 0.5f), {1.0f, 0.2f, 0.15f, 1.0f});
+            ++drawn;
+        }
+    }
+
     // 3D demo path trail
     if (demoPlaying && demoPathCount > 1) {
         // Full path in dim green
@@ -12594,6 +12716,10 @@ void Game::render(float dt) {
     }
 
     zoneMark(FrameTelemetry::LiveGhosts);
+    if (viewPassActive_) {
+        r.endFrame();
+        return;
+    }
     if (eng.hasGuiRenderer())
         eng.guiRenderer().captureCommanderTv(commanderFeed);
     // The HUD switches to its 2D projection, so it draws after every 3D
@@ -12615,10 +12741,154 @@ void Game::render(float dt) {
         glEnable(GL_BLEND);
         eng2.guiRenderer().render();
         glEnable(GL_DEPTH_TEST);
+        captureViewScreenHud();
     }
     zoneMark(FrameTelemetry::Gui);
 
     r.endFrame();
+}
+
+// hook.render.view_screens: the world as one player sees it, drawn into a texture by running the
+// whole of Game::render again from their eye (viewPassActive_ switches off audio, shadow-map
+// regeneration, the HUD and GUI, camera shake and the viewed player's own body, and dt is 0 so
+// nothing advances). Returns false if it could not draw.
+bool Game::renderViewScreenPicture(int ghostIndex, const Point3F& eyeYUp, const Point3F& aimTorque) {
+    if (viewPassActive_ || !demoPlaying) return false;
+    auto& eng = Engine::instance();
+    auto& r = eng.renderer();
+    auto& cfg = r.config();
+    const int outW = eng.platform().drawableWidth(), outH = eng.platform().drawableHeight();
+    if (outW <= 0 || outH <= 0) return false;
+    const int height = std::min(540, outH);
+    const int width = std::max(1, (int)std::lround(height * (float)outW / (float)outH));
+    if (!viewScreenPictureFbo) glGenFramebuffers(1, &viewScreenPictureFbo);
+    if (!viewScreenPicture) glGenTextures(1, &viewScreenPicture);
+    if (!viewScreenPictureDepth) glGenRenderbuffers(1, &viewScreenPictureDepth);
+    if (width != viewScreenPictureW || height != viewScreenPictureH) {
+        GLint oldTexture;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+        glBindTexture(GL_TEXTURE_2D, viewScreenPicture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+        glBindRenderbuffer(GL_RENDERBUFFER, viewScreenPictureDepth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        GLint previous;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
+        glBindFramebuffer(GL_FRAMEBUFFER, viewScreenPictureFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, viewScreenPicture, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, viewScreenPictureDepth);
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)previous);
+        viewScreenPictureW = width;
+        viewScreenPictureH = height;
+    }
+    r.flushSpriteBatch();
+    GLint previousFbo, viewport[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glBindFramebuffer(GL_FRAMEBUFFER, viewScreenPictureFbo);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)previousFbo);
+        return false;
+    }
+    const int32_t savedW = cfg.width, savedH = cfg.height;
+    const float savedFov = cfg.fov;
+    const Point3F savedCamera = r.cameraPos, savedTarget = r.cameraTarget;
+    cfg.width = width; cfg.height = height; cfg.fov = 90.0f;
+    glViewport(0, 0, width, height);
+    r.beginFrame({0.0f, 0.0f, 0.0f, 1.0f});
+    // Torque space: the Y-up eye is (x, y, z) -> (x, -z, y).
+    viewPassEye_ = {eyeYUp.x, -eyeYUp.z, eyeYUp.y};
+    viewPassTarget_ = {viewPassEye_.x + aimTorque.x * 10.0f, viewPassEye_.y + aimTorque.y * 10.0f,
+                       viewPassEye_.z + aimTorque.z * 10.0f};
+    viewPassHide_ = ghostIndex;
+    viewPassActive_ = true;
+    render(0.0f);
+    viewPassActive_ = false;
+    viewPassHide_ = -1;
+    r.flushSpriteBatch();
+    cfg.width = savedW; cfg.height = savedH; cfg.fov = savedFov;
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)previousFbo);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    r.setCamera(savedCamera, savedTarget, {0, 1, 0});
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    return true;
+}
+
+// The player whose HUD this client has: the one being spectated, else the one an observer camera
+// orbits (live servers), else the control object.
+int Game::viewScreenFollowedGhost() const {
+    if (spectateGhostIndex >= 0) return spectateGhostIndex;
+    if (demoPlaying && demoObserveGhost >= 0) return demoObserveGhost;  // the chase camera
+    const int observed = getObservedGhostIndex();
+    return observed >= 0 ? observed : controlGhostIndex;
+}
+
+// hook.render.view_screens: draw the HUD again into a transparent texture so the followed
+// player's screen in the world can show it. It shows next frame; only the control or spectated
+// player's HUD state exists on this client.
+void Game::captureViewScreenHud() {
+    viewScreenHudReady = false;
+    if (!demoPlaying || mapperMode || !HookOptions::instance().getBool("render.view_screens")) return;
+    if (viewScreenFollowedGhost() < 0) return;
+    auto& eng = Engine::instance();
+    const int width = eng.platform().drawableWidth(), height = eng.platform().drawableHeight();
+    if (width <= 0 || height <= 0) return;
+    if (!viewScreenFbo) glGenFramebuffers(1, &viewScreenFbo);
+    if (!viewScreenTexture) glGenTextures(1, &viewScreenTexture);
+    if (width != viewScreenWidth || height != viewScreenHeight) {
+        GLint oldTexture;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+        glBindTexture(GL_TEXTURE_2D, viewScreenTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+        viewScreenWidth = width;
+        viewScreenHeight = height;
+        glBindFramebuffer(GL_FRAMEBUFFER, viewScreenFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, viewScreenTexture, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+    GLint previousFbo, viewport[4];
+    GLfloat clear[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+    glBindFramebuffer(GL_FRAMEBUFFER, viewScreenFbo);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        glViewport(0, 0, width, height);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        if (hud && (gameState == Playing || gameState == Dead)) hud->render(this);
+        glDisable(GL_DEPTH_TEST);
+        eng.guiRenderer().render();
+        glEnable(GL_DEPTH_TEST);
+        viewScreenHudReady = true;
+        if (std::getenv("TORCH_VIEWSCREEN_TRACE")) {
+            std::vector<uint8_t> px((size_t)width * height * 4);
+            glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            size_t lit = 0;
+            for (size_t i = 3; i < px.size(); i += 4) lit += px[i] != 0;
+            Console::instance().printf(LogLevel::Info, "view screen HUD capture %dx%d: %zu pixels with alpha",
+                                       width, height, lit);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)previousFbo);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glClearColor(clear[0], clear[1], clear[2], clear[3]);
 }
 
 void Game::startLocalGame(const char* map, std::vector<MisObject>* sceneObjects) {
@@ -13251,6 +13521,18 @@ void Game::connectToServer(const char* host, uint16_t port) {
                   applyLiveTargetInfoToGhost(*ghost, target != liveTargets.end() ? &target->second : nullptr);
               } else {
                   applyLiveTargetInfoToGhost(*ghost, nullptr);
+              }
+              if (ObserverParity::isPlayerClass(ghost->className) && std::getenv("TORCH_NET_TRACE")) {
+                  static std::map<int, std::string> lastTraced;
+                  char line[160];
+                  snprintf(line, sizeof(line), "target=%d known=%d name='%s' group=%d",
+                           ghost->targetId, ghost->targetId >= 0 && liveTargets.count((uint16_t)ghost->targetId) ? 1 : 0,
+                           ghost->playerName.c_str(), ghost->sensorGroup);
+                  auto& last = lastTraced[(int)update.index];
+                  if (last != line) {
+                      last = line;
+                      Console::instance().printf(LogLevel::Info, "NET player ghost %d: %s", (int)update.index, line);
+                  }
               }
               if (state->hasPosition) {
                   ghost->position = {state->position.x, state->position.y, state->position.z};
