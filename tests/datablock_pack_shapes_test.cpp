@@ -587,6 +587,23 @@ int main() {
         auto marker = roundTrip("MissionMarkerData", {{"catagory", "Misc"}, {"shapeFile", "octahedron.dts"}}, refs);
         CHECK(marker.decoded.shapeFile == "octahedron.dts");
     }
+    {   // Stock actor/image preload validates the mounted resource checksum.
+        for (const char* className : {"PlayerData", "ShapeBaseImageData"}) {
+            ScriptObject object;
+            object.className = className;
+            object.fields["computeCRC"] = VMValue("1");
+            object.fields["shapeFile"] = VMValue("test.dts");
+            TorqueBitWriter writer;
+            DataBlockPack::Context context(&object, writer, {}, [&](const std::string& asset) {
+                CHECK(asset == "test.dts");
+                return uint32_t{0xa14283dd};
+            });
+            (*DataBlockPack::find(className))(context);
+            V12BitStream stream(writer.data().data(), writer.data().size());
+            CHECK(stream.readFlag());
+            CHECK(stream.readUnsigned(32) == 0xa14283dd);
+        }
+    }
     {   // PlayerData: LightMaleHumanArmor
         auto r = roundTrip("PlayerData", lightMaleHumanArmor(), refs);
         const auto& d = r.decoded;

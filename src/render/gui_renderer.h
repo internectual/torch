@@ -111,6 +111,12 @@ inline HorizontalSlice horizontalSlice(int width, int states, int state) {
     // The state's inner rect, inside its one-pixel border.
     return {state * cellWidth + 1.0f, cellWidth - 2.0f};
 }
+
+// The Command Circuit uses one four-state atlas per tool, not the
+// shell checkbox atlas. Blue is selected; the middle cells have a glow.
+constexpr int commanderToolFrame(bool selected, bool hovered) {
+    return selected ? (hovered ? 1 : 3) : (hovered ? 2 : 0);
+}
 } // namespace GuiBitmapStatePolicy
 
 struct GuiControl {
@@ -368,6 +374,9 @@ public:
 
     GuiControl* getCanvas() { return canvas; }
     GuiControl* findControl(const std::string& name);
+    bool commanderTvAttached();
+    void captureCommanderTv(bool ready);
+    uint32_t commanderTvTexture() const { return commanderTvReady_ ? commanderTvFeed_.id : 0; }
     bool removeControl(const std::string& name);
     // Lay out a GuiFrameSetCtrl's row-major child cells from its offset lists.
     static void layoutFrameSet(GuiControl* control);
@@ -431,6 +440,8 @@ public:
     FadeState* getFadeState(const GuiControl* ctl, bool createIfMissing);
 
 private:
+    Texture commanderTvFeed_;
+    bool commanderTvReady_ = false;
     GuiControl* canvas{};
     GuiControl* focusedCtrl = nullptr;
     GuiControl* pressedCtrl = nullptr;

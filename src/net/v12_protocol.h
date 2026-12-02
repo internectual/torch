@@ -259,7 +259,8 @@ ClientEvent makeVoiceStreamEvent(uint8_t sequence, uint8_t codec, uint8_t stream
                                  const std::vector<std::array<uint8_t, 33>>& frames);
 std::vector<ClientEvent> buildRemoteCommandEvents(NetStringTable& strings,
                                                    const std::string& command,
-                                                   const std::vector<std::string>& args = {});
+                                                   const std::vector<std::string>& args = {},
+                                                   bool tagFirstArgument = false);
 
 class ProtocolState {
 public:

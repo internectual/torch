@@ -1,3 +1,5 @@
+#include "render/terrain_clip.h"
+#include "game/hud_clock.h"
 #include "fs/asset_policy.h"
 #include "net/v12_bitstream.h"
 #include "net/v12_protocol.h"
@@ -401,8 +403,7 @@ int main() {
     const auto boundedPacket = protocol.buildClientPacket(oversizedOptions);
     assert(boundedPacket.size() <= 450);
     V12BitWriter serverPrefixWriter;
-    serverPrefixWriter.writeUnsigned(0, 2); // server rate field width
-    for (int i = 0; i < 4; ++i) serverPrefixWriter.writeUnsigned(0, 7);
+    V12::writeRateInfo(serverPrefixWriter, {});
     serverPrefixWriter.writeUnsigned(42, 32); // last move ack
     serverPrefixWriter.writeFlag(false); // damage/whiteout
     serverPrefixWriter.writeFlag(false); // self lock state
@@ -539,6 +540,53 @@ int main() {
         truncatedUpdates));
     assert(truncatedGhostStream.failed());
 
+    // The stock server gets both the command and its HUD name as registered
+    // connection tags, not process-local Torque IDs or ordinary strings.
+    V12::NetStringTable scoreStrings;
+    auto scoreEvents = V12::buildRemoteCommandEvents(
+        scoreStrings, "ShowHud", {"scoreScreen"}, true);
+    assert(scoreEvents.size() == 3 && scoreEvents[0].classId == 7 &&
+           scoreEvents[1].classId == 7 && scoreEvents[2].classId == 9);
+    V12BitWriter scorePayload;
+    scoreEvents.back().write(scorePayload);
+    V12BitStream scoreReader(scorePayload.data().data(), scorePayload.data().size());
+    assert(scoreReader.readUnsigned(5) == 2);
+    assert(scoreReader.readUnsigned(2) == 2);
+    const auto* scoreCommand = scoreStrings.get((uint16_t)scoreReader.readUnsigned(10));
+    assert(scoreCommand && *scoreCommand == "ShowHud");
+    assert(scoreReader.readUnsigned(2) == 2);
+    const auto* scoreHud = scoreStrings.get((uint16_t)scoreReader.readUnsigned(10));
+    assert(scoreHud && *scoreHud == "scoreScreen");
+    assert(V12::buildRemoteCommandEvents(scoreStrings, "HideHud", {"scoreScreen"}, true).size() == 2);
+    assert(V12::buildRemoteCommandEvents(scoreStrings, "ShowHud", {"scoreScreen"}, true).size() == 1);
+
+    const double recordedClock = HudClock::anchor(4.0, 22.3645);
+    assert(HudClock::displaySeconds(17.0, recordedClock) == 22 * 60 + 8);
+    assert(HudClock::displaySeconds(17.0, 0) == 17); // stock unseeded clock
+    assert(HudClock::displaySeconds(17.0, HudClock::anchor(15.0, 0)) == 2);
+    assert(HudClock::displaySeconds(17.0, HudClock::anchor(15.0, -1)) == 62);
+    assert(HudClock::displaySeconds(17.0, HudClock::anchor(15.0, 0.025)) == 0);
+    assert(HudClock::displaySeconds(19.0, HudClock::anchor(15.0, 0.025)) == 2);
+
+    const float cube[4][4] = {{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}};
+    const TerrainClip::Frustum frustum(cube);
+    assert(frustum.outside({2,0,0}, {3,1,1}));
+    assert(frustum.outside({-3,0,0}, {-2,1,1}));
+    assert(frustum.outside({0,0,-3}, {1,1,-2}));
+    assert(frustum.outside({0,0,2}, {1,1,3}));
+    assert(!frustum.outside({1,0,0}, {3,1,1})); // touching a plane is kept
+    assert(!frustum.outside({-2,-2,-2}, {2,2,2})); // surrounds the view
+
+    const double fog = TerrainClip::fogCullRadiusSquared(true, 400, 500);
+    assert(TerrainClip::outsideFog({0,0,0}, {510,0,0}, {600,20,20}, fog));
+    assert(TerrainClip::outsideFog({0,0,0}, {0,510,0}, {20,600,20}, fog)); // full 3D
+    assert(!TerrainClip::outsideFog({0,0,0}, {499,0,0}, {600,20,20}, fog)); // straddles
+    assert(!TerrainClip::outsideFog({0,0,0}, {500,0,0}, {600,20,20}, fog)); // boundary margin
+    assert(!TerrainClip::outsideFog({0,0,0}, {510,0,0}, {600,20,20},
+                                    TerrainClip::fogCullRadiusSquared(false, 400, 500)));
+    assert(TerrainClip::fogCullRadiusSquared(true, 500, 500) == 0);
+    assert(TerrainClip::fogCullRadiusSquared(true, -1, 500) == 0);
+
     V12::NetStringTable commandStrings;
     auto commandEvents = V12::buildRemoteCommandEvents(
         commandStrings, "setPlayerTeam", {"0"});
@@ -603,6 +651,27 @@ int main() {
     assert(V12::readServerEvents(clearNetStringStream, serverStrings,
                                  clearedStringEvents));
     assert(!serverStrings.get(1));
+    for (unsigned batchIndex : {0u, 1u}) {
+        V12BitWriter unbatched;
+        unbatched.writeFlag(false);
+        unbatched.writeFlag(true);
+        V12::writeEventHeader(unbatched, true, V12::EventHeader{true, false, 19, 1});
+        unbatched.writeFlag(true);
+        unbatched.writeUnsigned(848, 11);
+        unbatched.writeUnsigned(37, 7); // ShapeBaseData
+        unbatched.writeUnsigned(batchIndex, 11);
+        unbatched.writeUnsigned(0, 12);
+        unbatched.writeBits(shapeMetadataWriter.data().data(), shapeMetadataWriter.sizeBits());
+        unbatched.writeFlag(false);
+        V12BitStream reader(unbatched.data().data(), unbatched.data().size());
+        std::vector<V12::ServerEvent> events;
+        V12::NetStringTable tags;
+        const bool ok = V12::readServerEvents(reader, tags, events);
+        assert(ok == (batchIndex == 0));
+        if (ok)
+            assert(events.size() == 1 && events[0].hasDatablock && events[0].datablockObject == 848 &&
+                   events[0].datablockData.shapeFile == "shapes/native.dts");
+    }
     V12BitWriter mixedEventsWriter;
     mixedEventsWriter.writeFlag(false);
     mixedEventsWriter.writeFlag(true);
@@ -660,9 +729,9 @@ int main() {
     V12::writeEventHeader(truncatedDbWriter, true, truncatedDbHeader);
     truncatedDbWriter.writeFlag(true); // mProcess
     truncatedDbWriter.writeUnsigned(4, 11); // object
-    truncatedDbWriter.writeUnsigned(18, 7); // class
+    truncatedDbWriter.writeUnsigned(37, 7); // ShapeBaseData, payload deliberately absent
     truncatedDbWriter.writeUnsigned(0, 11); // index
-    truncatedDbWriter.writeUnsigned(0, 12); // invalid total
+    truncatedDbWriter.writeUnsigned(0, 12); // standalone definition
     V12BitStream truncatedDbStream(truncatedDbWriter.data().data(),
                                    truncatedDbWriter.data().size());
     V12::NetStringTable truncatedDbStrings;
@@ -699,6 +768,185 @@ int main() {
     assert(alwaysEvents.size() == 1 && alwaysEvents[0].hasGhostAlways &&
            alwaysEvents[0].ghostAlwaysIndex == 77 &&
            !alwaysEvents[0].ghostAlwaysHasData);
+
+    // A scoped-always ghost's full update is inline: its decoder must
+    // leave the following reliable GhostAlwaysDone event at the right bit.
+    V12BitWriter embedded;
+    embedded.writeFlag(false); // no unguaranteed events
+    embedded.writeFlag(true);
+    V12::writeEventHeader(embedded, true, alwaysHeader);
+    embedded.writeUnsigned(17, 10);
+    embedded.writeFlag(true);
+    embedded.writeUnsigned(20, 7); // Marker
+    embedded.writeUnsigned(0x41300000, 32); // 11.0f
+    embedded.writeUnsigned(0x41b00000, 32);
+    embedded.writeUnsigned(0x42040000, 32);
+    embedded.writeFlag(true);
+    V12::writeEventHeader(embedded, true, ghostingHeader, true);
+    ghostingEvent.write(embedded);
+    embedded.writeFlag(false);
+    V12BitStream embeddedStream(embedded.data().data(), embedded.data().size());
+    std::vector<V12::ServerEvent> embeddedEvents;
+    assert(V12::readServerEvents(embeddedStream, mixedStrings, embeddedEvents));
+    assert(embeddedEvents.size() == 2 && embeddedEvents[0].ghostAlwaysState &&
+           embeddedEvents[0].ghostAlwaysIndex == 17 &&
+           embeddedEvents[0].ghostAlwaysClass == 20 &&
+           embeddedEvents[1].hasGhostingMessage && embeddedEvents[1].ghostMessage == 0);
+
+    V12BitWriter cameraPacket;
+    cameraPacket.writeFlag(false); // current rate unchanged
+    cameraPacket.writeFlag(false); // maximum rate unchanged
+    cameraPacket.writeUnsigned(23, 32); // move acknowledgement
+    for (int i = 0; i < 5; ++i) cameraPacket.writeFlag(false); // damage, lock, seeker, ping, jam
+    cameraPacket.writeFlag(true); // control object present
+    cameraPacket.writeFlag(true); // full Camera packet data
+    cameraPacket.writeUnsigned(17, 10);
+    cameraPacket.writeUnsigned(0, 32); // energy
+    cameraPacket.writeUnsigned(0, 32); // recharge
+    cameraPacket.writeUnsigned(0x41300000, 32); // x = 11
+    cameraPacket.writeUnsigned(0x41b00000, 32); // y = 22
+    cameraPacket.writeUnsigned(0x42040000, 32); // z = 33
+    cameraPacket.writeUnsigned(0x3e800000, 32); // pitch = .25
+    cameraPacket.writeUnsigned(0x3f000000, 32); // yaw = .5
+    cameraPacket.writeUnsigned(2, 3); // Fly camera (no orbit fields)
+    cameraPacket.writeFlag(false); // no visibility words
+    cameraPacket.writeFlag(false); // FOV unchanged
+    cameraPacket.writeFlag(false); // no unguaranteed events
+    cameraPacket.writeFlag(true);
+    V12::writeEventHeader(cameraPacket, true, ghostingHeader);
+    ghostingEvent.write(cameraPacket);
+    cameraPacket.writeFlag(false); // end reliable events
+    V12::GhostTracker cameraGhosts;
+    assert(cameraGhosts.create(17, 4));
+    V12BitStream cameraStream(cameraPacket.data().data(), cameraPacket.data().size());
+    V12::ServerGameState cameraState;
+    V12Vec3 cameraOrigin;
+    std::vector<V12::ServerEvent> followingEvents;
+    assert(V12::readServerPacketEvents(cameraStream, mixedStrings, followingEvents,
+                                      &cameraState, &cameraOrigin, nullptr, &cameraGhosts));
+    assert(cameraState.controlGhost == 17 && cameraState.hasCameraTransform &&
+           cameraState.cameraPitch == 0.25f && cameraState.cameraYaw == 0.5f &&
+           cameraState.lastMoveAck == 23 && cameraOrigin.z == 33.0f &&
+           followingEvents.size() == 1 && followingEvents[0].hasGhostingMessage);
+    assert(!cameraState.cameraOrbit);
+    V12BitWriter orbitPacket;
+    orbitPacket.writeUnsigned(0, 2); // rates
+    orbitPacket.writeUnsigned(23, 32);
+    orbitPacket.writeUnsigned(0, 5);
+    orbitPacket.writeFlag(true);
+    orbitPacket.writeFlag(true);
+    orbitPacket.writeUnsigned(17, 10);
+    for (unsigned i = 0; i < 7; ++i) orbitPacket.writeUnsigned(0, 32); // energy, anchor and angles
+    orbitPacket.writeUnsigned(3, 3);
+    orbitPacket.writeUnsigned(0x3f800000, 32); // min=1
+    orbitPacket.writeUnsigned(0x41200000, 32); // max=10
+    orbitPacket.writeUnsigned(0x41200000, 32); // current=10, not universally the rendered offset
+    orbitPacket.writeFlag(false);
+    orbitPacket.writeUnsigned(0, 10); // valid ghost zero
+    orbitPacket.writeUnsigned(0, 4); // visibility, FOV, both event lists
+    V12BitStream orbitStream(orbitPacket.data().data(), orbitPacket.data().size());
+    std::vector<V12::ServerEvent> emptyOrbitEvents;
+    assert(V12::readServerPacketEvents(orbitStream, mixedStrings, emptyOrbitEvents,
+                                      &cameraState, &cameraOrigin, nullptr, &cameraGhosts));
+    assert(cameraState.hasCameraTransform && cameraState.cameraOrbit &&
+           cameraState.cameraOrbit->target == 0 && !cameraState.cameraOrbit->observeThrough &&
+           cameraState.cameraOrbit->minimum == 1 && cameraState.cameraOrbit->maximum == 10 &&
+           cameraState.cameraOrbit->current == 10 && emptyOrbitEvents.empty());
+    V12BitStream leaveOrbitStream(cameraPacket.data().data(), cameraPacket.data().size());
+    std::vector<V12::ServerEvent> leaveOrbitEvents;
+    assert(V12::readServerPacketEvents(leaveOrbitStream, mixedStrings, leaveOrbitEvents,
+                                      &cameraState, &cameraOrigin, nullptr, &cameraGhosts));
+    assert(cameraState.hasCameraTransform && !cameraState.cameraOrbit);
+    V12BitStream unknownControlStream(cameraPacket.data().data(), cameraPacket.data().size());
+    std::vector<V12::ServerEvent> unknownControlEvents;
+    assert(!V12::readServerPacketEvents(unknownControlStream, mixedStrings, unknownControlEvents));
+
+    // A real retail ShapeBase layout: sound precedes compact script threads,
+    // and a mounted image has one skin field, five state bits and three fire bits.
+    V12BitWriter retailPlayer;
+    retailPlayer.writeFlag(false); // datablock unchanged
+    retailPlayer.writeFlag(false); // target unchanged
+    retailPlayer.writeFlag(true); // ShapeBase submasks
+    retailPlayer.writeFlag(false); // damage unchanged
+    retailPlayer.writeFlag(true); // sounds changed
+    retailPlayer.writeFlag(true); retailPlayer.writeFlag(true); retailPlayer.writeUnsigned(42, 11);
+    retailPlayer.writeUnsigned(0, 3); // other sound slots
+    retailPlayer.writeFlag(true); // threads changed
+    retailPlayer.writeFlag(true); retailPlayer.writeUnsigned(17, 5); retailPlayer.writeUnsigned(0, 2);
+    retailPlayer.writeFlag(false); retailPlayer.writeFlag(true); // reverse and at end
+    retailPlayer.writeUnsigned(0, 3); // other threads
+    retailPlayer.writeFlag(true); // images changed
+    retailPlayer.writeFlag(true); retailPlayer.writeFlag(true); retailPlayer.writeUnsigned(121, 11);
+    retailPlayer.writeFlag(false); // no skin
+    retailPlayer.writeUnsigned(6, 5); // loaded and ammo
+    retailPlayer.writeUnsigned(1, 3); // fire count
+    retailPlayer.writeFlag(false); // initial force fire
+    retailPlayer.writeUnsigned(0, 7); // other images
+    retailPlayer.writeUnsigned(0, 2); // cloak, mount
+    retailPlayer.writeUnsigned(0, 4); // impact, action, arm, not controlled
+    retailPlayer.writeFlag(true); // movement
+    retailPlayer.writeUnsigned(1, 3); retailPlayer.writeUnsigned(0, 3); // no recovery, falling, jetting
+    retailPlayer.writeUnsigned(3, 2); // absolute xyz follows
+    retailPlayer.writeUnsigned(0x41200000, 32); // x = 10
+    retailPlayer.writeUnsigned(0x40000000, 32); // y = 2
+    retailPlayer.writeUnsigned(0x40400000, 32); // z = 3
+    retailPlayer.writeUnsigned(0, 20); // no velocity, head angles and body yaw
+    retailPlayer.writeUnsigned(0, 28); // Move
+    retailPlayer.writeFlag(false); // no warp
+    retailPlayer.writeUnsigned(31, 5); // energy
+    retailPlayer.writeUnsigned(27, 5); // trailing bits from the next ghost
+    V12BitStream retailPlayerStream(retailPlayer.data().data(), retailPlayer.data().size());
+    V12::PlayerGhostState retailState;
+    assert(V12::readPlayerGhostPayload(retailPlayerStream, true, {}, &retailState) &&
+           retailState.hasPosition && retailState.position.x == 10 && retailState.position.z == 3 &&
+           retailState.soundThreads[0].profileId == 42 &&
+           retailState.threads[0].sequence == 17 && !retailState.threads[0].forward &&
+           retailState.mountedImages[0].datablockId == 121 && retailState.mountedImages[0].loaded &&
+           retailState.mountedImages[0].firing && retailPlayerStream.readUnsigned(5) == 27);
+
+    auto readSeat = [](int parent, int node, bool sendAction) {
+        V12BitWriter bits;
+        bits.writeUnsigned(0, 2); // datablock and target unchanged
+        bits.writeFlag(true);
+        bits.writeUnsigned(0, 5); // damage, sounds, threads, images, cloak unchanged
+        bits.writeFlag(true); // object mount changed
+        bits.writeFlag(parent >= 0);
+        if (parent >= 0) {
+            bits.writeUnsigned(parent, 10);
+            bits.writeUnsigned(node, 5);
+        }
+        bits.writeFlag(false); // impact unchanged
+        bits.writeFlag(sendAction);
+        if (sendAction) {
+            bits.writeUnsigned(17, 8);
+            bits.writeFlag(true); // hold at end
+            bits.writeFlag(true); // at end
+            bits.writeFlag(false); // not first-person
+        }
+        bits.writeFlag(false); // arm unchanged
+        bits.writeFlag(true); // no movement/energy fields in this fixture
+        bits.writeUnsigned(27, 5);
+        V12BitStream stream(bits.data().data(), bits.data().size());
+        V12::PlayerGhostState update;
+        assert(V12::readPlayerGhostPayload(stream, false, {}, &update));
+        assert(stream.readUnsigned(5) == 27 && !stream.failed());
+        return update;
+    };
+    retailState.hasHealth = true;
+    retailState.health = 62.0f;
+    auto aboard = V12::mergePlayerGhostState(retailState, readSeat(0, 31, true));
+    assert(aboard.hasMount && aboard.mountParent == 0 && aboard.mountNode == 31 &&
+           aboard.hasActionAnim && aboard.actionAnim == 17 && aboard.actionRevision != 0 &&
+           aboard.actionHoldAtEnd && aboard.actionAtEnd && aboard.actionAnimPosition == 1.0f);
+    assert(aboard.hasPosition && aboard.position.x == 10 && aboard.hasRotation &&
+           aboard.rotationW == retailState.rotationW && aboard.health == 62.0f &&
+           aboard.energy == retailState.energy && aboard.hasHealth && aboard.hasEnergy);
+    auto unchanged = V12::mergePlayerGhostState(aboard, {});
+    assert(unchanged.mountParent == 0 && unchanged.actionRevision == aboard.actionRevision);
+    auto dismounted = V12::mergePlayerGhostState(unchanged, readSeat(-1, 0, false));
+    assert(dismounted.hasMount && dismounted.mountParent == -1 && dismounted.mountNode == 0 &&
+           dismounted.position.x == 10 && dismounted.health == 62.0f &&
+           dismounted.actionRevision == aboard.actionRevision);
 
     static_assert(V12::GhostClassCount == 53);
     static_assert(V12::DataBlockClassCount == 54);
@@ -883,12 +1131,7 @@ int main() {
     V12BitWriter forceFieldWriter;
     forceFieldWriter.writeFlag(false); forceFieldWriter.writeFlag(false);
     forceFieldWriter.writeFlag(true); // initial transform
-    forceFieldWriter.writeUnsigned(0, 2); // compressed-point delta size
-    for (int i = 0; i < 3; ++i) {
-        forceFieldWriter.writeFlag(false);
-        forceFieldWriter.writeUnsigned(0, 15);
-    }
-    for (int i = 0; i < 3; ++i) forceFieldWriter.writeUnsigned(0, 32);
+    for (int i = 0; i < 6; ++i) forceFieldWriter.writeUnsigned(0, 32); // affine position and quaternion xyz
     forceFieldWriter.writeFlag(false); // quaternion sign
     for (int i = 0; i < 3; ++i) forceFieldWriter.writeUnsigned(0, 32); // scale
     forceFieldWriter.writeFlag(false); // state unchanged
@@ -915,8 +1158,9 @@ int main() {
     precipitationWriter.writeFlag(false); precipitationWriter.writeFlag(false);
     precipitationWriter.writeFlag(true); // initial state
     precipitationWriter.writeUnsigned(0, 32); // percentage
-    precipitationWriter.writeUnsigned(0, 32); // color count
-    for (int i = 0; i < 3; ++i) precipitationWriter.writeUnsigned(0, 32);
+    precipitationWriter.writeUnsigned(1, 32); // color count
+    for (int i = 0; i < 4; ++i) precipitationWriter.writeUnsigned(0xff, 8); // RGBA bytes
+    for (int i = 0; i < 3; ++i) precipitationWriter.writeUnsigned(0, 32); // offset speed, min/max velocity
     precipitationWriter.writeUnsigned(0, 32); // max drops
     precipitationWriter.writeUnsigned(0, 32); // max radius
     precipitationWriter.writeFlag(false); // storm initialization
@@ -932,7 +1176,8 @@ int main() {
     V12BitWriter precipitationUpdateWriter;
     precipitationUpdateWriter.writeFlag(false); precipitationUpdateWriter.writeFlag(false);
     precipitationUpdateWriter.writeFlag(false); // no initial state
-    precipitationUpdateWriter.writeFlag(false); // storm show
+    precipitationUpdateWriter.writeFlag(true); // storm show
+    precipitationUpdateWriter.writeUnsigned(1, 8); // show precipitation
     precipitationUpdateWriter.writeFlag(false); // storm
     precipitationUpdateWriter.writeFlag(false); // percentage update
     precipitationUpdateWriter.writeUnsigned(0x16, 5);
@@ -978,7 +1223,6 @@ int main() {
     assert(shapeGhostStream.readUnsigned(5) == 0x15 && !shapeGhostStream.failed());
 
     V12BitWriter triggerWriter;
-    triggerWriter.writeUnsigned(3, 2); // uncompressed affine position
     for (int i = 0; i < 3; ++i) triggerWriter.writeUnsigned(0, 32);
     for (int i = 0; i < 3; ++i) triggerWriter.writeUnsigned(0, 32); // quaternion xyz
     triggerWriter.writeFlag(false); // quaternion sign
@@ -999,18 +1243,14 @@ int main() {
     assert(blockerStream.readUnsigned(5) == 0x15 && !blockerStream.failed());
 
     V12BitWriter waterWriter;
-    waterWriter.writeUnsigned(0, 2);
-    for (int i = 0; i < 3; ++i) {
-        waterWriter.writeFlag(false); waterWriter.writeUnsigned(0, 15);
-    }
-    for (int i = 0; i < 3; ++i) waterWriter.writeUnsigned(0, 32);
+    for (int i = 0; i < 6; ++i) waterWriter.writeUnsigned(0, 32); // affine position and quaternion xyz
     waterWriter.writeFlag(false);
     for (int i = 0; i < 3; ++i) waterWriter.writeUnsigned(0, 32);
     for (int i = 0; i < 4; ++i) {
         waterWriter.writeHuffmanString("");
     }
     waterWriter.writeUnsigned(0, 32);
-    for (int i = 0; i < 4; ++i) waterWriter.writeUnsigned(0, 32);
+    for (int i = 0; i < 5; ++i) waterWriter.writeUnsigned(0, 32); // density, viscosity, waves, opacity, environment
     waterWriter.writeUnsigned(0, 8); waterWriter.writeFlag(false);
     waterWriter.writeUnsigned(0x15, 5);
     V12BitStream waterStream(waterWriter.data().data(), waterWriter.data().size());
@@ -1073,6 +1313,7 @@ int main() {
     V12BitWriter fireballAtmosphereUpdateWriter;
     fireballAtmosphereUpdateWriter.writeFlag(false); // GameBase datablock
     fireballAtmosphereUpdateWriter.writeFlag(false); // GameBase target
+    fireballAtmosphereUpdateWriter.writeFlag(false); // no initial parameters
     fireballAtmosphereUpdateWriter.writeUnsigned(0x19, 5);
     V12BitStream fireballAtmosphereUpdateStream(
         fireballAtmosphereUpdateWriter.data().data(),
@@ -1082,13 +1323,10 @@ int main() {
            !fireballAtmosphereUpdateStream.failed());
 
     V12BitWriter sunWriter;
-    sunWriter.writeFlag(true); // Sun update mask
-    for (int i = 0; i < 3; ++i) sunWriter.writeUnsigned(0, 32); // direction
-    sunWriter.writeUnsigned(0, 8); // azimuth
-    sunWriter.writeUnsigned(0, 8); // elevation
-    for (int i = 0; i < 3; ++i) sunWriter.writeUnsigned(0, 8); // color
-    sunWriter.writeFlag(false);
-    sunWriter.writeFlag(false);
+    sunWriter.writeFlag(true); // texture update
+    for (int i = 0; i < 5; ++i) sunWriter.writeHuffmanString("special/sunFlare");
+    sunWriter.writeFlag(true); // lighting update
+    for (int i = 0; i < 19; ++i) sunWriter.writeUnsigned(0, 32);
     sunWriter.writeUnsigned(0x15, 5); // unaligned sentinel
     V12BitStream sunStream(sunWriter.data().data(), sunWriter.data().size());
     assert(V12::readGhostPayload(sunStream, 42, false, {}));
@@ -1159,7 +1397,7 @@ int main() {
 
     V12BitWriter tsStaticWriter;
     for (int i = 0; i < 16; ++i) tsStaticWriter.writeUnsigned(0, 32); // MatrixF
-    for (int i = 0; i < 3; ++i) tsStaticWriter.writeUnsigned(0, 32); // position
+    for (int i = 0; i < 3; ++i) tsStaticWriter.writeUnsigned(0, 32); // scale
     tsStaticWriter.writeHuffmanString("props/wall.dts"); // shape name
     tsStaticWriter.writeUnsigned(0x15, 5); // aligned sentinel
     V12BitStream tsStaticStream(tsStaticWriter.data().data(),

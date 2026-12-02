@@ -25,5 +25,7 @@ int main() {
     assert(near(T2Demo::orbitEyeDistance(0.5f, 4.5f, true, 2.0f, 0.5f), 1.9f));
     assert(near(T2Demo::orbitEyeDistance(0.5f, 4.5f, true, 9.0f, 1.0f), 4.0f));
     assert(near(T2Demo::orbitEyeDistance(0.5f, 4.5f, true, 0.01f, 1.0f), 0.0f));
+    assert(near(T2Demo::orbitEyeDistance(1.0f, 10.0f, false, 0.0f, 0.0f), 9.0f));
+    assert(near(T2Demo::orbitEyeDistance(1.0f, 10.0f, true, 6.0f, 1.0f), 5.95f));
     return 0;
 }

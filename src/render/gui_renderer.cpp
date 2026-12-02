@@ -4,6 +4,7 @@
 #include "sim/client_targets.h"
 #include <strings.h>
 #include "render/gui_renderer.h"
+#include "render/commander_map.h"
 #include "game/observer_parity.h"
 #include "game/live_move.h"
 #include "render/shader.h"
@@ -15,6 +16,9 @@
 #include "core/gui_geometry.h"
 #include "core/input_parity.h"
 #include "game/hud_parity.h"
+#include "game/hud_nav_projection.h"
+#include "game/hud_clock.h"
+#include "sim/sim_state.h"
 #include "game/eye_candy.h"
 #include "game/radar_hud.h"
 #include "script/script_engine.h"
@@ -424,6 +428,7 @@ static void callGuiChildLifecycle(GuiControl* root, const char* suffix) {
 
 GuiRenderer::GuiRenderer() {}
 GuiRenderer::~GuiRenderer() {
+    commanderTvFeed_.destroy();
     std::unordered_set<GuiControl*> destroyed;
     auto del = [&](auto& self, GuiControl* ctl) -> void {
         if (!ctl || !destroyed.insert(ctl).second) return;
@@ -473,6 +478,7 @@ static std::string normalizeGuiClassName(const std::string& cn) {
         {"ShellSaveFileDlg",         "GuiFileDialogCtrl"},
         {"GuiCommanderMapCheckbox",  "GuiCheckBoxCtrl"},
         {"GuiCommanderMapButton",     "GuiButtonCtrl"},
+        {"GuiCommanderMapPopupMenu",  "GuiPopUpMenuCtrl"},
         {"GuiCommanderNoFocusCtrl",   "GuiControl"},
     };
     auto it = sShellToGui.find(cn);
@@ -552,6 +558,13 @@ static std::string scriptClassOf(const GuiControl* ctl) {
     return ctl->className;
 }
 
+static bool isCommanderTool(const GuiControl* ctl) {
+    if (!ctl || (ctl->className != "GuiCheckBoxCtrl" && ctl->className != "GuiButtonCtrl"))
+        return false;
+    const auto name = scriptClassOf(ctl);
+    return name == "GuiCommanderMapCheckbox" || name == "GuiCommanderMapButton";
+}
+
 static void parentResized(GuiControl* ctl, int oldW, int oldH, int newW, int newH) {
     // HudNavDisplay overlays the GameTSCtrl it projects through, so it
     // always covers its parent (its markers span the whole 3D view).
@@ -572,6 +585,14 @@ static void parentResized(GuiControl* ctl, int oldW, int oldH, int newW, int new
     if (scriptClassOf(ctl->parent) == "ShellFancyArrayScrollCtrl") {
         horiz = "width";
         vert = "height";
+    }
+    if (ctl->className == "GuiCommanderTree" && ctl->parent &&
+        ctl->parent->className == "GuiScrollContentCtrl") {
+        // The tree fills its scroll viewport horizontally. Treating its
+        // authored "left" as a right-edge anchor on the initially unsized
+        // content wrapper pushes the rows under the vertical scrollbar.
+        GuiRenderer::resizeControl(ctl, 0, y, newW, h);
+        return;
     }
     const int dx = newW - oldW, dy = newH - oldH;
     if (strcasecmp(horiz.c_str(), "center") == 0) x = (newW - w) >> 1;
@@ -1935,18 +1956,21 @@ static const std::vector<T2Cell>& t2BitmapArray(const uint8_t* rgba, int tw, int
     return stored;
 }
 
-// Load a shell skin (bm8 preferred, png fallback, procedural last) and return
-// its T2 bitmap array. Returns nullptr if the texture is missing.
+static const std::vector<T2Cell>* textureBitmapArray(Texture* tex) {
+    if (!tex || !tex->loaded || tex->width <= 0 || tex->height <= 0) return nullptr;
+    auto cit = g_t2ArrayCache.find(tex->id);
+    if (cit != g_t2ArrayCache.end()) return &cit->second;
+    int tw = tex->width, th = tex->height;
+    std::vector<uint8_t> pixels((size_t)tw * th * 4);
+    glBindTexture(GL_TEXTURE_2D, tex->id);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    return &t2BitmapArray(pixels.data(), tw, th, tex->id);
+}
+
+// Load a shell skin (bm8 preferred, png fallback) and return its T2 bitmap array.
 static const std::vector<T2Cell>* t2SkinArray(Renderer& r, const char* name, Texture*& outTex) {
     outTex = getShellTex(r, name);
-    if (!outTex || !outTex->loaded) return nullptr;
-    auto cit = g_t2ArrayCache.find(outTex->id);
-    if (cit != g_t2ArrayCache.end()) return &cit->second;
-    int tw = outTex->width, th = outTex->height;
-    std::vector<uint8_t> pixels((size_t)tw * th * 4);
-    glBindTexture(GL_TEXTURE_2D, outTex->id);
-    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-    return &t2BitmapArray(pixels.data(), tw, th, outTex->id);
+    return textureBitmapArray(outTex);
 }
 
 // ---------------------------------------------------------------------------
@@ -2312,15 +2336,29 @@ static float sliderEndLabelWidth(GuiControl* ctl, const char* text) {
     return f ? f->measure(text).x + 6.0f : 30.0f;
 }
 
+static GuiContextPopupRect popupDropdownGeometry(GuiControl* ctl,float x,float y) {
+    const int rows = (int)ctl->menuItems.size();
+    if (scriptClassOf(ctl) != "GuiCommanderMapPopupMenu")
+        return {x,y+ctl->extentY,ctl->extentX,20.0f,rows};
+    // Retail creates the context popup with zero authored extent: its list
+    // computes natural width from the commands (rather than a button).
+    Font* font = getProfileFont(getProfile(ctl->profileName));
+    float width = 92.0f;
+    for (const auto& item : ctl->menuItems)
+        width = std::max(width,(font ? font->measure(item.text.c_str()).x : 8.0f*item.text.size())+20.0f);
+    const GuiControl* root = Engine::instance().guiRenderer().getCanvas();
+    return guiContextPopupRect(x,y,width,20.0f,rows,root && root->extentX > 0 ? root->extentX : 640.0f,
+                               root && root->extentY > 0 ? root->extentY : 480.0f);
+}
+
 // GuiPopUpMenuCtrl dropdown list — renders BELOW the control.
 // Called from the top-most post pass in GuiRenderer::render().
 static void drawPopupDropdownList(Renderer& r, GuiControl* ctl, float x, float y) {
     auto* listProfile = getProfile(ctl->profileName);
     auto* font = listProfile ? getProfileFont(listProfile) : r.getFont();
-    float popX = x;
-    float popY = y + ctl->extentY;
-    float popW = ctl->extentX, lineH = 20;
-    float popH = lineH * (float)ctl->menuItems.size();
+    const auto box = popupDropdownGeometry(ctl,x,y);
+    const float popX = box.x, popY = box.y, popW = box.width, lineH = box.rowHeight;
+    const float popH = lineH * box.rows;
     // Background
     r.drawRectFill({popX, popY, 0}, {popX + popW, popY + popH, 0}, {0.12f, 0.13f, 0.18f, 0.97f});
     // Border
@@ -2588,6 +2626,18 @@ static std::string serverBrowserColumnKey(const GuiControl& ctl, size_t index) {
     return index < ctl.sbColumns.size() ? ctl.sbColumns[index].name : std::string();
 }
 
+static bool liveObserverHud(Engine& engine) {
+    if (!engine.hasGame()) return false;
+    const auto& game = engine.game();
+    if (!game.isLiveClient() && (game.isDemoPlaying() || !game.activeConnection())) return false;
+    if (const auto* control = game.getLiveGhost(game.getControlGhostIndex()))
+        return control->className == "Camera";
+    // Before the control ghost arrives, the server's HUD mode still tells
+    // us which layout to show. Do not let a stale mode hide a player's HUD.
+    auto* ts = engine.script().ts();
+    return ts && ts->getGlobal("$HudMode").toString() == "Observer";
+}
+
 static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canvas,
     float scrollOfsX, float scrollOfsY, const ClipRect* clip)
 {
@@ -2612,6 +2662,24 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
 
 
     const std::string& cn = ctl->className;
+    if (cn == "GuiCommanderTV") {
+        const Point3F a{x, y, 0}, b{x + ctl->extentX, y + ctl->extentY, 0};
+        r.drawRectFill(a, b, {0, 0, 0, 1});
+        if (uint32_t feed = gr->commanderTvTexture()) {
+            // A framebuffer copy has its first row at the bottom.
+            r.drawTexturedRectUV(a, b, feed, 0, 1, 1, 0);
+        } else if (auto* noise = GuiShared::bitmap(GuiShared::field(*ctl, "staticBitmap"));
+                   noise && noise->loaded) {
+            const float cell = float((uint32_t)(Timer::now() * 12.0) % 4) * 0.25f;
+            r.drawTexturedRectUV(a, b, noise->id, cell, 0, cell + 0.25f, 1);
+        }
+        if (auto* frame = GuiShared::bitmap(GuiShared::field(*ctl, "frameBitmap"));
+            frame && frame->loaded)
+            r.drawTexturedRect(a, b, frame->id);
+        for (auto* child : ctl->children)
+            renderControlRec(gr, child, canvas, scrollOfsX, scrollOfsY, clip);
+        return;
+    }
     // GuiTextCtrl::onPreRender: a control bound to a console variable shows
     // its value (a text edit being typed in writes it back instead).
     if (!ctl->variable.empty() && ctl->variable[0] == '$' && ctl != gr->getFocused() &&
@@ -2779,6 +2847,19 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             renderHorizonCompass(Engine::instance().game(), x, y, ctl->extentX, ctl->extentY);
         }
         return;
+    }
+
+    if (isCommanderTool(ctl)) {
+        if (Texture* tex = GuiShared::bitmap(ctl->bitmap);
+            tex && tex->loaded && tex->width % 4 == 0 && tex->width >= 12 && tex->height > 3) {
+            const int frame = GuiBitmapStatePolicy::commanderToolFrame(ctl->checked, ctl->hovered);
+            const auto cell = GuiBitmapStatePolicy::horizontalSlice(tex->width, 4, frame);
+            // The top atlas row marks the cell width; exclude it and the
+            // one-pixel separator border as createBitmapArray would.
+            drawTexRegion(r, tex, cell.x, 2.0f, cell.width, float(tex->height - 3),
+                          x, y, ctl->extentX, ctl->extentY);
+            return;
+        }
     }
 
     // Button types
@@ -3579,8 +3660,23 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         int totalRows = (int)ctl->listRows.size();
         int scrollRow = (int)(listScrollY / lineH);
         float rowY = y + headerH - fmodf(listScrollY, lineH);
+        // The shell art's rollover bar goes behind the row under the pointer.
+        Texture* rolloverBar = getShellTex(r, "shll_bar_rol.png");
+        int hoverRow = -1;
+        if (rolloverBar && rolloverBar->loaded && ctl->className != "DbgFileView") {
+            int mmx = 0, mmy = 0;
+            gr->mapMouse(Engine::instance().platform().input().mouseX, Engine::instance().platform().input().mouseY, mmx, mmy);
+            if (mmx >= x && mmx < x + ctl->extentX && mmy >= rowY && mmy < y + (sp ? sp->extentY : ctl->extentY))
+                hoverRow = scrollRow + (int)((mmy - rowY) / lineH);
+        }
         for (int i = scrollRow; i < totalRows && (i - scrollRow) < visibleRows; i++, rowY += lineH) {
             bool isSel = (i == ctl->selectedRow);
+            const bool isHover = !isSel && i == hoverRow && rolloverBar && rolloverBar->loaded;
+            if (isHover) {
+                for (float bx = x; bx < x + ctl->extentX; bx += 2.0f)
+                    drawTexRegion(r, rolloverBar, 0, 0, 2, rolloverBar->height,
+                                  bx, rowY, std::min(2.0f, x + ctl->extentX - bx), lineH);
+            }
             if (isSel) {
                 if (selectedBar && selectedBar->loaded) {
                     for (float bx = x; bx < x + ctl->extentX; bx += 2.0f)
@@ -3598,6 +3694,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             // Rows use the list profile's font (ShellTextArrayProfile: $ShellFont).
             Font* rowFont = prof ? getProfileFont(prof) : font;
             if (!rowFont) rowFont = font;
+            // Centre the text in the row's bar: the bar spans lineH while the
+            // profile font's cell can be taller than the grid's default font.
+            const float ty = rowFont ? rowY + (lineH - (float)rowFont->charHeight) * 0.5f : rowY + 1;
             auto styleIt = ctl->fields.find("rowStyle" + std::to_string(i));
             if (styleIt != ctl->fields.end()) {
                 const std::string prefix = "styleSet" + styleIt->second;
@@ -3665,7 +3764,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             textX += std::max(0.0f, (width - textWidth) * 0.5f);
                         else if (column.format.find("right") != std::string::npos)
                             textX += std::max(0.0f, width - textWidth - 3.0f);
-                        rowFont->render(shown.c_str(), textX, rowY + 1, rowColor, 1.0f);
+                        rowFont->render(shown.c_str(), textX, ty, rowColor, 1.0f);
                         columnX += width;
                     }
                 } else {
@@ -3673,7 +3772,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         const std::string lineNumber=std::to_string(i+1);
                         ColorF gutterColor{0.55f,0.58f,0.62f,1.0f};
                         if (font)
-                            font->render(lineNumber.c_str(),x+2.0f,rowY+1.0f,gutterColor,1.0f);
+                            font->render(lineNumber.c_str(),x+2.0f,ty,gutterColor,1.0f);
                         const std::string marker="debugBreak:"+lineNumber;
                         const std::string possible="debugBreakPosition:"+lineNumber;
                         const bool hasBreak=ctl->fields.find(marker)!=ctl->fields.end();
@@ -3685,7 +3784,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             const float markerY=rowY+(lineH-6.0f)*0.5f;
                             r.drawRectFill({markerX,markerY,0},{markerX+6.0f,markerY+6.0f,0},markerColor);
                         }
-                        rowFont->render(row.c_str(),x+44.0f,rowY+1.0f,rowColor,1.0f);
+                        rowFont->render(row.c_str(),x+44.0f,ty,rowColor,1.0f);
                     } else {
                         // GuiTextListCtrl "columns" are start offsets, one per
                         // TAB-separated cell ("0 200" puts the key column past a
@@ -3697,9 +3796,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             const int n = std::sscanf(cols.c_str(), "%f %f", &first, &second);
                             if (n >= 2) keyX = second;
                         }
-                        rowFont->render(command.c_str(), x + 3, rowY + 1, rowColor, 1.0f);
+                        rowFont->render(command.c_str(), x + 3, ty, rowColor, 1.0f);
                         if (!key.empty() && x + keyX < x + ctl->extentX)
-                            rowFont->render(key.c_str(), x + keyX, rowY + 1, rowColor, 1.0f);
+                            rowFont->render(key.c_str(), x + keyX, ty, rowColor, 1.0f);
                     }
                 }
             }
@@ -4375,6 +4474,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             }
         }
     } else if (cn == "GuiPopUpMenuCtrl") {
+        if (scriptClassOf(ctl) == "GuiCommanderMapPopupMenu") {
+            if (ctl->menuOpen && !ctl->menuItems.empty()) s_openPopups.push_back(ctl);
+            return;
+        }
         ColorF fc{0.25f,0.25f,0.3f,1}, txc{0.6f,0.9f,1,1};
         auto* prof = getProfile(ctl->profileName);
         if (prof) {
@@ -4456,10 +4559,16 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             if (!child || child->className != "GuiScrollContentCtrl") continue;
             const bool vBar = scrollBarShown(ctl->vScrollBarMode, ctl->contentH > ctl->extentY);
             const bool hBar = scrollBarShown(ctl->hScrollBarMode, ctl->contentW > ctl->extentX);
-            const int innerW = (int)(ctl->extentX - child->posX) - (vBar ? 20 : 0);
-            const int innerH = (int)(ctl->extentY - child->posY) - (hBar ? 20 : 0);
-            if (innerW != (int)child->extentX || innerH != (int)child->extentY)
-                GuiRenderer::resizeControl(child, (int)child->posX, (int)child->posY, innerW, innerH);
+            const bool commanderScroll = ctl->name == "CommanderTreeContainer";
+            // The retail circuit starts four pixels inside the scroll
+            // frame; its script places that frame four pixels offscreen.
+            const int cx = commanderScroll ? 4 : (int)child->posX;
+            const int cy = commanderScroll ? 4 : (int)child->posY;
+            const int innerW = (int)ctl->extentX - cx - (vBar ? 20 : 0);
+            const int innerH = (int)ctl->extentY - cy - (hBar ? 20 : 0);
+            if (cx != child->posX || cy != child->posY ||
+                innerW != (int)child->extentX || innerH != (int)child->extentY)
+                GuiRenderer::resizeControl(child, cx, cy, innerW, innerH);
         }
 
         // Save old content height to detect if user was at bottom
@@ -4851,14 +4960,17 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 }
                 else if (key == "Status") {
                     // The status icons the server's flags show: dedicated, passworded, Linux (penguin), tournament.
-                    struct Icon { uint8_t bit; const char* texture; };
+                    struct Icon { uint8_t bit; const char* texture; bool hasHighlight; };
                     float ix = rx + 2;
-                    for (const Icon& icon : {Icon{0x01, "dedicated"}, Icon{0x02, "passworded"}, Icon{0x04, "penguin"}, Icon{0x08, "tourney"}}) {
+                    for (const Icon& icon : {Icon{0x01, "dedicated", true}, Icon{0x02, "passworded", true},
+                                             Icon{0x04, "penguin", false}, Icon{0x08, "tourney", true}}) {
                         if (!(servers[i].status & icon.bit)) continue;
                         // The _hi art is the highlighted (rollover / selected) variant; the penguin has none.
-                        std::string name = std::string("textures/gui/shll_icon_") + icon.texture + ((sel || hover) ? "_hi.png" : ".png");
-                        Texture* tex = r.loadTexture(name.c_str());
-                        if (!tex || !tex->loaded) tex = r.loadTexture((std::string("textures/gui/shll_icon_") + icon.texture + ".png").c_str());
+                        const std::string base = std::string("textures/gui/shll_icon_") + icon.texture;
+                        const bool highlighted = icon.hasHighlight && (sel || hover);
+                        Texture* tex = r.loadTexture((base + (highlighted ? "_hi.png" : ".png")).c_str());
+                        if (highlighted && (!tex || !tex->loaded))
+                            tex = r.loadTexture((base + ".png").c_str());
                         if (!tex || !tex->loaded) continue;
                         const float h = std::min((float)tex->height, rowH - 1.0f);
                         const float w = tex->width * (h / tex->height);
@@ -4877,7 +4989,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     ColorF color = rowColor;
                     // The rules-set column shows the mod in the profile's mod colours.
                     if (retail && key == "Rules" && !otherBuild) color = shade == 0 ? pc[4] : shade == 1 ? pc[5] : pc[6];
-                    rowFont->render(val.c_str(), rx + 3, ry + (rowH - rowFont->charHeight) * 0.5f, color, 1.0f);
+                    // The font cell's descent space sits below the glyphs, so the cell's centre is above the text's: +1.
+                    rowFont->render(val.c_str(), rx + 3, ry + (rowH - rowFont->charHeight) * 0.5f + 1.0f, color, 1.0f);
                 }
                 rx += cw;
             }
@@ -5155,6 +5268,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         }
         // HUD controls: transparent background with specific rendering per type
         auto* prof = getProfile(ctl->profileName);
+        const auto hideObserverBitmap = [&](std::string_view bitmap) {
+            if (bitmap != "gui/hud_mistimer" && bitmap != "gui/hud_new_ping") return false;
+            return HudParity::hideObserverHudBitmap(liveObserverHud(Engine::instance()), ctl->name, bitmap);
+        };
         ColorF tc{0.8f,0.8f,0.9f,0.9f};
         float fontSize = 12.0f;
         Font* hf = font;
@@ -5188,25 +5305,30 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             if (!region.empty()) sscanf(region.c_str(), "%d %d %d %d", &rx, &ry, &rw, &rh);
             float fill = ctl->hudValueSet ? ctl->hudValue : 0.0f;
             auto& game = Engine::instance().game();
-            const bool remote = game.isDemoPlaying() || game.isLiveClient();
+            const bool recordedStream = game.isDemoPlaying() || game.isLiveClient();
+            const bool remote = game.isConnected() || recordedStream;
             if (remote) {
+                // These fills track a subject, unlike the generic scripted bar.
+                // Don't feed last frame's value back after the Camera releases it.
+                if (cn != "HudBarBaseCtrl") fill = 0.0f;
                 auto ghostAt = [&](int index) -> const GhostEntry* {
                     if (index < 0) return nullptr;
-                    if (game.isDemoPlaying()) {
-                        auto* parser = game.getDemoParser();
+                    if (recordedStream) {
+                        const auto* parser = game.getDemoParser();
                         return parser ? parser->getGhostTracker().getGhost(index) : nullptr;
                     }
                     return game.getLiveGhost(index);
                 };
                 int index = game.getControlGhostIndex();
                 const GhostEntry* ghost = ghostAt(index);
-                // An observer Camera following someone: the bars show the
-                // player it orbits.
-                if ((!ghost || ghost->className == "Camera") && game.getObservedGhostIndex() >= 0) {
-                    index = game.getObservedGhostIndex();
+                const bool fromCamera = !ghost || ghost->className == "Camera";
+                // An observer Camera follows the actual orbit subject.
+                const int orbit = fromCamera ? game.getObservedGhostIndex() : -1;
+                if (orbit >= 0) {
+                    index = orbit;
                     ghost = ghostAt(index);
                 }
-                if (ghost && fieldTrue("displayMounted") && ghost->mountObject >= 0) {
+                if (ghost && cn != "HudHeat" && fieldTrue("displayMounted") && ghost->mountObject >= 0) {
                     index = ghost->mountObject;
                     ghost = ghostAt(index);
                 }
@@ -5221,20 +5343,28 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         fill = ghost->capacitor >= 0.0f ? ghost->capacitor
                                                         : HudParity::resourceFraction(ghost->energy);
                     } else if (cn == "HudHeat") {
-                        // Heat is not networked; the client follows each
-                        // shape's jets (the control player's from prediction).
-                        struct HeatTrack { float heat = 0.0f; double time = -1.0; };
-                        static std::unordered_map<int, HeatTrack> heatTracks;
-                        const double now = Engine::instance().timer().now();
-                        HeatTrack& track = heatTracks[index];
-                        const bool jetting = ghost->jetting || ghost->vehicleJetting ||
-                            (index == game.getControlGhostIndex() && ghost->prediction.jetting);
-                        if (track.time >= 0.0 && now >= track.time)
-                            track.heat = EyeCandy::stepHeat(track.heat, jetting,
-                                                            (float)std::min(now - track.time, 0.25));
-                        track.time = now;
-                        fill = track.heat;
-                        if (heatTracks.size() > 512) heatTracks.clear();
+                        const bool isPlayer = ObserverParity::isPlayerClass(ghost->className);
+                        const bool isVehicle = ObserverParity::isVehicleClass(ghost->className);
+                        if (fromCamera && !isPlayer) {
+                            fill = HudParity::cameraThermalFill(false, isVehicle, 0.0f);
+                        } else if (!recordedStream && isPlayer) {
+                            fill = !fromCamera ? game.player().heat() / 100.0f : ghost->liveHeat;
+                        } else {
+                            // Direct/demo-stream prediction has its own time base.
+                            // Preserve its current estimate until it is integrated at replay ticks.
+                            struct HeatTrack { float heat = 0.0f; double time = -1.0; };
+                            static std::unordered_map<int, HeatTrack> heatTracks;
+                            const double now = Engine::instance().timer().now();
+                            HeatTrack& track = heatTracks[index];
+                            const bool jetting = ghost->jetting || ghost->vehicleJetting ||
+                                (index == game.getControlGhostIndex() && ghost->prediction.jetting);
+                            if (track.time >= 0.0 && now >= track.time)
+                                track.heat = EyeCandy::stepHeat(track.heat, jetting,
+                                                                (float)std::min(now - track.time, 0.25));
+                            track.time = now;
+                            fill = track.heat;
+                            if (heatTracks.size() > 512) heatTracks.clear();
+                        }
                     }
                 }
             } else if (!remote && game.state() == Game::Playing) {
@@ -5284,30 +5414,66 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 const float heading = std::atan2(r.cameraTarget.x - r.cameraPos.x,
                                                  -(r.cameraTarget.z - r.cameraPos.z));
                 const char* labels[] = {"N", "E", "S", "W"};
+                const bool observerFace = ctl->name == "compass" && liveObserverHud(Engine::instance());
+                constexpr float quarterTurn = 3.14159265359f * 0.5f;
+                if (observerFace) {
+                    const float outer = std::min(ctl->extentX, ctl->extentY) * 0.5f;
+                    const float inner = std::max(0.0f, outer - 5.0f);
+                    for (int i = 0; i < 4; ++i) {
+                        const float diagonal = (i + 0.5f) * quarterTurn - heading;
+                        const float dx = std::sin(diagonal), dy = -std::cos(diagonal);
+                        r.drawLine({cx + dx * inner, cy + dy * inner, 0},
+                                   {cx + dx * outer, cy + dy * outer, 0}, compassColor);
+                    }
+                }
+                const MatrixF hudView = r.view;
                 for (int i = 0; i < 4; ++i) {
-                    const float bearing = i * 3.14159265359f * 0.5f - heading;
+                    const float bearing = i * quarterTurn - heading;
                     const float px = cx + std::sin(bearing) * radius;
                     const float py = cy - std::cos(bearing) * radius;
                     const Point2F lw = hf->measure(labels[i], 1.0f);
-                    hf->render(labels[i], px - lw.x * 0.5f, py - lw.y * 0.5f, compassColor, 1.0f);
+                    if (observerFace) {
+                        // The letters turn with the compass ring, not merely
+                        // its label positions (east and west are sideways).
+                        MatrixF glyphView;
+                        glyphView.setRotationZ(bearing);
+                        glyphView.setTranslation({px, py, 0});
+                        r.setView(hudView * glyphView);
+                        hf->render(labels[i], -lw.x * 0.5f, -lw.y * 0.5f, compassColor, 1.0f);
+                        r.setView(hudView);
+                    } else {
+                        hf->render(labels[i], px - lw.x * 0.5f, py - lw.y * 0.5f, compassColor, 1.0f);
+                    }
                 }
             }
         } else if (cn == "HudClock") {
-            // HudClock: its bitmap, then the minutes:seconds left (setTime)
-            // centred in its subRegion in the profile's font and colour.
+            // Stock shows the time over the compass in both player and
+            // observer views, without the old plate named by PlayGui.
+            // A different bitmap on an authored clock still draws normally.
             const std::string bitmapName = GuiShared::field(*ctl, "bitmap", ctl->bitmap);
-            if (!bitmapName.empty())
+            const bool unusedStockPlate = strcasecmp(ctl->name.c_str(), "clockHud") == 0 &&
+                                          bitmapName == "gui/hud_mistimer";
+            if (!bitmapName.empty() && !unusedStockPlate)
                 if (Texture* tex = GuiShared::bitmap(bitmapName); tex && tex->loaded)
                     drawTexRegion(r, tex, 0, 0, (float)tex->width, (float)tex->height,
                                   x, y, ctl->extentX, ctl->extentY);
             auto* clockProfile = getProfile(ctl->profileName);
             Font* clockFont = getProfileFont(clockProfile);
             if (clockFont) {
-                int secondsLeft = 0;
-                auto end = ctl->fields.find("clockEndSeconds");
-                if (end != ctl->fields.end())
-                    secondsLeft = std::max(0, (int)std::ceil(std::atof(end->second.c_str()) -
-                                                             Engine::instance().timer().now()));
+                const auto end = ctl->fields.find("clockAnchorSeconds");
+                double now = SimState::simTime();
+                double anchor = end == ctl->fields.end() ? 0 : std::atof(end->second.c_str());
+                auto& engine = Engine::instance();
+                if (strcasecmp(ctl->name.c_str(), "clockHud") == 0 && engine.hasGame()) {
+                    const auto& game = engine.game();
+                    if (game.isDemoPlaying() && !game.isLiveClient())
+                        if (const auto* parser = game.getDemoParser())
+                            if (const auto recorded = parser->clockAnchor()) {
+                                now = game.getDemoTime();
+                                anchor = *recorded;
+                            }
+                }
+                const int secondsLeft = HudClock::displaySeconds(now, anchor);
                 char timeText[32];
                 snprintf(timeText, sizeof(timeText), "%02d:%02d", secondsLeft / 60, secondsLeft % 60);
                 float rx = 0, ry = 0, rw = ctl->extentX, rh = ctl->extentY;
@@ -5342,7 +5508,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         } else if (cn == "HudPulsingBitmap" || cn == "HudBitmapCtrl" ||
                    cn == "HudCrosshair") {
             Texture* tex = nullptr;
-            if (!ctl->bitmap.empty()) tex = t2Bitmap(r, ctl->bitmap);
+            if (!ctl->bitmap.empty() && !hideObserverBitmap(ctl->bitmap)) tex = t2Bitmap(r, ctl->bitmap);
             ColorF tint{1, 1, 1, 1};
             auto colorIt = ctl->fields.find("color");
             if (colorIt != ctl->fields.end()) parseColor(colorIt->second, tint);
@@ -5474,6 +5640,27 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             Texture* background = loadHudBitmap("backgroundBitmap");
             Texture* highlight = loadHudBitmap("highlightBitmap");
             Texture* infiniteAmmo = loadHudBitmap("infiniteAmmoBitmap");
+            // The bitmap dimensions and GUI offsets define stock weapon rows
+            // and inventory columns, not the enclosing control's extent.
+            const bool bitmapSlots = (inventory || cn == "HudWeapons") && background;
+            auto offset = [&](const char* key, Point2F fallback) {
+                const std::string value = GuiShared::field(*ctl, key);
+                Point2F result{};
+                return std::sscanf(value.c_str(), "%f %f", &result.x, &result.y) == 2 &&
+                    std::isfinite(result.x) && std::isfinite(result.y) ? result : fallback;
+            };
+            const Point2F panelOfs = bitmapSlots ? offset("backGroundOffset", {0, 0}) : Point2F{};
+            const Point2F highlightOfs = bitmapSlots ? offset("highLightOffset", {0, 0}) : Point2F{};
+            const Point2F iconOfs = bitmapSlots ? offset("iconOffset", {1, 1}) : Point2F{};
+            const Point2F ammoOfs = bitmapSlots ? offset("ammoOffset", {6, 24}) : Point2F{};
+            const float slotStep = bitmapSlots ? std::max(1.0f,
+                (float)(inventory ? background->width : background->height) +
+                (float)std::atoi(GuiShared::field(*ctl, "backGroundSpace", "2").c_str())) : 0.0f;
+            auto drawNative = [&](Texture* bitmap, float tx, float ty) {
+                if (bitmap)
+                    r.drawTexturedRect({tx, ty, 0},
+                       {tx + bitmap->width, ty + bitmap->height, 0}, bitmap->id);
+            };
             if (!ctl->hudSlots.empty()) {
                 // Carried items stack in slot order without gaps.
                 int shown = 0;
@@ -5481,6 +5668,20 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const auto& slot = ctl->hudSlots[i];
                     if (!slot.visible) continue;
                     const int row = shown++;
+                    if (bitmapSlots) {
+                        const float sx = x + (inventory ? row * slotStep : 0.0f);
+                        const float sy = y + (inventory ? 0.0f : row * slotStep);
+                        drawNative(background, sx + panelOfs.x, sy + panelOfs.y);
+                        if (slot.active) drawNative(highlight, sx + highlightOfs.x, sy + highlightOfs.y);
+                        drawNative(hudTexture(slot.bitmap), sx + iconOfs.x, sy + iconOfs.y);
+                        if (slot.amount < 0) {
+                            drawNative(infiniteAmmo, sx + ammoOfs.x, sy + ammoOfs.y);
+                        } else if (hf) {
+                            hf->render(std::to_string(slot.amount).c_str(), sx + ammoOfs.x,
+                                sy + ammoOfs.y, {0.8f, 1.0f, 1.0f, 1.0f}, 1.0f);
+                        }
+                        continue;
+                    }
                     const float sx = x + (inventory ? (float)row * 30.0f : 2.0f);
                     const float sy = y + (inventory ? 2.0f : (float)row * 30.0f);
                     const float sw = inventory ? 28.0f : ctl->extentX - 4.0f;
@@ -5516,27 +5717,60 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                            {1.0f, 1.0f, 0.6f, 0.9f}, 0.9f);
             }
         } else if (cn == "HudScoreCtrl") {
+            // The objective HUD uses the profile's three-part glass window.
+            // Preserve the native edges and stretch only the center.
+            const float opacity = std::clamp((float)std::atof(
+                GuiShared::field(*ctl, "opacity", "1").c_str()), 0.0f, 1.0f);
+            ColorF border{30.0f / 255.0f, 59.0f / 255.0f, 56.0f / 255.0f, 1.0f};
+            if (prof) {
+                const auto color = prof->fields.find("borderColor");
+                if (color != prof->fields.end()) parseColor(color->second.toString(), border);
+                const auto bitmap = prof->fields.find("bitmap");
+                Texture* tex = bitmap != prof->fields.end() ? t2Bitmap(r, bitmap->second.toString()) : nullptr;
+                if (const auto* cells = textureBitmapArray(tex); cells && cells->size() == 3) {
+                    const auto& left = (*cells)[0];
+                    const auto& right = (*cells)[2];
+                    const float lw = std::min((float)left.w, ctl->extentX * 0.5f);
+                    const float rw = std::min((float)right.w, ctl->extentX - lw);
+                    const ColorF tint{1.0f, 1.0f, 1.0f, opacity};
+                    const auto draw = [&](const T2Cell& cell, float offset, float width) {
+                        drawTexRegion(r, tex, (float)cell.x, (float)cell.y, (float)cell.w, (float)cell.h,
+                                      x + offset, y, width, ctl->extentY, &tint);
+                    };
+                    draw(left, 0.0f, lw);
+                    draw((*cells)[1], lw, ctl->extentX - lw - rw);
+                    draw(right, ctl->extentX - rw, rw);
+                }
+            }
+            border.a *= opacity;
+            const ColorF shadow{border.r * 0.75f, border.g * 0.75f, border.b * 0.75f, border.a};
+            float top = 0.0f, bottom = 0.0f, left = 0.0f, right = 0.0f;
+            sscanf(GuiShared::field(*ctl, "verticalInset").c_str(), "%f %f", &top, &bottom);
+            sscanf(GuiShared::field(*ctl, "horizontalInset").c_str(), "%f %f", &left, &right);
             auto separatorIt = ctl->fields.find("separators");
-            if (separatorIt != ctl->fields.end()) {
+            if (separatorIt != ctl->fields.end() && top + bottom < ctl->extentY) {
                 std::string value;
                 for (char c : separatorIt->second + " ") {
                     if (c == ' ' || c == '\t') {
                         if (!value.empty()) {
-                            const float separator = (float)std::atof(value.c_str());
-                            r.drawRectFill({x + separator, y + 1, 0},
-                                           {x + separator + 1, y + ctl->extentY - 1, 0},
-                                           {0.3f, 0.8f, 0.7f, 0.45f});
+                            const float sepX = (float)std::atof(value.c_str());
+                            if (sepX >= 1.0f && sepX + 1.0f <= ctl->extentX) {
+                                r.drawRectFill({x + sepX - 1, y + top, 0},
+                                               {x + sepX, y + ctl->extentY - bottom, 0}, border);
+                                r.drawRectFill({x + sepX, y + top, 0},
+                                               {x + sepX + 1, y + ctl->extentY - bottom, 0}, shadow);
+                            }
                             value.clear();
                         }
                     } else value += c;
                 }
             }
             auto horizontalIt = ctl->fields.find("horzSeparator");
-            if (horizontalIt != ctl->fields.end() && horizontalIt->second == "1") {
-                const float lineY = y + ctl->extentY * 0.5f;
-                r.drawRectFill({x + 1, lineY, 0},
-                               {x + ctl->extentX - 1, lineY + 1, 0},
-                               {0.3f, 0.8f, 0.7f, 0.45f});
+            if (horizontalIt != ctl->fields.end() && horizontalIt->second == "1" &&
+                left + right < ctl->extentX && ctl->extentY >= 4.0f) {
+                const float lineY = y + std::round(ctl->extentY * 0.5f);
+                r.drawRectFill({x + left, lineY, 0}, {x + ctl->extentX - right, lineY + 1, 0}, border);
+                r.drawRectFill({x + left, lineY + 1, 0}, {x + ctl->extentX - right, lineY + 2, 0}, shadow);
             }
         } else if (cn == "HudNavDisplay") {
             // GuiHudNavProfile names no font, so the markers' text takes the engine default profile's:
@@ -5579,6 +5813,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 };
                 auto isNavMarker = [](const GhostEntry* ghost) {
                     if (!ghost) return false;
+                    if (ghost->className == "WayPoint")
+                        return ghost->hasPosition && !ghost->waypoint.hidden;
                     const std::string& className = ghost->className;
                     // Vehicle classes end in "Vehicle"; VehicleBlocker is not one.
                     // Mission markers have no target, but a flag Item is marked
@@ -5588,18 +5824,20 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         className.find("Player") != std::string::npos,
                         ObserverParity::isVehicleClass(className),
                          className.find("Beacon") != std::string::npos,
-                         className.find("Flag") != std::string::npos);
+                         className.find("Flag") != std::string::npos) ||
+                        HudParity::navHudAssetAcquirable(className, ghost->targetId,
+                                                       ghost->hasPosition, ghost->damageState);
                 };
                 auto ghostMarkerVisible = [ctl](const GhostEntry* ghost) {
                     if (!ghost) return false;
-                    const bool missionWaypoint=ghost->isFlag||
+                    const bool missionWaypoint=ghost->className=="WayPoint"||ghost->isFlag||
                         ghost->className.find("Flag")!=std::string::npos;
                     return ctl->navMarkerVisible[missionWaypoint?GuiControl::NavMissionWaypoint:
                                                                GuiControl::NavTarget];
                 };
-                 struct PlayerMark { float x = 0, y = 0, anchorX = 0, anchorY = 0, half = 8, screenDist = 1e9f, health = 1;
+                 struct TargetMark { float x = 0, y = 0, anchorX = 0, anchorY = 0, half = 8, screenDist = 1e9f, health = 1;
                                      ColorF color; Texture* tex = nullptr; std::string name; };
-                 std::vector<PlayerMark> playerMarks;
+                 std::vector<TargetMark> targetMarks;
                  // HudNavDisplay's own fields (the stock navHud sets these).
                  auto navFloat = [&](const char* key, float fallback) {
                      auto f = ctl->fields.find(key);
@@ -5607,20 +5845,105 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                  };
                  const float playerEyeZOffset = navFloat("playerEyeZOffset", 0.4f);
                  const float imageOffset = navFloat("imageOffset", 2.0f);
-                 bool controlIsCamera = false;
-                 if (auto* parser = Engine::instance().game().getDemoParser()) {
-                     const GhostEntry* control = parser->getGhostTracker().getGhost(
-                         Engine::instance().game().getControlGhostIndex());
-                     controlIsCamera = control && control->className == "Camera";
+                 const bool renderXYProjection = VMValue(GuiShared::field(*ctl, "renderXYProjection", "0")).toBool();
+                 const bool renderEdges = VMValue(GuiShared::field(*ctl, "renderEdgeMarkers", "1")).toBool();
+                 const bool renderText = VMValue(GuiShared::field(*ctl, "renderMarkerText", "1")).toBool();
+                 const Point2F extent{(float)ctl->extentX, (float)ctl->extentY};
+                 auto projectMarker = [&](Point3F world, float margin, bool allowRear,
+                                          bool allowEdge, bool rayToRim) {
+                     if (!r.hasSceneCamera) return std::optional<HudNavProjection::MarkerPoint>{};
+                     // Stock PlayGui reprojects an offscreen direction before
+                     // clamping; custom HUDs retain their previous placement.
+                     return HudNavProjection::projectMarker(r.sceneViewProjection.m, world,
+                         cameraPos, forward, extent, margin, allowRear,
+                         renderEdges && allowEdge, renderXYProjection,
+                         rayToRim && ctl->name != "navHud", ctl->name == "navHud");
+                 };
+                 auto insetMarkerLabel = [&](float labelX, float labelY, Point2F size,
+                                             float markerY, float half) {
+                     const float pad = std::clamp(navFloat("markerTextEdgeOffset", 2.0f), 0.0f, extent.x * 0.5f);
+                     labelX = std::clamp(labelX, x + pad, x + std::max(pad, extent.x - size.x - pad));
+                     if (labelY + size.y > y + extent.y)
+                         labelY = markerY - half - size.y - 2.0f;
+                     return Point2F{labelX, std::clamp(labelY, y, y + std::max(0.0f, extent.y - size.y))};
+                 };
+                 auto& game = Engine::instance().game();
+                 // watchServer's native Connection is an observer camera;
+                 // which Player the camera follows is not its control object.
+                 // Local playback and regular live play use the demo/engine
+                 // ghost tracker, where control can move between Camera and Player.
+                 bool suppressPlayerIff = false;
+                 if (game.isDemoPlaying() || game.isLiveClient()) {
+                     if (const auto* parser = game.getDemoParser()) {
+                         const auto* control = parser->getGhostTracker().getGhost(
+                             game.getControlGhostIndex());
+                         suppressPlayerIff = control && control->className == "Camera";
+                     }
+                 } else if (const auto* watcher = game.activeConnection()) {
+                     suppressPlayerIff = watcher->isConnected();
                  }
+                 // The player carrying a team's flag: its target has render bit 0x2
+                 // (CTFGame's playerGotFlagTarget) and belongs to the other team.
+                 auto carrierOfFlag = [&](int flagGroup) {
+                     auto isCarrier = [&](const GhostEntry* g) {
+                         return g && (g->targetRenderFlags & 0x2) &&
+                                g->className.find("Player") != std::string::npos &&
+                                g->sensorGroup > 0 && g->sensorGroup != flagGroup;
+                     };
+                     if (Engine::instance().game().isDemoPlaying()) {
+                         if (auto* parser = Engine::instance().game().getDemoParser())
+                             for (int i : parser->getGhostTracker().getAllIndices())
+                                 if (isCarrier(parser->getGhostTracker().getGhost(i))) return i;
+                     } else {
+                         for (int i : Engine::instance().game().getLiveGhostIndices())
+                             if (isCarrier(Engine::instance().game().getLiveGhost(i))) return i;
+                     }
+                     return -1;
+                 };
+                 // The ordinary stock camera has no passive ghost nameplates.
+                 // Explicit tasks and waypoints are drawn separately below;
+                 // custom nav displays and the playing HUD are unchanged.
+                 const bool stockCamera = ctl->name == "navHud" && liveObserverHud(Engine::instance());
+                 const bool stockReplayHud = ctl->name == "navHud" &&
+                     game.isDemoPlaying() && !game.isLiveClient();
+                 auto formatNavDistance = [&](char (&out)[24], float meters, bool objective) {
+                     if (objective && stockReplayHud)
+                         snprintf(out, sizeof(out), "%.1f", meters);
+                     else
+                         snprintf(out, sizeof(out), "%dm", (int)std::lround(meters));
+                 };
+                 auto targetFlagSlot = [&game](const GhostEntry& ghost) -> const V12::DecodedDataBlock::HudSlot* {
+                     if (!ghost.hasDatablock) return nullptr;
+                     const V12::DecodedDataBlock* block = nullptr;
+                     if (game.isDemoPlaying()) {
+                         if (const auto* parser = game.getDemoParser()) {
+                             const auto& blocks = parser->getInitialBlock().dataBlocks;
+                             auto it = blocks.find((uint32_t)ghost.datablockId);
+                             if (it != blocks.end()) block = &it->second.decoded;
+                         }
+                     } else {
+                         block = game.liveDatablock((uint32_t)ghost.datablockId);
+                     }
+                     return block && block->hudSlots[1].present ? &block->hudSlots[1] : nullptr;
+                 };
                  auto drawMarker = [&](const GhostEntry* ghost, int ghostIndex) {
-                     if (!ghost) return;
-                       if ((Engine::instance().game().isLiveClient() ||
+                     if (!ghost || stockCamera) return;
+                     const bool authoredWaypoint = ghost->className == "WayPoint";
+                    const bool assetTarget = !ghost->isFlag && HudParity::navHudAssetAcquirable(
+                        ghost->className, ghost->targetId, ghost->hasPosition, ghost->damageState);
+                       if (!authoredWaypoint && (Engine::instance().game().isLiveClient() ||
                             (!Engine::instance().game().isDemoPlaying() &&
-                             Engine::instance().game().activeConnection())) && !ghost->isFlag) {
+                             Engine::instance().game().activeConnection())) && !ghost->isFlag &&
+                           !(ghost->targetRenderFlags & 0x2)) {  // flag markers have no sensor range
                          // Only targets visible to the client's sensor group.
                          if (!Engine::instance().game().isClientTargetVisible(ghost->targetId)) return;
                      }
+                    if (ghost->isFlag && (!ghost->hasPosition || carrierOfFlag(ghost->sensorGroup) >= 0)) return;
+                    const auto* flagSlot = ghost->isFlag ? targetFlagSlot(*ghost) : nullptr;
+                    const bool pinsToEdge = authoredWaypoint || (ghost->isFlag && (!flagSlot || flagSlot->always));
+                    const bool insetLabel = authoredWaypoint || ghost->isFlag;
+                    // The flag item is hidden while carried (CTFGame hides it and mounts
+                    // a FlagImage on the player), so a carrier marks itself instead.
                     const Vec3& markerPos = (Engine::instance().game().isDemoPlaying() &&
                                              ghost->hasRendered) ? ghost->renderPos : ghost->position;
                     Point3F world = Math::torquePointToYUp({markerPos.x, markerPos.y, markerPos.z});
@@ -5633,38 +5956,40 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         if (eye != eyes.end()) world = eye->second;
                         else world.y += 1.8f;
                         world.y += playerEyeZOffset;
-                    } else {
+                    } else if (assetTarget) {
+                        float center[3];
+                        if (game.ghostBoxCenter(ghostIndex, center))
+                            world = Math::torquePointToYUp({center[0], center[1], center[2]});
+                    } else if (!authoredWaypoint && (!flagSlot || flagSlot->center)) {
                         world.y += 1.0f;
                     }
-                    // Project through the scene camera the frame was drawn with.
-                    const auto& m = r.sceneViewProjection.m;
-                    const float cx = m[0][0] * world.x + m[0][1] * world.y + m[0][2] * world.z + m[0][3];
-                    const float cy = m[1][0] * world.x + m[1][1] * world.y + m[1][2] * world.z + m[1][3];
-                    const float cw = m[3][0] * world.x + m[3][1] * world.y + m[3][2] * world.z + m[3][3];
-                    if (!r.hasSceneCamera || cw <= 0.1f) return;
-                    const float sx = cx / cw;
-                    const float sy = cy / cw;
-                    const float mx = x + ctl->extentX * (0.5f + sx * 0.5f);
-                    const float my = y + ctl->extentY * (0.5f - sy * 0.5f);
-                    const bool edgeMarker = mx < x || mx > x + ctl->extentX ||
-                                            my < y || my > y + ctl->extentY;
-                    auto edgeIt = ctl->fields.find("renderEdgeMarkers");
-                    const bool renderEdges = edgeIt == ctl->fields.end() ||
-                        (edgeIt->second != "0" && edgeIt->second != "false");
-                    if (edgeMarker && !renderEdges) return;
-                    const float markerX = std::clamp(mx, x + 5.0f, x + ctl->extentX - 5.0f);
-                    const float markerY = std::clamp(my, y + 5.0f, y + ctl->extentY - 5.0f);
+                    // In the ordinary recorded PlayGui only objective markers,
+                    // not the accompanying player IFF triangles, pin to the rim.
+                    const bool allowMarkerEdge = (!flagSlot || flagSlot->always) &&
+                        !(stockReplayHud && playerMarker);
+                    const auto projection = projectMarker(world, insetLabel ? 7.5f : 5.0f,
+                        pinsToEdge, allowMarkerEdge, pinsToEdge);
+                    const bool playerCarriesFlag = playerMarker && ghost->hasPosition &&
+                        (ghost->targetRenderFlags & 0x2);
+                    if (!projection && !playerCarriesFlag) return;
                      int listenerGroup = Engine::instance().game().player().team();
-                     if (Engine::instance().game().activeConnection())
-                         listenerGroup = Engine::instance().game().activeConnection()->observerSnapshot().playerSensorGroup;
+                     const auto* connection = Engine::instance().game().activeConnection();
+                     if (connection)
+                         listenerGroup = connection->observerSensorGroup();
                      else if (const auto* parser = Engine::instance().game().getDemoParser())
                          listenerGroup = parser->clientSensorGroup();
-                     const bool friendUnit = Engine::instance().game().isTargetFriendly(
-                         listenerGroup, ghost->sensorGroup);
+                     const int targetGroup = authoredWaypoint ? ghost->waypoint.team : ghost->sensorGroup;
+                     // A file replay's local Player is not the recorder. For
+                     // team IFF use the recorded viewer and target groups;
+                     // leave live masks and unassigned targets as before.
+                     const bool recordedTeamIFF = game.isDemoPlaying() && !game.isLiveClient() &&
+                         listenerGroup > 0 && targetGroup > 0;
+                     const bool friendUnit = recordedTeamIFF ? listenerGroup == targetGroup :
+                         game.isTargetFriendly(listenerGroup, targetGroup);
                     ColorF color = friendUnit ? ColorF{0.2f, 1.0f, 0.3f, 0.95f}
                                                : ColorF{1.0f, 0.2f, 0.2f, 0.95f};
-                     const uint32_t targetMask = ghost->sensorGroup >= 0 && ghost->sensorGroup < 32
-                         ? (uint32_t(1) << ghost->sensorGroup) : 0;
+                     const uint32_t targetMask = targetGroup >= 0 && targetGroup < 32
+                         ? (uint32_t(1) << targetGroup) : 0;
                      if (Engine::instance().game().isDemoPlaying()) {
                          if (const auto* parser = Engine::instance().game().getDemoParser()) {
                              const auto it = parser->getSensorGroupColors().find(
@@ -5677,15 +6002,13 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                                           ((packed >> 24) & 0xff) / 255.0f};
                              }
                          }
-                     } else if (const auto snapshot = Engine::instance().game().activeConnection()
-                                    ? Engine::instance().game().activeConnection()->observerSnapshot()
-                                    : Connection::ObserverSnapshot{};
-                                snapshot.sensorGroupColors.count({listenerGroup, targetMask})) {
-                         const uint32_t packed = snapshot.sensorGroupColors.at({listenerGroup, targetMask});
-                         color = {(packed & 0xff) / 255.0f,
-                                  ((packed >> 8) & 0xff) / 255.0f,
-                                  ((packed >> 16) & 0xff) / 255.0f,
-                                  ((packed >> 24) & 0xff) / 255.0f};
+                     } else if (connection) {
+                         if (auto packed = connection->observerSensorColor(listenerGroup, targetMask)) {
+                             color = {(*packed & 0xff) / 255.0f,
+                                      ((*packed >> 8) & 0xff) / 255.0f,
+                                      ((*packed >> 16) & 0xff) / 255.0f,
+                                      ((*packed >> 24) & 0xff) / 255.0f};
+                         }
                      }
                     // The *BeaconColor fields tint deployed beacons only; every
                     // other marker takes its sensor group's colour.
@@ -5699,6 +6022,24 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const float dx = world.x - cameraPos.x, dy = world.y - cameraPos.y,
                                 dz = world.z - cameraPos.z;
                     const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (assetTarget && !suppressPlayerIff && projection && !projection->edge &&
+                        HudParity::targetAcquisitionWithinDistance(dist, game.world().visibleDistance)) {
+                        const auto label = TargetNames::gameName(ghost->playerName, ghost->targetType);
+                        if (!label.empty()) {
+                            TargetMark asset;
+                            asset.anchorX = x + projection->position.x;
+                            asset.anchorY = y + projection->position.y;
+                            asset.name = label;
+                            asset.health = std::clamp(ghost->health / std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
+                            asset.color = color;
+                            asset.screenDist = std::hypot(projection->raw.x - extent.x * .5f,
+                                                          projection->raw.y - extent.y * .5f);
+                            targetMarks.push_back(std::move(asset));
+                        }
+                    }
+                    // A station/turret/sensor appears only when acquired; do
+                    // not add a permanent waypoint above every base object.
+                    if (assetTarget && !ObserverParity::isVehicleClass(ghost->className)) return;
                     float minScale = 0.5f, scaleDist = 1000.0f;
                     if (auto f = ctl->fields.find("minMarkerScale"); f != ctl->fields.end()) minScale = (float)std::atof(f->second.c_str());
                     if (auto f = ctl->fields.find("markerScaleDistance"); f != ctl->fields.end()) scaleDist = std::max(1.0f, (float)std::atof(f->second.c_str()));
@@ -5707,9 +6048,33 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     const char* imagePath = isPlayer ? (friendUnit ? "textures/gui/hud_alliedtriangle.png"
                                                                     : "textures/gui/hud_enemytriangle.png")
                                           : ghost->isFlag ? "textures/commander/MiniIcons/com_flag_grey.png"
-                                          : navMarkerImage(GuiControl::NavTarget);
-                    Texture* markTex = r.loadTexture(imagePath);
-                    const float half = 8.0f * markScale;
+                                          : navMarkerImage(authoredWaypoint ? GuiControl::NavMissionWaypoint :
+                                                                            GuiControl::NavTarget);
+                    const std::string flagImage = flagSlot ?
+                        (friendUnit ? flagSlot->friendlyImage : flagSlot->enemyImage) : std::string();
+                    Texture* markTex = flagImage.empty() ? r.loadTexture(imagePath) :
+                        r.loadTexture(("textures/" + flagImage + ".png").c_str());
+                    auto objectiveTint = [&](const V12::DecodedDataBlock::HudSlot* slot) {
+                        const float opacity = std::clamp(navFloat("opacity", 1.0f), 0.0f, 1.0f);
+                        if (slot && !slot->modulated) return ColorF{1, 1, 1, opacity};
+                        if (game.isDemoPlaying() && !game.isLiveClient()) {
+                            if (const auto* parser = game.getDemoParser()) {
+                                if (auto packed = parser->objectiveSensorGroupColor(listenerGroup, targetGroup)) {
+                                    return ColorF{(*packed & 0xff) / 255.0f,
+                                        ((*packed >> 8) & 0xff) / 255.0f,
+                                        ((*packed >> 16) & 0xff) / 255.0f,
+                                        ((*packed >> 24) & 0xff) / 255.0f * opacity};
+                                }
+                            }
+                        }
+                        return color;
+                    };
+                    if (ghost->isFlag) color = objectiveTint(flagSlot);
+                    // Stock objective-slot icons keep their 16 px footprint
+                    // even when a distant flag pins against the viewport edge.
+                    const bool fixedObjectiveSize = ctl->name == "navHud";
+                    const float half = (authoredWaypoint ? 10.0f : 8.0f) *
+                        (ghost->isFlag && fixedObjectiveSize ? 1.0f : markScale);
                     auto drawImage = [&](float ix, float iy) {
                         if (markTex && markTex->loaded)
                             r.drawTexturedRectUV({ix - half, iy - half, 0}, {ix + half, iy + half, 0},
@@ -5718,14 +6083,74 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                             r.drawRectFill({ix - 3, iy - 3, 0}, {ix + 3, iy + 3, 0}, color);
                     };
                     if (isPlayer) {
-                        // The IFF render draws no player markers while the
-                        // control object is a Camera (observing, the
-                        // pre-match orbit); t2launch's ui.observer_iff lifts it.
-                        if (controlIsCamera) return;
+                        // Objective markers are separate from the player IFF below.
+                        // A flag carrier's target has render bit 0x2 (CTFGame's
+                        // playerGotFlagTarget): the armor datablock's hud slot 1 says how
+                        // it is drawn (com_flag_grey, always, centre of mass, distance).
+                        // "Always" markers have no sensor range and clamp to the edge.
+                        if (playerCarriesFlag) {
+                            const auto* slot = targetFlagSlot(*ghost);
+                            const std::string image = slot ? (friendUnit ? slot->friendlyImage : slot->enemyImage)
+                                                           : "commander/MiniIcons/com_flag_grey";
+                            const bool wantDistance = !slot || slot->distance;
+                            const bool wantName = slot && slot->name;
+                            const bool always = !slot || slot->always;
+                            Point3F body = Math::torquePointToYUp({markerPos.x, markerPos.y, markerPos.z});
+                            if (!slot || slot->center) {
+                                float center[3];
+                                bool usedCenter = false;
+                                if (game.isDemoPlaying() && game.ghostBoxCenter(ghostIndex, center)) {
+                                    const auto point = Math::torquePointToYUp({center[0], center[1], center[2]});
+                                    // The query can return the raw ghost origin, or a model
+                                    // centre left from its most recent visible frame.
+                                    const float offset = std::hypot(point.x - body.x,
+                                        point.y - body.y, point.z - body.z);
+                                    if (point.y > body.y + 0.1f && offset < 4.0f) {
+                                        body = point;
+                                        usedCenter = true;
+                                    }
+                                }
+                                if (!usedCenter) body.y += 1.0f;
+                            }
+                            if (const auto flag = projectMarker(body, 7.5f, always, always, always)) {
+                                const float bx = x + flag->position.x, by = y + flag->position.y;
+                                const float flagHalf = fixedObjectiveSize ? 8.0f : half;
+                                const ColorF tint = objectiveTint(slot);
+                                if (Texture* flagTex = r.loadTexture(("textures/" + image + ".png").c_str());
+                                    flagTex && flagTex->loaded)
+                                    r.drawTexturedRectUV({bx - flagHalf, by - flagHalf, 0}, {bx + flagHalf, by + flagHalf, 0},
+                                                         flagTex->id, 0, 0, 1, 1, &tint);
+                                ColorF flagCols[10];
+                                profileFontColors(getProfile(ctl->profileName), flagCols);
+                                ColorF flagText = flagCols[0];
+                                if (flagText.r + flagText.g + flagText.b <= 0.0f) flagText = {1, 1, 1, 1};
+                                if (renderText && hf) {
+                                    if (wantDistance && !flag->edge) {
+                                        char meters[24];
+                                        const float distance = std::hypot(body.x - cameraPos.x,
+                                            body.y - cameraPos.y, body.z - cameraPos.z);
+                                        formatNavDistance(meters, distance, true);
+                                        const Point2F mw = hf->measure(meters, 1.0f);
+                                        hf->render(meters, bx - mw.x * 0.5f, by - flagHalf - mw.y - 1, flagText, 1.0f);
+                                    }
+                                    if (wantName && TargetNames::isShown(ghost->playerName)) {
+                                        const Point2F lw = hf->measure(ghost->playerName.c_str(), 1.0f);
+                                        const auto origin = insetMarkerLabel(bx - lw.x * 0.5f, by + flagHalf + 1, lw, by, flagHalf);
+                                        hf->render(ghost->playerName.c_str(), origin.x, origin.y, flagText, 1.0f);
+                                    }
+                                }
+                            }
+                        }
+                        // Stock camera mode omits the player triangle and
+                        // reticle-acquired name/health overlay.
+                        if (suppressPlayerIff || !projection) return;
+                        const float mx = x + projection->raw.x, my = y + projection->raw.y;
+                        const float markerX = x + projection->position.x;
+                        const float markerY = y + projection->position.y;
                         // Players are drawn after the pass: the one under the
                         // reticle gets the name/health block, the rest an arrow.
                         const float ddx = mx - (x + ctl->extentX * 0.5f), ddy = my - (y + ctl->extentY * 0.5f);
-                        PlayerMark pm;
+                        TargetMark pm;
                         // The image sits imageOffset above the eye point.
                         pm.x = markerX; pm.y = markerY - imageOffset - half; pm.half = half; pm.color = color; pm.tex = markTex;
                         pm.anchorX = markerX; pm.anchorY = markerY;
@@ -5733,18 +6158,17 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                          pm.health = std::clamp(ghost->health / std::max(1.0f, ghost->maxHealth), 0.0f, 1.0f);
                          const bool inRange = HudParity::targetAcquisitionWithinDistance(
                              dist, Engine::instance().game().world().visibleDistance);
-                         pm.screenDist = edgeMarker || !inRange ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
-                        playerMarks.push_back(pm);
+                         pm.screenDist = projection->edge || !inRange ? 1e9f : std::sqrt(ddx * ddx + ddy * ddy);
+                        targetMarks.push_back(pm);
                         return;
                     }
+                    const float markerX = x + projection->position.x;
+                    const float markerY = y + projection->position.y;
                     drawImage(markerX, markerY);
-                    auto textIt = ctl->fields.find("renderMarkerText");
-                    const bool renderText = textIt == ctl->fields.end() ||
-                        (textIt->second != "0" && textIt->second != "false");
                      // Target text only; shape and class names are not engine
                      // labels (a beacon read "BeaconObject").
                      // A beacon reads its type's name (setBeaconNames).
-                     const std::string label = ghost->isFlag ?
+                     const std::string label = authoredWaypoint ? ghost->waypoint.name : ghost->isFlag ?
                          (TargetNames::gameName(ghost->playerName, ghost->targetType).empty() ? std::string("Flag") :
                           TargetNames::gameName(ghost->playerName, ghost->targetType)) :
                          ghost->className == "BeaconObject" ? beaconName(ghost->beaconType < 0 ? 0 : ghost->beaconType) :
@@ -5759,15 +6183,26 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         // Targets read their text centred below the image; flags
                         // and marker beacons (setBeaconNames type 1) also read
                         // their distance above it.
-                        if (ghost->isFlag || (ghost->className == "BeaconObject" && ghost->beaconType == 1)) {
+                        if ((ghost->isFlag && !projection->edge && (!flagSlot || flagSlot->distance)) ||
+                            (ghost->className == "BeaconObject" && ghost->beaconType == 1)) {
                             char meters[24];
-                            snprintf(meters, sizeof(meters), "%dm", (int)std::lround(dist));
+                            formatNavDistance(meters, dist, ghost->isFlag);
                             const Point2F mw = hf->measure(meters, 1.0f);
                             hf->render(meters, markerX - mw.x * 0.5f, markerY - half - mw.y - 1, markText, 1.0f);
                         }
-                        if (!label.empty()) {
-                            const Point2F lw = hf->measure(label.c_str(), 1.0f);
-                            hf->render(label.c_str(), markerX - lw.x * 0.5f, markerY + half + 1, markText, 1.0f);
+                        if (!label.empty() && (!flagSlot || flagSlot->name)) {
+                            const float labelScale = insetLabel ? 0.85f : 1.0f;
+                            const Point2F lw = hf->measure(label.c_str(), labelScale);
+                            float labelX = markerX - lw.x * 0.5f;
+                            float labelY = markerY + half + 1.0f;
+                            if (insetLabel) {
+                                const auto origin = insetMarkerLabel(labelX, labelY + 3.0f,
+                                                                     lw, markerY, half);
+                                labelX = origin.x;
+                                labelY = origin.y;
+                                markText.a *= std::clamp(navFloat("opacity", 1.0f), 0.0f, 1.0f);
+                            }
+                            hf->render(label.c_str(), labelX, labelY, markText, labelScale);
                         }
                     }
                 };
@@ -5797,7 +6232,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     }
                 }
                 {
-                    // The player nearest the reticle within acquireScreenRadius is
+                    // The visible target nearest the reticle within acquireScreenRadius is
                     // "acquired": its name sits at the control's centre plus
                     // infoOffset with a damageRectSize health bar under it.
                     // Every player, acquired or not, keeps its allied/enemy arrow.
@@ -5812,11 +6247,11 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     if (auto f = ctl->fields.find("acquireScreenRadius"); f != ctl->fields.end())
                         radius = (float)std::atof(f->second.c_str());
                     int best = -1;
-                    for (size_t i = 0; i < playerMarks.size(); ++i)
-                        if (playerMarks[i].screenDist <= radius &&
-                            (best < 0 || playerMarks[i].screenDist < playerMarks[best].screenDist)) best = (int)i;
-                    for (size_t i = 0; i < playerMarks.size(); ++i) {
-                        const PlayerMark& pm = playerMarks[i];
+                    for (size_t i = 0; i < targetMarks.size(); ++i)
+                        if (targetMarks[i].screenDist <= radius &&
+                            (best < 0 || targetMarks[i].screenDist < targetMarks[best].screenDist)) best = (int)i;
+                    for (size_t i = 0; i < targetMarks.size(); ++i) {
+                        const TargetMark& pm = targetMarks[i];
                         // The allied/enemy triangle art is already green/red.
                          if (pm.tex && pm.tex->loaded) {
                              const ColorF tint{1, 1, 1, pm.color.a};
@@ -5824,6 +6259,17 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                                                   pm.tex->id, 0, 0, 1, 1, &tint);
                          }
                         if ((int)i != best) continue;
+                        static const bool traceAcquisition = std::getenv("TORCH_HUD_ACQUIRE_TRACE") != nullptr;
+                        if (traceAcquisition) {
+                            static std::string lastName;
+                            static float lastHealth = -1.0f;
+                            if (lastName != pm.name || lastHealth != pm.health) {
+                                lastName = pm.name;
+                                lastHealth = pm.health;
+                                Console::instance().printf(LogLevel::Info, "HUD acquired: %s health=%.3f",
+                                    pm.name.c_str(), pm.health);
+                            }
+                        }
                         // infoOffset is from the target's marker point.
                         const float ix = pm.anchorX + infoOff.x;
                         const float iy = pm.anchorY + infoOff.y;
@@ -5851,50 +6297,73 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                         r.drawRectFill({ix + rectSize.x - 1, by, 0}, {ix + rectSize.x, by + rectSize.y, 0}, frame);
                     }
                 }
-                // Client tasks and waypoints live in HUDTargetList rather
-                // than the ghost table. Apply the matching marker-type toggle
-                // before projecting their last known target positions.
-                for (uint32_t index=0;index<HUDTargetList::count();++index) {
-                    const auto* entry=HUDTargetList::entry(index);
-                    const ClientTargetObject* target=entry?entry->target:nullptr;
-                    if (!target) continue;
-                    int markerType=-1;
+                auto drawClientMarker = [&](int type, Point3F pos, const std::string& description) {
+                    int markerType = -1;
                     ColorF color{0.95f,0.8f,0.25f,0.95f};
-                    if (target->type==ClientTargetObject::AssignedTask) {
+                    if (type==ClientTargetObject::AssignedTask) {
                         markerType=GuiControl::NavAssignedTask;
                         color={1.0f,0.72f,0.2f,0.95f};
-                    } else if (target->type==ClientTargetObject::PotentialTask) {
+                    } else if (type==ClientTargetObject::PotentialTask) {
                         markerType=GuiControl::NavPotentialTask;
                         color={0.35f,0.85f,1.0f,0.95f};
-                    } else if (target->type==ClientTargetObject::Waypoint) {
+                    } else if (type==ClientTargetObject::Waypoint) {
                         markerType=GuiControl::NavClientWaypoint;
-                        color={0.9f,0.55f,1.0f,0.95f};
+                        color={0.0f,1.0f,0.0f,std::clamp(navFloat("opacity", 1.0f), 0.0f, 1.0f)};
                     }
-                    if (markerType<0||!ctl->navMarkerVisible[markerType]) continue;
-                     if (target->targetId>=0 && (Engine::instance().game().isLiveClient() ||
-                         Engine::instance().game().activeConnection()) &&
-                        !Engine::instance().game().isClientTargetVisible(target->targetId)) continue;
-                    const Point3F world=Math::torquePointToYUp(
-                        {target->lastTargetPos[0],target->lastTargetPos[1],target->lastTargetPos[2]});
-                    const auto& m=r.sceneViewProjection.m;
-                    const float cx=m[0][0]*world.x+m[0][1]*world.y+m[0][2]*world.z+m[0][3];
-                    const float cy=m[1][0]*world.x+m[1][1]*world.y+m[1][2]*world.z+m[1][3];
-                    const float cw=m[3][0]*world.x+m[3][1]*world.y+m[3][2]*world.z+m[3][3];
-                    if (!r.hasSceneCamera||cw<=0.1f) continue;
-                    const float mx=x+ctl->extentX*(0.5f+(cx/cw)*0.5f);
-                    const float my=y+ctl->extentY*(0.5f-(cy/cw)*0.5f);
-                    const float markerX=std::clamp(mx,x+5.0f,x+ctl->extentX-5.0f);
-                    const float markerY=std::clamp(my,y+5.0f,y+ctl->extentY-5.0f);
+                    if (markerType < 0 || !ctl->navMarkerVisible[markerType]) return;
+                    const Point3F world = Math::torquePointToYUp(pos);
+                    const auto projection = projectMarker(world, 7.5f, true, true, true);
+                    if (!projection) return;
+                    const float markerX = x + projection->position.x;
+                    const float markerY = y + projection->position.y;
                     Texture* markTex=r.loadTexture(navMarkerImage(markerType));
                     if (markTex&&markTex->loaded)
                         r.drawTexturedRectUV({markerX-8,markerY-8,0},{markerX+8,markerY+8,0},markTex->id,0,0,1,1,&color);
                     else
                         r.drawRectFill({markerX-4,markerY-4,0},{markerX+4,markerY+4,0},color);
-                    auto textIt=ctl->fields.find("renderMarkerText");
-                    const bool renderText=textIt==ctl->fields.end()||
-                        (textIt->second!="0"&&textIt->second!="false");
-                    if (renderText&&hf&&!target->text.empty())
-                        hf->render(target->text.c_str(),markerX+7,markerY-6,color,0.8f);
+                    if (renderText && hf && !description.empty()) {
+                        constexpr float scale = 0.8f;
+                        const auto size = hf->measure(description.c_str(), scale);
+                        Point2F origin{markerX + 7, markerY - 6};
+                        ColorF labelColor = color;
+                        if (markerType == GuiControl::NavClientWaypoint) {
+                            origin = {markerX - size.x * 0.5f, markerY + 10};
+                            ColorF colors[10];
+                            profileFontColors(getProfile(ctl->profileName), colors);
+                            labelColor = colors[0];
+                            if (labelColor.r + labelColor.g + labelColor.b <= 0.0f)
+                                labelColor = {1, 1, 1, 1};
+                            labelColor.a *= color.a;
+                        }
+                        if (projection->edge)
+                            origin = insetMarkerLabel(origin.x, origin.y, size, markerY, 8.0f);
+                        hf->render(description.c_str(), origin.x, origin.y, labelColor, scale);
+                    }
+                };
+                // Viewer-created waypoints and live client commands still
+                // come from the interactive HUD target list.
+                for (uint32_t index = 0; index < HUDTargetList::count(); ++index) {
+                    const auto* entry = HUDTargetList::entry(index);
+                    const auto* target = entry ? entry->target : nullptr;
+                    if (!target) continue;
+                    if (target->targetId >= 0 && (game.isLiveClient() || game.activeConnection()) &&
+                        !game.isClientTargetVisible(target->targetId)) continue;
+                    drawClientMarker(target->type,
+                        {target->lastTargetPos[0], target->lastTargetPos[1], target->lastTargetPos[2]},
+                        target->text);
+                }
+                // A file replay is read-only; present recorded targets without
+                // adding interactive tasks to the viewer's command list.
+                if (game.isDemoPlaying() && !game.isLiveClient()) {
+                    if (const auto* parser = game.getDemoParser()) {
+                        for (const auto& marker : parser->commandHud().markers) {
+                            if (!marker.visibleAt(game.getDemoTime())) continue;
+                            drawClientMarker(marker.assigned ? ClientTargetObject::AssignedTask :
+                                ClientTargetObject::PotentialTask,
+                                {marker.position.x, marker.position.y, marker.position.z},
+                                stripTextColorBytes(marker.text));
+                        }
+                    }
                 }
             }
         } else {
@@ -6353,12 +6822,7 @@ void GuiRenderer::update(float dt) {
                 ctl->soundHoverItem = ctl->hoveredItem;
             }
             if (ctl->className == "GuiPopUpMenuCtrl" && ctl->menuOpen && !ctl->menuItems.empty()) {
-                float popX = ax;
-                float popY = ay + ctl->extentY;
-                float popW = ctl->extentX, lineH = 20;
-                if (mx >= popX && mx < popX + popW && my >= popY && my < popY + lineH * (float)ctl->menuItems.size()) {
-                    ctl->hoveredItem = (int)((my - popY) / lineH);
-                }
+                ctl->hoveredItem = popupDropdownGeometry(ctl,ax,ay).rowAt(mx,my);
             }
             if (ctl->className == "GuiPopUpMenuCtrl" && ctl->menuOpen) {
                 if (ctl->hoveredItem >= 0 && ctl->hoveredItem != ctl->soundHoverItem) playProfileSound(ctl, "soundButtonOver");
@@ -6488,6 +6952,9 @@ void GuiRenderer::updateFades(float dt) {
 
 GuiControl* GuiRenderer::hitTest(GuiControl* ctl, int mx, int my) {
     if (!ctl || !ctl->visible || !ctl->active) return nullptr;
+    // Like the retail pointInControl override, this display-only group
+    // (including its children) must let the pointer through to the map.
+    if (ctl->className == "GuiNoMouseCtrl") return nullptr;
     // Tab pages and tab frames are not click targets, but their children are.
     if (ctl->className == "GuiTabPageCtrl" || ctl->className == "ShellTabFrame") {
         const auto [x, y] = guiControlAbsolutePosition(ctl, canvas);
@@ -6500,6 +6967,16 @@ GuiControl* GuiRenderer::hitTest(GuiControl* ctl, int mx, int my) {
         return nullptr;
     }
     const auto [x, y] = guiControlAbsolutePosition(ctl, canvas);
+    if (isCommanderTool(ctl)) {
+        // Each 44px sprite overlaps its neighbor's glow, but stock only
+        // accepts clicks in the 31px face. The glow must not steal clicks.
+        const auto region = GuiShared::field(*ctl, "mouseRegion");
+        float rx, ry, rw, rh;
+        if (std::sscanf(region.c_str(), "%f %f %f %f", &rx, &ry, &rw, &rh) == 4 &&
+            rw > 0 && rh > 0 && (mx < x + rx || mx >= x + rx + rw ||
+                                 my < y + ry || my >= y + ry + rh))
+            return nullptr;
+    }
     float extX = ctl->extentX;
     float extY = ctl->extentY;
     if (ctl->className == "GuiListBoxCtrl" || ctl->className == "GuiTextListCtrl") {
@@ -6537,6 +7014,11 @@ GuiControl* GuiRenderer::hitTestTop(int mx, int my) {
     for (auto it = dialogStack.rbegin(); it != dialogStack.rend(); ++it) {
         GuiControl* h = hitTest(*it, mx, my);
         if (!h) continue;
+        // This full-screen overlay is visually transparent outside the
+        // chat controls. Its root can still carry a modal script flag;
+        // on the circuit it must not intercept the map or scrollbar.
+        if (h == *it && h->name == "MainChatHud" &&
+            isDialogActive("CommanderMapGui")) continue;
         if (h == *it && !modalRoot(*it)) continue;
         return h;
     }
@@ -6571,11 +7053,7 @@ GuiControl* GuiRenderer::popupMenuAt(int mx, int my) {
         if (c->className == "GuiPopUpMenuCtrl" && c->menuOpen && !c->menuItems.empty()) {
             float ax = c->posX, ay = c->posY;
             for (auto* p = c->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
-            float popX = ax;
-            float popY = ay + c->extentY;
-            float popW = c->extentX, lineH = 20;
-            if (mx >= popX && mx < popX + popW && my >= popY && my < popY + lineH * (float)c->menuItems.size())
-                return c;
+            if (c->visible && popupDropdownGeometry(c,ax,ay).rowAt(mx,my) >= 0) return c;
         }
         for (auto* ch : c->children) { auto* r = findPopup(ch); if (r) return r; }
         return nullptr;
@@ -6617,7 +7095,12 @@ static std::string scrollBarHit(GuiControl* ctl, float ax, float ay, int mx, int
         // bottom rows belongs to the content (a list row), not to a scroll arrow.
         if (mx >= btnX && mx < btnX + (btnS > thickness ? btnS : thickness)) {
             if (my >= y + g && my < y + g + (btnS - 2.0f * g)) return "vup";
-            if (my >= y + downArrowY - (btnS - 2.0f * g) && my < y + downArrowY) return "vdown";
+            if (ctl->name == "CommanderTreeContainer") {
+                if (my >= y + downArrowY && my < y + downArrowY + (btnS - 2.0f * g))
+                    return "vdown";
+            } else if (my >= y + downArrowY - (btnS - 2.0f * g) && my < y + downArrowY) {
+                return "vdown";
+            }
             if (my >= y + thumbPos && my < y + thumbPos + thumbH) return "vthumb";
             if (my >= y + trackTop && my < y + downArrowY)
                 return my < y + thumbPos ? "vpageup" : "vpagedown";
@@ -6698,11 +7181,9 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
     GuiControl* popupHit = popupMenuAt(x, y);
     if (popupHit) {
         // Calculate which item was clicked
-        float ay = popupHit->posY;
-        for (auto* p = popupHit->parent; p && p != canvas; p = p->parent) ay += p->posY;
-        float popY = ay + popupHit->extentY;
-        float lineH = 20;
-        int idx = (int)((y - popY) / lineH);
+        float ax = popupHit->posX, ay = popupHit->posY;
+        for (auto* p = popupHit->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
+        const int idx = popupDropdownGeometry(popupHit,ax,ay).rowAt(x,y);
         if (idx >= 0 && idx < (int)popupHit->menuItems.size() && !popupHit->menuItems[idx].isSeparator) {
             playProfileSound(popupHit, "soundButtonDown");
             if (popupHit->replaceMenuTextOnSelect)
@@ -6715,6 +7196,13 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         }
         popupHit->menuOpen = false;
         popupHit->hoveredItem = -1;
+        return true;
+    }
+    if (GuiControl* context = findControl("CMContextPopup"); context && context->visible && context->menuOpen) {
+        // Stock reset removes the popup dialog, hotkey action map, and its
+        // temporary target. Merely hiding the generic drop-down leaks those.
+        if (auto* ts = Engine::instance().script().ts())
+            ts->callObjectMethod(context->name,"onCancel",{});
         return true;
     }
     // Open LAUNCH popup item click. The popup floats outside the button's
@@ -6743,20 +7231,20 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
     // Scrollbar clicks: any animated/fixed scrollbar (arrow buttons, track,
     // or thumb) on the topmost GuiScrollCtrl under the cursor.
     {
-        GuiControl* sc = nullptr;
-        for (auto it = dialogStack.rbegin(); it != dialogStack.rend(); ++it) {
-            if ((sc = hitTest(*it, x, y))) break;
-        }
-        if (!sc && canvas) sc = hitTest(canvas, x, y);
+        // The modeless chat HUD drawn above the Command Circuit must not
+        // catch clicks in its transparent dialog root.
+        GuiControl* sc = hitTestTop(x, y);
         while (sc) {
             if (sc->className == "GuiScrollCtrl") {
                 float ax = sc->posX, ay = sc->posY;
                 for (auto* p = sc->parent; p && p != canvas; p = p->parent) { ax += p->posX; ay += p->posY; }
                 std::string sb = scrollBarHit(sc, ax, ay, x, y);
-                if (sb == "vup") sc->scrollY += sc->extentY * 0.1f;
-                else if (sb == "vdown") sc->scrollY -= sc->extentY * 0.1f;
-                else if (sb == "vpageup") sc->scrollY = guiScrollAfterPage(sc->scrollY, sc->contentH, sc->extentY, 1);
-                else if (sb == "vpagedown") sc->scrollY = guiScrollAfterPage(sc->scrollY, sc->contentH, sc->extentY, -1);
+                const bool topAnchored = sc->name == "CommanderTreeContainer";
+                const float step = sc->extentY * (topAnchored ? 0.1f : -0.1f);
+                if (sb == "vup") sc->scrollY -= step;
+                else if (sb == "vdown") sc->scrollY += step;
+                else if (sb == "vpageup") sc->scrollY = guiScrollAfterPage(sc->scrollY, sc->contentH, sc->extentY, topAnchored ? -1 : 1);
+                else if (sb == "vpagedown") sc->scrollY = guiScrollAfterPage(sc->scrollY, sc->contentH, sc->extentY, topAnchored ? 1 : -1);
                 else if (sb == "hleft") sc->scrollX -= 8;
                 else if (sb == "hright") sc->scrollX += 8;
                 else if (sb == "hpageleft") sc->scrollX = guiScrollAfterPage(sc->scrollX, sc->contentW, sc->extentX, -1);
@@ -7216,6 +7704,11 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         if (ts->hasFunction(action))
             ts->callFunction(action, {VMValue(hit->name), VMValue(hit->checked ? 1 : 0)});
     }
+    if (hit->name == "CMDCenterButton" && isCommanderTool(hit)) {
+        if (auto* map = CommanderMap::find()) map->centerOnPlayer();
+        return true;
+    }
+    if (isCommanderTool(hit)) return true;
     auto saveChangedPreference = [&]() {
         if (!savePrefAfterAction) return;
         if (auto* ts = Engine::instance().script().ts())
@@ -8511,6 +9004,16 @@ void GuiRenderer::updateCursorState() {
 // the engine GUI classes: the captured control gets everything, otherwise
 // the control under the mouse (with enter/leave as it changes).
 bool GuiRenderer::dispatchBehaviorMouse(int x, int y, bool left, bool right, uint8_t modifier) {
+    // The stock command popup is modeless, but an open dropdown owns its
+    // pointer clicks, including the click outside that dismisses it. Do not
+    // offer these to the commander-map behavior underneath first.
+    if (isDialogActive("CMContextPopupDlg")) {
+        if (const auto* popup = findControl("CMContextPopup"); popup && popup->visible && popup->menuOpen) {
+            s_mouseLeftDown = left;
+            s_mouseRightDown = right;
+            return false;
+        }
+    }
     GuiEvent ev;
     ev.x = x;
     ev.y = y;
@@ -8579,10 +9082,61 @@ bool GuiRenderer::contentShowsWorld() const {
     if (dialogStack.empty()) return true;
     std::function<bool(const GuiControl*)> has = [&](const GuiControl* ctl) {
         if (!ctl || !ctl->visible) return false;
+        if (ctl->className == "GuiCommanderMap" || ctl->className == "GuiCommanderTV") return false;
         if (ctl->className == "GameTSCtrl" || EngineClasses::isA(ctl->className, "GuiTSCtrl")) return true;
         for (const auto* child : ctl->children)
             if (has(child)) return true;
         return false;
     };
     return has(dialogStack.front());
+}
+
+bool GuiRenderer::commanderTvAttached() {
+    if (dialogStack.empty() || dialogStack.front()->name != "CommanderMapGui") return false;
+    const GuiControl* tv = findControl("CommanderTV");
+    if (!tv || !tv->visible || tv->extentX <= 0 || tv->extentY <= 0) return false;
+    const ScriptObject* object = tv->scriptObject();
+    if (!object) return false;
+    const auto attached = object->fields.find("attached");
+    const auto target = object->fields.find("target");
+    return attached != object->fields.end() && attached->second.toBool() &&
+           target != object->fields.end() && target->second.toInt() >= 32 &&
+           target->second.toInt() < 512;
+}
+
+void GuiRenderer::captureCommanderTv(bool ready) {
+    commanderTvReady_ = false;
+    if (!ready) return;
+    auto* tv = findControl("CommanderTV");
+    if (!tv) return;
+    auto& renderer = Engine::instance().renderer();
+    renderer.flushSpriteBatch();
+    GLint viewport[4], activeUnit, oldTexture;
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    if (viewport[2] <= 0 || viewport[3] <= 0) return;
+    // Center-crop to the television's aspect ratio rather than stretching
+    // the frame. This also works with HiDPI drawables and window resize.
+    const float aspect = tv->extentX / tv->extentY;
+    const int width = std::clamp((int)(viewport[3] * aspect), 1, viewport[2]);
+    const int height = std::clamp((int)(viewport[2] / aspect), 1, viewport[3]);
+    const int x = viewport[0] + (viewport[2] - width) / 2;
+    const int y = viewport[1] + (viewport[3] - height) / 2;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &activeUnit);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &oldTexture);
+    if (!commanderTvFeed_.id) glGenTextures(1, &commanderTvFeed_.id);
+    glBindTexture(GL_TEXTURE_2D, commanderTvFeed_.id);
+    if (commanderTvFeed_.width != width || commanderTvFeed_.height != height) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        commanderTvFeed_.width = width;
+        commanderTvFeed_.height = height;
+    }
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, width, height);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)oldTexture);
+    glActiveTexture((GLenum)activeUnit);
+    commanderTvReady_ = true;
 }

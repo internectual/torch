@@ -1,4 +1,5 @@
 #include "core/gui_input.h"
+#include "game/observer_parity.h"
 #include "core/input_parity.h"
 #include "core/joystick_input.h"
 #include <limits>
@@ -13,7 +14,21 @@ int main() {
     const auto closeHoverSlice = GuiBitmapStatePolicy::horizontalSlice(105, 3, 1);
     assert(std::abs(closeHoverSlice.x - 36.0f) < 0.001f);
     assert(std::abs(closeHoverSlice.width - 33.0f) < 0.001f);
+    assert(GuiBitmapStatePolicy::commanderToolFrame(false, false) == 0);
+    assert(GuiBitmapStatePolicy::commanderToolFrame(true, true) == 1);
+    assert(GuiBitmapStatePolicy::commanderToolFrame(false, true) == 2);
+    assert(GuiBitmapStatePolicy::commanderToolFrame(true, false) == 3);
+    const auto commanderOn = GuiBitmapStatePolicy::horizontalSlice(184, 4, 3);
+    assert(commanderOn.x == 139 && commanderOn.width == 44);
 
+    const auto v = ObserverParity::turretDirection(2,0,1.570796327f);
+    assert(std::abs(v[0]) < .00001f && v[1] > .99f && std::abs(v[2]) < .00001f);
+    const auto reversed = ObserverParity::turretDirection(3,1.570796327f,1.570796327f);
+    assert(reversed[0] < -.99f && std::abs(reversed[1]) < .00001f);
+    const auto rightClick = guiContextPopupRect(620,460,120,20,4,640,480);
+    assert(rightClick.x == 520 && rightClick.y == 400);
+    assert(rightClick.rowAt(620,401) == 0 && rightClick.rowAt(620,463) == 3);
+    assert(rightClick.rowAt(640,463) == -1 && rightClick.rowAt(620,480) == -1);
     assert(nextGuiFocus(0, 3, false) == 1);
     assert(nextGuiFocus(0, 3, true) == 2);
     assert(nextGuiFocus(2, 3, false) == 0);
@@ -50,6 +65,16 @@ int main() {
     assert(wheelAxisValue(1) == 1.0f);
     assert(wheelAxisValue(-2) == -2.0f);
     assert(wheelAxisValue(1, true) == -1.0f);
+    assert(actionMapDeviceIndex("mouse") == 1);
+    assert(actionMapDeviceIndex("MOUSE0") == 1);
+    assert(actionMapDeviceIndex("joystick") == 2);
+    assert(actionMapDeviceIndex("joystick0") == 2);
+    assert(actionMapDeviceIndex("keyboard") == 0);
+    assert(actionMapDeviceIndex("joystick1") == -1);
+    assert(std::string_view(actionMapDeviceName(1)) == "mouse0");
+    assert(std::string_view(actionMapDeviceName(2)) == "joystick0");
+    assert(applyMouseAxisBinding(4.0f, true, 1.5f) == -6.0f);
+    assert(applyMouseAxisBinding(-3.0f, false, .5f) == -1.5f);
     assert(cycleIndexByWheel(4, 1, 63) == 5);
     assert(cycleIndexByWheel(0, -1, 63) == 62);
     assert(cycleIndexByWheel(62, 2, 63) == 1);

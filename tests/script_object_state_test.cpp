@@ -8,6 +8,10 @@ int main() {
     const auto popupClasses = EngineClasses::chain("ShellPopupMenu");
     assert(std::find(popupClasses.begin(), popupClasses.end(), "GuiPopUpMenuCtrl") != popupClasses.end());
     assert(std::find(popupClasses.begin(), popupClasses.end(), "GuiControl") != popupClasses.end());
+    // The Online shell loads these lazily after the startup GUI scan.
+    // The on-demand renderer creates only descendants of GuiControl.
+    assert(EngineClasses::isA("GuiCommanderMap", "GuiControl"));
+    assert(EngineClasses::isA("GuiCommanderTree", "GuiControl"));
 
     ScriptObjectState empty;
     assert(empty.position.x == 0.0f && empty.position.y == 0.0f && empty.position.z == 0.0f);

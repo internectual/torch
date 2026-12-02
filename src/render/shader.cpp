@@ -520,6 +520,15 @@ float torqueVolumeFog(float height, float dist) {
     return mix(fogVolumesAt(h0, dist), fogVolumesAt(h0 + uFogRowStep, dist), rowF - row0);
 }
 
+// Zero-weight terrain layers contribute exactly nothing. Use explicit
+// gradients so skipping a fetch for only some pixels in a quad does not
+// change the mip level of pixels which still sample it.
+vec4 terrainLayer(sampler2D layer, float weight, float tiling,
+                  vec2 uvDx, vec2 uvDy) {
+    if (weight <= 0.0) return vec4(0.0);
+    return textureGrad(layer, vUV * tiling, uvDx * tiling, uvDy * tiling) * weight;
+}
+
 void main() {
     vec4 base;
     if (uUseVertexColor) {
@@ -527,17 +536,16 @@ void main() {
     } else {
         vec2 splatUv = vUV + vec2(0.5 / 256.0);
         vec4 weights = texture(uSplatMap, splatUv);
-        vec4 c0 = texture(uDetail0, vUV * uDetailTiling0);
-        vec4 c1 = texture(uDetail1, vUV * uDetailTiling1);
-        vec4 c2 = texture(uDetail2, vUV * uDetailTiling2);
-        vec4 c3 = texture(uDetail3, vUV * uDetailTiling3);
-        base = c0 * weights.r + c1 * weights.g + c2 * weights.b + c3 * weights.a;
-        // Layers 4-5 via second splat map
-        vec4 c4 = texture(uDetail4, vUV * uDetailTiling4);
-        vec4 c5 = texture(uDetail5, vUV * uDetailTiling5);
+        vec2 uvDx = dFdx(vUV);
+        vec2 uvDy = dFdy(vUV);
+        base = terrainLayer(uDetail0, weights.r, uDetailTiling0, uvDx, uvDy)
+             + terrainLayer(uDetail1, weights.g, uDetailTiling1, uvDx, uvDy)
+             + terrainLayer(uDetail2, weights.b, uDetailTiling2, uvDx, uvDy)
+             + terrainLayer(uDetail3, weights.a, uDetailTiling3, uvDx, uvDy);
         if (uUseSplatMap2) {
             vec4 weights2 = texture(uSplatMap2, splatUv);
-            base = base + c4 * weights2.r + c5 * weights2.g;
+            base = base + terrainLayer(uDetail4, weights2.r, uDetailTiling4, uvDx, uvDy)
+                        + terrainLayer(uDetail5, weights2.g, uDetailTiling5, uvDx, uvDy);
         }
         // Clamp the blended result back into range
         base = clamp(base, 0.0, 1.0);

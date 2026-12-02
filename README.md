@@ -71,8 +71,8 @@ cpack --config build/CPackConfig.cmake -G TGZ -B build/packages
 ```
 
 Packages contain the `torch`, `torch_server`, and `torch_wonemu` executables,
-README, `LICENSE`, and default render-modifier rule files. Install the runtime dependencies separately; game data is
-not bundled. To create a Debian package, provide maintainer metadata and install
+README, `LICENSE`, the optional UPnP worker, and default render-modifier rule
+files. Install the runtime dependencies separately; game data is not bundled. To create a Debian package, provide maintainer metadata and install
 `dpkg-deb`. Replace the example maintainer address with a real contact:
 
 ```sh
@@ -100,6 +100,34 @@ cmake --build build-win --parallel
 The current SDL/OpenGL platform layer requests the X11 video backend. macOS
 build and runtime support have not been verified; the Linux instructions are
 the maintained build path.
+
+## Automatic UDP forwarding (Linux)
+
+To let Torch request a temporary UPnP IGD mapping when you host a multiplayer
+game, enable **Forward the hosted UDP port with UPnP** in the dev panel's
+**Server hosting** settings, or set this in `torch.cfg`:
+
+```ini
+hook.server.upnp = 1
+```
+
+This is off by default. It applies to both `torch_server` and in-game listen
+servers once they start accepting connections on a bound game port. Browsing,
+joining games, single-player, and the separate WON services do not request a
+mapping. Enable UPnP IGD on your router and install Python 3.9 or newer to use
+this feature. Torch ships the helper (maintained from t2launch's
+`runtime/upnp_igd.py`); `TORCH_UPNP_HELPER` optionally selects another copy.
+Torch accepts discovery replies and sends mapping requests only to the IPv4
+default gateway. It leaves existing mappings alone and requests removal of its
+own finite lease when you stop hosting, disable the option, change ports, or
+quit. If the router is unreachable during cleanup, the lease expires on its own.
+
+`hook_option("server.public_address")` returns the router-reported WAN IPv4
+while the lease is active, unless a manual address is configured via
+`hook.server.public_address` (or the existing `wonPublicAddress` /
+`TORCH_WON_PUBLIC_ADDRESS` when WON is enabled). This address does not override
+what the server browser's master observes. A mapping exposes your game port to the Internet
+but cannot bypass CGNAT, an upstream NAT or firewall, or a local firewall.
 
 ## Render modifiers
 
@@ -149,6 +177,24 @@ Compute shader passes (`ComputeShader`, `DispatchSizeX/Y/Z`, `storage` textures,
 
 Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API). Depth is re-encoded for ReShade's linearisation, which
 assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
+
+## Spectator tools and performance options
+
+These are client-local. They change only what your own Torch draws or where
+your own camera sits, so they never affect the network protocol, the
+simulation, datablocks or other players, and retail 25034 and 24834 peers see
+no difference.
+
+| Command or option | Purpose |
+|-------------------|---------|
+| `camtour`, `quickcam`, `setFreeCamera` limits | All three refuse to run while connected to a game, spectating included. |
+| `camtour [flags\|generators\|stations\|turrets ...]` | Fly the free camera in a slow orbit around mission objectives, grouped by kind and ordered to avoid zig-zagging. Ends with `camtour_stop` or F1. Uses the loaded mission, or in demo playback the objectives the recording has in scope when the command runs. |
+| `quickcam_save <0-9>`, `quickcam <0-9>` | Save and recall camera positions. |
+| `quickcam_show <0-9>`, `quickcam x y z tx ty tz` | Print a saved camera as text, or jump to a position pasted from chat. |
+| `hook.render.object_cull = 1` | Experimental: skip static shapes outside the view frustum. Off by default; interiors, labelled, spinning, pickup, force-field and translucent objects are never skipped. |
+
+`config/reshade-presets/Torch-Modern.ini` is a ready-made post-processing
+preset (SMAA plus mild contrast-adaptive sharpening); see its header for setup.
 
 ## Game data and configuration
 
@@ -257,6 +303,24 @@ Run `./build/torch -help` for the full option list. Frequently used options:
 
 The client writes `TORCH-RUN-START` to stderr when its main loop begins.
 
+
+### Offscreen rendering tests on Linux
+
+To render a replay without opening a window, use SDL's offscreen EGL driver.
+Put the replay under `base/recordings` in the isolated output directory first:
+
+```sh
+SDL_VIDEODRIVER=offscreen EGL_PLATFORM=surfaceless TORCH_TMPDIR=/path/to/test-output \
+  ./build/torch -won off -nologin -data /path/to/tribes2 \
+  -output /path/to/test-output -width 960 -height 540 \
+  -demo recordings/example.rec -frametiming -quit-after-frames 2500
+```
+
+The renderer line in the log identifies the hardware or software driver that
+actually ran. Compare the same replay timestamps in `frametimes.csv`, rather
+than startup or menu frames. A no-window run is not a desktop presentation
+benchmark.
+
 ### Dedicated server
 
 ```sh
@@ -286,6 +350,22 @@ example:
 ./build/torch_wonemu --stop
 ```
 
+### Remembered password
+
+The login dialog's REMEMBER PASSWORD box works: after a successful login with it ticked, Torch stores the
+password for that account, and the next launch fills in the account name and password. Nothing goes on the
+command line, and nothing is written into game scripts, `ClientPrefs.cs` or logs.
+
+- **Where it is kept:** the desktop keyring (Secret Service, through `secret-tool` from libsecret) when a
+  session bus and `secret-tool` are available. Otherwise `~/.torch/credentials`, mode `0600`. That file is
+  **not encrypted**: its only protection is the file mode, so anyone who can read your home directory or
+  backups can read it. If you keep that file and want a keyring, install `secret-tool`; the next save moves
+  the password there and removes the file entry.
+- **Unticking the box** and logging in successfully forgets the saved password. A failed login leaves it alone.
+- **Environment:** `TORCH_CREDENTIALS_DIR` moves the fallback file; `TORCH_CREDENTIAL_KEYRING=0` never uses the
+  keyring. Account names are not case-sensitive.
+- **Console:** `WONSavedPassword(name)` and `WONForgetSavedPassword(name)`.
+
 Run `./build/torch_wonemu --help` for service, backend, and account options.
 
 ### Useful console commands
@@ -300,15 +380,70 @@ Run `./build/torch_wonemu --help` for service, backend, and account options.
 | `testshape <path>` | Load a native DTS shape |
 | `quit` | Exit |
 
-Observer connections send the observer setup commands only; they do not send
-player movement or arbitrary remote commands. Demo playback is local and does
-not require a relay or WebSocket service.
+Observer connections send only recognized setup, scoreboard and replay
+navigation requests. On a Shazbot replay, use the chat commands `!players`,
+`!follow <ghost-id>` and `!free` to select a recorded player or return to the
+free camera. Torch uses the server's orbit target and checks terrain clearance,
+including when a followed player boards or leaves a vehicle. Scoped riders
+use the vehicle model's seat node and the recorded action pose when those
+updates are present. This is an external spectator camera, not the pilot's
+cockpit. Local demo playback does not require a relay or WebSocket service.
+
+The Recordings screen and `-demo` read both full retail formats (25034 and
+24834) directly. Keep the usual Tribes 2 assets installed and put the `.rec`
+in `base/recordings`. Torch chooses the playback format from the file header;
+you do not need `-t2-build 24834` or a 25034 recording of the same map.
+24834 uses the recording's original millisecond timing for playback and seeking.
+This is playback support, not 24834 network hosting or recording support.
+
+The experimental offline 25034 observer export finalizer is
+`tools/finish_observer_rec.py`. It takes the capture prototype's assembled
+opening snapshot and neutral-tick packet track, not a retail recording or a
+raw network capture. It acknowledges the input ticks that replay creates, and
+adds acknowledgement-only updates across silent stretches so stock playback
+does not stop when its move queue fills. The stock client still needs the
+recording's map and assets. This tool is not needed for a successful in-game capture.
+
+In a compatible live Torch session, the stock **F3** / **F4** bindings
+start and stop native 25034 recording once the mission is ready. Files go to
+the selected output profile's `base/recordings`. Watch-only sessions capture
+the observer camera. Active-player sessions record gameplay inputs and the
+server's world updates, including when playing on a local listen server.
+Recording requires a complete startup snapshot and is unavailable if
+rebuilding that snapshot would carry pre-record chat or voice into the file.
+A mission change needs a new snapshot. The playback client needs matching game
+assets, including any custom skybox or map assets active during capture. Turn
+off render/datablock overrides when hosting a recording meant for a stock
+installation. Live recording does not change local demo-playback shortcuts
+and does not write 24834 files. A 24834 target, or a custom recording tag,
+rejects `startRecord` rather than producing a mislabeled file or silently
+falling back to 25034. This does not restrict playback of either retail format.
+
+In either format, **F3** opens the recorded roster. Players can be followed
+while the recording supplies their position. A player without a current
+position remains in the list as **Out of scope**; recorded observers are
+listed separately. Scores appear when captured, including in recordings
+that start mid-match. Seeking restores the roster at the selected time.
+The Command Circuit uses the recorder’s team and target data. Its asset and
+teammate lists reflect the recording; map positions are limited to targets
+the recorder received. The viewer does not reconstruct unrecorded enemy
+contacts or the opening enemy-visibility baseline.
 
 `-demo-mode` and recording playback are separate states: `isDemo()` reports the
 explicit Demo-mode client, while `isDemoPlaying()` is true only during `.rec`
 playback. Selecting another build with `-t2-build` updates the build identifier,
 demo tag, and DSO marker; it does not by itself add support for that build's
 network packet or script-bytecode formats.
+
+### Compiling TorqueScript
+
+Torch can load native scripts for both 25034 and 24834, including when the
+source is not installed. The console `compile("scripts/example.cs")` and
+command-line `-compile scripts/example.cs` use Node.js to emit native bytecode
+for the selected build. For example, add `-t2-build 24834` to produce a 24834 DSO
+under `<outputDir>/<mod>/scripts/`. Without an override, the target is 25034.
+Torch ignores its old, function-body-only `0x54534f02` cache files; they do not
+replace TorqueScript source or a native DSO.
 
 ## Controls
 
@@ -321,7 +456,8 @@ network packet or script-bytecode formats.
 | F1 | Toggle free camera |
 | F2 | Orbit camera in demo mode |
 | R | Cycle observer target |
-| F3 | Open observer target finder |
+| F3 | Open or close the target finder in local demo playback |
+| F4 | Toggle first-person camera in local demo playback |
 | P / `.` | Pause / advance one demo frame |
 | Tab | Scoreboard |
 | `~` | Console |
@@ -334,7 +470,9 @@ network packet or script-bytecode formats.
 | Esc | Pause or quit |
 
 In the observer target finder, type to search, use Up/Down to select, press
-Enter to follow a target, and press Esc or F3 to close it. In mapper mode, Shift
+Enter to follow a target, and press Esc (or F3 during local demo playback) to
+close it. The playback shortcuts do not override live gameplay bindings.
+In mapper mode, Shift
 speeds up the camera, Ctrl slows it down, and Space/Ctrl move vertically.
 Torch reads the first connected joystick; buttons, axes, and the first POV hat
 can be assigned through the stock control-binding screen.

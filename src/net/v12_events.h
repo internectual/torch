@@ -2,6 +2,8 @@
 
 #include "net/v12_bitstream.h"
 #include "net/v12_datablocks.h"
+#include "net/v12_ghosts.h"
+#include <optional>
 
 #include <cstdint>
 #include <array>
@@ -30,6 +32,7 @@ struct ServerEvent {
     bool guaranteed = false;
     uint8_t sequence = 0;
     uint8_t classId = 0;
+    size_t startBit = 0, endBit = 0;
     std::string message;
     bool hasGhostingMessage = false;
     uint32_t ghostSequence = 0;
@@ -47,6 +50,7 @@ struct ServerEvent {
     uint16_t ghostAlwaysIndex = 0;
     uint8_t ghostAlwaysClass = 0;
     bool ghostAlwaysHasData = false;
+    std::optional<PlayerGhostState> ghostAlwaysState;
     struct TargetInfo {
         uint16_t targetId = 0;
         bool hasName = false;
@@ -105,6 +109,12 @@ struct ServerEvent {
     std::array<uint32_t, 32> sensorColors{};
 };
 
+struct ObserverCameraOrbit {
+    std::optional<uint16_t> target;
+    V12Vec3 point{};
+    float minimum = 0, maximum = 0, current = 0;
+    bool observeThrough = false;
+};
 struct ServerGameState {
     uint32_t lastMoveAck = 0;
     float damageFlash = 0;
@@ -114,8 +124,13 @@ struct ServerGameState {
     bool controlPresent = false;
     bool controlDirty = false;
     uint16_t controlGhost = 0;
+    size_t controlStartBit = 0, controlEndBit = 0;
     V12Vec3 compressionPoint{};
     bool hasCompressionPoint = false;
+    bool hasCameraTransform = false;
+    float cameraPitch = 0.0f;
+    float cameraYaw = 0.0f;
+    std::optional<ObserverCameraOrbit> cameraOrbit; // set only by full OrbitObject/OrbitPoint Camera data
     bool hasCameraFov = false;
     uint8_t cameraFov = 0;
     // The VisibleToSensor toggles: a 32-target word index (4 bits) and the
@@ -152,6 +167,7 @@ bool readServerPacketEvents(V12BitStream& stream, NetStringTable& strings,
                             std::vector<ServerEvent>& events,
                             ServerGameState* state = nullptr,
                             V12Vec3* compressionPoint = nullptr,
-                            size_t* eventsEnd = nullptr);
+                            size_t* eventsEnd = nullptr,
+                            const GhostTracker* knownGhosts = nullptr);
 
 } // namespace V12

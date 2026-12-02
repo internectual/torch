@@ -160,6 +160,8 @@ struct DecodedDataBlock {
     float shapeDrag = 0.0f, shapeDensity = 1.0f, shapeMaxEnergy = 0.0f;
     float playerRunSurfaceAngle = 0.0f;
     float playerBoxSize[3] = {0.0f, 0.0f, 0.0f}; // Torque x, y, z
+    float playerHeatDecayPerSec = 1.0f / 4.0f;
+    float playerHeatIncreasePerSec = 1.0f / 3.0f;
     uint32_t playerJetEmitterRef = 0; // ParticleEmitterData at jetNozzle0/1
     std::vector<uint32_t> playerSounds; // PlayerData::Sounds AudioProfile refs
     float shapeMass = 1.0f;             // ShapeBaseData::mass
@@ -262,6 +264,14 @@ struct DecodedDataBlock {
     // debris (ShapeBase::blowUp).
     bool shapeRenderWhenDestroyed = true;
     bool shapeFirstPersonOnly = false; // ShapeBaseData::firstPersonOnly
+    // ShapeBaseData::hudImageName*/hudRender* per target render slot (bit n of
+    // a target's render mask draws slot n).
+    struct HudSlot {
+        bool present = false;
+        std::string friendlyImage, enemyImage;
+        bool center = false, modulated = false, always = false, distance = false, name = false;
+    };
+    HudSlot hudSlots[8];
     uint32_t shapeExplosionRef = 0, shapeUnderwaterExplosionRef = 0, shapeDebrisRef = 0;
     std::string cmdCategory;      // ShapeBaseData::cmdCategory
     std::string cmdMiniIconName;  // ShapeBaseData::cmdMiniIconName
@@ -276,6 +286,7 @@ struct DecodedDataBlock {
     // TurretData elevation limits (degrees); t2-mapper clamps and defaults
     // them to [0, 90] / [90, 180] and 45 / 135.
     bool hasTurretTheta = false;
+    int turretPrimaryAxis = 2;  // YAxis, RevYAxis, ZAxis, RevZAxis
     float turretThetaMin = 45.0f, turretThetaMax = 135.0f;
     uint32_t projectileDelayEmitterRef = 0;
     uint32_t projectileBubbleEmitterRef = 0;
@@ -361,10 +372,10 @@ struct DecodedDataBlock {
     bool hasParticle{}, hasEmitter{}, hasExplosion{}, hasShockwave{}, hasSplash{}, hasDecal{}, hasDebris{};
 };
 
-// Consume one Tribes 2 build-25034 SimDataBlock payload. classId may be
+// Consume one Tribes 2 SimDataBlock payload. classId uses the 25034 registry and may be
 // either the registry index or the wire class id (128 + registry index).
 // When supplied, decoded native asset references are returned in `decoded`.
 bool readDataBlockPayload(V12BitStream& stream, size_t classId,
-                          DecodedDataBlock* decoded = nullptr);
+                          DecodedDataBlock* decoded = nullptr, bool legacy24834 = false);
 
 } // namespace V12

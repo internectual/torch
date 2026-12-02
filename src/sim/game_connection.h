@@ -80,6 +80,7 @@ public:
     // sendRemoteCommand: tags among argv get their NetStringEvent first.
     void sendRemoteCommand(const std::vector<std::string>& argv);
     void setMissionCRC(uint32_t crc);
+    uint32_t missionCRC() const { return recordedMissionCRC; }
     // CRCChallengeResponseEvent: the client's answer to the server's CRCChallengeEvent.
     void sendCrcChallengeResponse(uint32_t crc, uint32_t sizes, uint32_t sequence);
     // GameConnection::play2D / play3D (Sim2DAudioEvent / Sim3DAudioEvent).
@@ -120,6 +121,9 @@ public:
 
     // NetConnection::checkPacketSend.
     void checkPacketSend(double now);
+    // NetObject::collapseDirtyList for this connection: the bits set on the
+    // objects since the last collapse join the ghosts' update masks.
+    void collectDirtyMasks();
     // processRawPacket from the client.
     void receivePacket(const uint8_t* data, size_t size);
     // NetConnection::setConnectSequence (clientSeq ^ serverSeq for a network
@@ -239,6 +243,7 @@ private:
     bool scoping = false;
     bool ghosting = false;
     uint32_t ghostingSequence = 0;
+    uint32_t recordedMissionCRC = 0;
 };
 
 // localConnect: the client half is handed to the game's client, which

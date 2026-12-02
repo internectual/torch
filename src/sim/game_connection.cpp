@@ -9,6 +9,7 @@
 #include "sim/net_string_table.h"
 #include "sim/net_object.h"
 #include "sim/datablock_pack.h"
+#include "sim/engine_crc.h"
 #include "sim/shape_base.h"
 #include "sim/containers.h"
 #include "sim/player.h"
@@ -283,6 +284,7 @@ void GameConnection::sendRemoteCommand(const std::vector<std::string>& argv) {
 }
 
 void GameConnection::setMissionCRC(uint32_t crc) {
+    recordedMissionCRC = crc;
     auto event = std::make_shared<NetEventOut>();
     event->classIndex = SetMissionCRC;
     event->pack = [crc](TorqueBitWriter& w) { w.writeU32(crc); };
@@ -363,7 +365,13 @@ void GameConnection::postDataBlock(const std::string& object, uint32_t index, ui
         w.writeInt((int32_t)index, 11);
         w.writeInt((int32_t)total, 12);
         if (!pack) return;
-        DataBlockPack::Context context(data, w, dataBlockIdOf);
+        DataBlockPack::Context context(data, w, dataBlockIdOf, [](const std::string& asset) {
+            if (asset.empty() || !Engine::instance().filesys) return uint32_t{0};
+            std::vector<uint8_t> bytes;
+            const auto path = "shapes/" + asset;
+            if (!Engine::instance().fs().readFile(path.c_str(), bytes)) return uint32_t{0};
+            return EngineCrc::calculate(bytes.data(), bytes.size());
+        });
         (*pack)(context);
     };
     event->notify = [this, index, sequence](bool delivered) {
@@ -503,8 +511,13 @@ void GameConnection::writeControlObject(TorqueBitWriter& w, uint32_t& noteKey) {
         w.writeFlag(false);
         w.writeFlag(false);
     }
-    w.writeFlag(false); // pinged
-    w.writeFlag(false); // jammed
+    // The control object's sensor state, as TargetManager::tickSensorState last set it.
+    uint32_t sensorFlags = 0;
+    if (control)
+        if (const ServerTargets::Target* target = ServerTargets::serverTarget(control->targetId))
+            sensorFlags = target->sensorFlags;
+    w.writeFlag((sensorFlags & ServerTargets::SensorPinged) != 0); // pinged
+    w.writeFlag((sensorFlags & ServerTargets::SensorJammed) != 0); // jammed
     if (!w.writeFlag(ghost != -1)) return;
     if (w.writeFlag(controlObjectModifyKey != ackedControlObjectModifyKey ||
                     controlStateSkipCount >= ControlStateSkipAmount)) {
@@ -1039,7 +1052,12 @@ void GameConnection::scopeScene() {
             if (!shape || !shape->scopeWhenSensorVisible || shape->hidden || shape->targetId == -1 ||
                 !shape->ghostable || shape->netClassId() < 0)
                 continue;
-            if (ServerTargets::isTargetVisible(shape->targetId, group)) visible.push_back(engine.objectKey(object));
+            // A flag carrier's target has render bit 0x2 (playerGotFlagTarget):
+            // its marker is always visible, so the carrier is always in scope.
+            const ServerTargets::Target* target = ServerTargets::serverTarget(shape->targetId);
+            const bool flagMarked = target && (target->renderFlags & 0x2);
+            if (flagMarked || ServerTargets::isTargetVisible(shape->targetId, group))
+                visible.push_back(engine.objectKey(object));
         }
         for (const auto& key : visible) objectInScope(key);
     }
@@ -1052,23 +1070,30 @@ void GameConnection::scopeScene() {
         }
 }
 
-void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs) {
-    if (!w.writeFlag(ghosting)) return;
-    for (auto& ghost : ghosts)
-        if (ghost.index >= 0) ++ghost.updateSkipCount;
-    if (scoping) scopeScene();
-    // Dirty state set on the objects since the last packet.
-    int maxIndex = 0;
-    std::vector<GhostInfo*> updates;
+void GameConnection::collectDirtyMasks() {
     for (auto& ghost : ghosts) {
         if (ghost.index < 0) continue;
-        maxIndex = std::max(maxIndex, ghost.index);
         if (NetObject* net = netObjectFor(ghost.object)) {
             if (net->pendingMask && !(ghost.flags & GhostInfo::NotYetGhosted)) ghost.updateMask |= net->pendingMask;
         } else if (!(ghost.flags & (GhostInfo::KillGhost | GhostInfo::KillingGhost))) {
             ghost.flags |= GhostInfo::KillGhost; // the object is gone
             ghost.updateMask = 0xFFFFFFFFu;
         }
+    }
+}
+
+void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs) {
+    if (!w.writeFlag(ghosting)) return;
+    for (auto& ghost : ghosts)
+        if (ghost.index >= 0) ++ghost.updateSkipCount;
+    if (scoping) scopeScene();
+    // Dirty state set on the objects since the last collapse.
+    collectDirtyMasks();
+    int maxIndex = 0;
+    std::vector<GhostInfo*> updates;
+    for (auto& ghost : ghosts) {
+        if (ghost.index < 0) continue;
+        maxIndex = std::max(maxIndex, ghost.index);
         if (!ghost.updateMask || (ghost.flags & (GhostInfo::KillingGhost | GhostInfo::Ghosting))) continue;
         updates.push_back(&ghost);
     }
@@ -1151,7 +1176,11 @@ void serverNetProcess(double now) {
     const int count = group->internals["__childCount"].toInt();
     for (int i = 0; i < count; ++i) {
         const std::string key = group->internals["__child" + std::to_string(i)].toString();
-        if (auto* connection = EngineObjects::get<GameConnection>(key)) connection->checkPacketSend(now);
+        if (auto* connection = EngineObjects::get<GameConnection>(key)) {
+            connection->checkPacketSend(now);
+            // A tick without a packet must not drop the bits set on it.
+            connection->collectDirtyMasks();
+        }
     }
     // NetObject::collapseDirtyList: every connection has taken the dirty bits.
     for (auto& [name, object] : ScriptEngine::instance().objects)

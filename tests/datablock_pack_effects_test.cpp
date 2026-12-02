@@ -392,6 +392,14 @@ void decal() {
     });
     CHECK(near(r.decoded.decal.sizeX, 0.125f) && near(r.decoded.decal.sizeY, 0.25f));
     CHECK(r.decoded.decal.texture == "special/footprints/L_male");
+    // SimDataBlockEvent passes relative class 9 rather than demo class
+    // 137. A wrong end here discards the bundled reliable events too.
+    const auto wire = packRoundTrip("DecalData", {
+        {"sizeX", "0.125"}, {"sizeY", "0.25"}, {"textureName", "special/footprints/L_male"},
+    }, {}, true);
+    CHECK(wire.exact() && wire.decoded.hasDecal);
+    CHECK(near(wire.decoded.decal.sizeX, 0.125f) && near(wire.decoded.decal.sizeY, 0.25f));
+    CHECK(wire.decoded.decal.texture == r.decoded.decal.texture);
 }
 
 void weather() {

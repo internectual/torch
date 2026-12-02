@@ -477,8 +477,7 @@ std::vector<uint8_t> ProtocolState::buildClientPacket(const ClientPacketOptions&
 std::vector<uint8_t> ProtocolState::buildServerPacket(ServerPacketOptions& options) {
     V12BitWriter writer;
     writePacketHeader(writer, PacketType::Data);
-    writer.writeUnsigned(0, 2); // server rate field width: four 7-bit floats
-    for (int i = 0; i < 4; ++i) writer.writeUnsigned(0, 7);
+    writeRateInfo(writer, {});
     writer.writeUnsigned(options.lastMoveAck, 32);
     writer.writeFlag(false); // damage/whiteout
     writer.writeFlag(false); // self lock state
@@ -599,8 +598,19 @@ ClientEvent makeVoiceStreamEvent(uint8_t sequence, uint8_t codec, uint8_t stream
 
 std::vector<ClientEvent> buildRemoteCommandEvents(NetStringTable& strings,
                                                    const std::string& command,
-                                                   const std::vector<std::string>& args) {
+                                                   const std::vector<std::string>& args,
+                                                   bool tagFirstArgument) {
     std::vector<ClientEvent> events;
+    // A tag argument belongs to the outgoing connection table just like
+    // the command name. Resolve it here, not with a script-local numeric ID.
+    const bool tagArgument = tagFirstArgument && !args.empty();
+    uint16_t argumentId = 0;
+    if (tagArgument) {
+        const auto [tagId, newTag] = strings.getOrAdd(args.front());
+        if (tagId == 0) return events;
+        argumentId = tagId;
+        if (newTag) events.push_back(makeNetStringEvent(tagId, args.front()));
+    }
     const auto [id, isNew] = strings.getOrAdd(command);
     if (id == 0) return events;
     if (isNew) events.push_back(makeNetStringEvent(id, command));
@@ -608,12 +618,18 @@ std::vector<ClientEvent> buildRemoteCommandEvents(NetStringTable& strings,
     values.push_back(command);
     values.insert(values.end(), args.begin(), args.end());
     if (values.size() > 20) values.resize(20);
-    events.push_back({0, 9, [id, values](V12BitWriter& writer) {
+    events.push_back({0, 9, [id, values, argumentId](V12BitWriter& writer) {
         writer.writeUnsigned((uint32_t)values.size(), 5);
         writer.writeUnsigned(2, 2); // tagged string
         writer.writeUnsigned(id, 10);
-        for (size_t i = 1; i < values.size(); ++i)
-            writePackedNetString(writer, values[i]);
+        for (size_t i = 1; i < values.size(); ++i) {
+            if (i == 1 && argumentId) {
+                writer.writeUnsigned(2, 2);
+                writer.writeUnsigned(argumentId, 10);
+            } else {
+                writePackedNetString(writer, values[i]);
+            }
+        }
     }});
     return events;
 }

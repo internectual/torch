@@ -24,6 +24,7 @@
 #include "render/renderer.h"
 #include "render/dif_loader.h"
 #include "game/hud.h"
+#include "game/camera_tour.h"
 #include "game/mission_discovery.h"
 #include "render/environment_commands.h"
 #include "fs/path_policy.h"
@@ -157,6 +158,122 @@ static char s_lockPath[256];
 // Object Tree state (file-scope for click handling access)
 static std::string g_configPath = "torch.cfg";
 
+// ---- Spectator tools (client-local) -----------------------------------------
+// Camera tours of mission objectives and numbered quick cams. They only move
+// the free camera, so they never touch the network, simulation or datablocks.
+namespace {
+CameraTour::Tour g_cameraTour;
+CameraTour::QuickCams g_quickCams;
+size_t g_loggedStop = (size_t)-1;  // last tour stop named in the console
+
+Point3F yUpToTorque(const Point3F& p) { return {p.x, -p.z, p.y}; }
+
+// The free camera is in Torque space during demo playback (World::render
+// converts it) and in Y-up world space otherwise.
+void setFreeCamTorque(Game& game, const CameraTour::Pose& pose) {
+    const bool demo = game.isDemoPlaying();
+    game.setFreeCamPos(demo ? pose.position : Math::torquePointToYUp(pose.position));
+    game.setFreeCamTarget(demo ? pose.target : Math::torquePointToYUp(pose.target));
+}
+
+// Interiors and terrain between two Torque-space points.
+float tourSight(const Point3F& from, const Point3F& to) {
+    auto& game = Engine::instance().game();
+    if (!game.hasWorld()) return 1.0f;
+    ProjectilePhysics::RayHit hit;
+    return game.world().castStaticRay(Math::torquePointToYUp(from), Math::torquePointToYUp(to), hit)
+        ? (float)hit.t : 1.0f;
+}
+
+// Moving the camera away from your own character is an advantage in a match, so
+// the camera commands work only in mission preview, local inspection and
+// recording playback, never while connected to a game.
+bool cameraCommandsAllowed(const Game& game) {
+    return LiveMovePolicy::shouldAllowCameraCommand(
+        game.isLiveClient(), game.isMapperMode(), game.isConnected());
+}
+
+bool refuseCameraCommand(const Game& game, const char* name) {
+    if (cameraCommandsAllowed(game)) return false;
+    Console::instance().printf(LogLevel::Warn, "%s: not available while connected to a game", name);
+    return true;
+}
+
+// Called once per frame before Game::update. Ends the tour as soon as the user
+// leaves free-camera mode (F1) so it never fights their input.
+// As World::addObject measures mission objects: the farthest mesh vertex.
+float meshRadius(const DTSShape& shape) {
+    float squared = 0.0f;
+    for (const auto& mesh : shape.meshes)
+        for (const auto& v : mesh.vertices)
+            squared = std::max(squared, v.pos.x * v.pos.x + v.pos.y * v.pos.y + v.pos.z * v.pos.z);
+    return std::sqrt(squared);
+}
+
+// The model a demo ghost is drawn with: its datablock's, else its own.
+std::string ghostShapeName(const DemoParser& demo, const GhostEntry& ghost) {
+    if (ghost.hasDatablock) {
+        const auto& blocks = demo.getInitialBlock().dataBlocks;
+        const auto block = blocks.find((uint32_t)ghost.datablockId);
+        if (block != blocks.end() && !block->second.decoded.shapeFile.empty())
+            return block->second.decoded.shapeFile;
+    }
+    return ghost.shapePath;
+}
+
+// Objectives the recording currently has in scope. Mission objects do not
+// include them during playback.
+std::vector<CameraTour::Subject> demoTourSubjects(const DemoParser& demo) {
+    std::vector<CameraTour::Subject> subjects;
+    const auto& tracker = demo.getGhostTracker();
+    for (const int index : tracker.getAllIndices()) {
+        const GhostEntry* ghost = tracker.getGhost(index);
+        if (!ghost || !ghost->hasPosition) continue;
+        const std::string shape = ghostShapeName(demo, *ghost);
+        const CameraTour::Kind kind = ghost->isFlag ? CameraTour::Kind::Flag
+                                                    : CameraTour::classify(ghost->className, shape);
+        if (kind == CameraTour::Kind::Other) continue;
+        // Weapon packs and beacons can carry these words; only fixed classes count.
+        if (!ghost->isFlag && ghost->className != "StaticShape" && ghost->className != "Turret") continue;
+        CameraTour::Subject subject;
+        subject.kind = kind;
+        subject.pos = {ghost->position.x, ghost->position.y, ghost->position.z};
+        subject.radius = std::max(2.0f, ghost->shape && ghost->shape->loaded ? meshRadius(*ghost->shape) : 3.0f);
+        subject.name = shape;
+        subject.id = index;
+        subject.lifetime = ghost->lifetime;
+        subjects.push_back(subject);
+    }
+    return subjects;
+}
+
+void tickCameraTour(Game& game) {
+    if (!g_cameraTour.active()) return;
+    if (!game.isFreeCamActive() || !cameraCommandsAllowed(game)) { g_cameraTour.stop(); return; }
+    const float now = (float)Timer::now();
+    // Follow a demo objective that moves (a dropped flag) while it is shown.
+    if (auto* moving = g_cameraTour.mutableCurrent(now);
+        moving && moving->id >= 0 && game.isDemoPlaying() && game.getDemoParser()) {
+        const GhostEntry* ghost = game.getDemoParser()->getGhostTracker().getGhost(moving->id);
+        if (ghost && ghost->lifetime == moving->lifetime && ghost->hasPosition)
+            moving->pos = {ghost->position.x, ghost->position.y, ghost->position.z};
+    }
+    const auto pose = g_cameraTour.pose(now, tourSight);
+    if (!pose) return;
+    setFreeCamTorque(game, *pose);
+    // Name each stop once, so a bad view can be traced to its object.
+    const size_t index = g_cameraTour.stopIndex(now);
+    const auto* stop = g_cameraTour.current(now);
+    if (stop && index != g_loggedStop) {
+        g_loggedStop = index;
+        Console::instance().printf(LogLevel::Info,
+            "camtour: stop %zu %s at %.1f %.1f %.1f radius %.1f, camera %.1f m away",
+            index + 1, stop->name.c_str(), stop->pos.x, stop->pos.y, stop->pos.z,
+            stop->radius, std::sqrt(CameraTour::distSq(pose->position, pose->target)));
+    }
+}
+} // namespace
+
 static bool persistConfigValue(const std::string& configPath, const std::string& key,
                                const std::string& value) {
     std::ifstream in(configPath);
@@ -277,7 +394,8 @@ bool Engine::init(int argc, char* argv[]) {
             fprintf(stdout, "  F2                 Orbit camera (demo)\n");
             fprintf(stdout, "  1-3                Select authored camera (mapper)\n");
             fprintf(stdout, "  R / Right Click    Cycle spectate target (demo/observer)\n");
-            fprintf(stdout, "  F3                 Open observer target finder\n");
+            fprintf(stdout, "  F3                 Open recorded target finder (demo)\n");
+            fprintf(stdout, "  F4                 Toggle first-person camera (demo)\n");
             fprintf(stdout, "  P                  Pause demo\n");
             fprintf(stdout, "  .                  Step demo frame\n");
              fprintf(stdout, "  Tab                Scoreboard\n");
@@ -351,7 +469,7 @@ bool Engine::init(int argc, char* argv[]) {
 
     // Single-instance lock
     snprintf(s_lockPath, sizeof(s_lockPath), "%s/torch.lock", torchTempDir().c_str());
-    lockFd = open(s_lockPath, O_CREAT | O_RDWR, 0644);
+    lockFd = open(s_lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     if (lockFd < 0 || flock(lockFd, LOCK_EX | LOCK_NB) < 0) {
         if (lockFd >= 0) { close(lockFd); lockFd = -1; }
         Console::instance().printf(LogLevel::Error, "Another instance is already running");
@@ -1250,7 +1368,47 @@ bool Engine::init(int argc, char* argv[]) {
     g->init();
     // isDemoPlaying() is the active recording state, not a pending command-line
     // path. The latter must not survive a failed load or stopped playback.
-    scr->setDemoStateProvider([this]() { return g->isDemoPlaying(); });
+    scr->setDemoStateProvider([this]() { return g->isDemoPlaying() && !g->isLiveClient(); });
+    auto* recordScript = scr->ts();
+    recordScript->registerNative("isRecordingDemo", [this](const auto&) -> VMValue {
+        return VMValue(g->isNativeRecording());
+    });
+    recordScript->registerNative("startRecord", [this, outputDir](const auto& args) -> VMValue {
+        if (!V12::supportsNativeRecordingTarget()) {
+            Console::instance().printf(LogLevel::Warn,
+                "Live .rec writing requires a 25034 target (0x00330004); build %u/tag 0x%08X was requested. Playback still supports both formats.",
+                (unsigned)T2Version::build(), (unsigned)T2Version::demoTag());
+            return VMValue(false);
+        }
+        if (args.size() != 1 || !g->canStartNativeRecording()) {
+            Console::instance().printf(LogLevel::Warn,
+                "Recording needs a live world with a compatible startup snapshot.");
+            return VMValue(false);
+        }
+        const std::string logical = args[0].toString();
+        const auto relative = std::filesystem::path(logical);
+        std::string path;
+        if (relative.parent_path() != "recordings" || relative.extension() != ".rec" ||
+            !TorchPath::safeOutputPath(outputDir.c_str(), ("base/" + logical).c_str(), path))
+            return VMValue(false);
+        std::error_code error;
+        if (std::filesystem::exists(path, error) || error) return VMValue(false);
+        const bool started = g->startNativeRecording(path);
+        Console::instance().printf(started ? LogLevel::Info : LogLevel::Warn,
+            started ? "Recording: %s" : "Recording not available for this live snapshot: %s", logical.c_str());
+        return VMValue(started);
+    });
+    recordScript->registerNative("stopRecord", [this](const auto&) -> VMValue {
+        if (!g->isNativeRecording()) return VMValue(false);
+        const auto filename = g->stopNativeRecording();
+        if (filename.empty()) {
+            Console::instance().printf(LogLevel::Warn, "No completed recording was saved.");
+            return VMValue(false);
+        }
+        Console::instance().printf(LogLevel::Info, "Recording saved: %s", filename.c_str());
+        if (scr->ts()->hasFunction("demoRecordComplete")) scr->ts()->callFunction("demoRecordComplete", {});
+        return VMValue(true);
+    });
     scr->setDemoModeProvider([this]() {
         return isDemoBuildMode(demoMode, g->config().dedicated);
     });
@@ -1273,8 +1431,8 @@ bool Engine::init(int argc, char* argv[]) {
     scr->setControlObjectProvider([this]() {
         if (g->isDemoPlaying()) return g->getControlGhostIndex();
         if (auto* connection = g->activeConnection()) {
-            const auto snapshot = connection->observerSnapshot();
-            return snapshot.controlGhost ? (int)snapshot.controlGhost : -1;
+            const auto id = connection->observerControlGhost();
+            return id ? (int)id : -1;
         }
         return -1;
     });
@@ -1284,8 +1442,8 @@ bool Engine::init(int argc, char* argv[]) {
             return spectate >= 0 ? spectate : g->getControlGhostIndex();
         }
         if (auto* connection = g->activeConnection()) {
-            const auto snapshot = connection->observerSnapshot();
-            return snapshot.controlGhost ? (int)snapshot.controlGhost : -1;
+            const auto id = connection->observerControlGhost();
+            return id ? (int)id : -1;
         }
         return -1;
     });
@@ -1443,6 +1601,83 @@ bool Engine::init(int argc, char* argv[]) {
         }
         Console::instance().printf(LogLevel::Info, "postfx_check: %d of %d effects compile", total - failed, total);
     }, "postfx_check - compile every effect in the shaders folder and report failures");
+    con->addCommand("camtour", [](int32_t argc, const char* const* argv) {
+        auto& game = Engine::instance().game();
+        if (refuseCameraCommand(game, "camtour")) return;
+        if (!game.hasWorld()) { Console::instance().printf(LogLevel::Info, "camtour: no mission loaded"); return; }
+        std::string kinds;
+        for (int i = 1; i < argc; ++i) { kinds += argv[i]; kinds += ' '; }
+        std::vector<CameraTour::Subject> subjects;
+        const bool demo = game.isDemoPlaying() && game.getDemoParser();
+        if (demo) subjects = demoTourSubjects(*game.getDemoParser());
+        for (const auto& obj : game.world().objects()) {
+            if (demo || !obj.visible) continue;
+            const CameraTour::Kind kind = CameraTour::classify(obj.className, obj.shapeName);
+            if (kind == CameraTour::Kind::Other) continue;
+            CameraTour::Subject subject;
+            subject.kind = kind;
+            subject.pos = obj.pos;
+            subject.radius = std::max(2.0f, obj.boundsRadius);
+            subject.name = obj.shapeName;
+            subjects.push_back(subject);
+        }
+        auto stops = CameraTour::buildTour(std::move(subjects), CameraTour::parseKinds(kinds));
+        if (stops.empty()) {
+            Console::instance().printf(LogLevel::Info, "camtour: no flags, generators, stations or turrets in this mission");
+            return;
+        }
+        const size_t count = stops.size();
+        g_cameraTour.start(std::move(stops), (float)Timer::now());
+        g_loggedStop = (size_t)-1;
+        game.setFreeCamActive(true);
+        Console::instance().printf(LogLevel::Info, "camtour: %zu stops; press F1 or run camtour_stop to end", count);
+    }, "camtour [flags|generators|stations|turrets ...] - fly the free camera around mission objectives");
+    con->addCommand("camtour_stop", [](int32_t, const char* const*) {
+        g_cameraTour.stop();
+    }, "camtour_stop - end the camera tour");
+    con->addCommand("quickcam_save", [](int32_t argc, const char* const* argv) {
+        auto& game = Engine::instance().game();
+        const int slot = argc > 1 ? atoi(argv[1]) : -1;
+        const bool free = game.isFreeCamActive();
+        const auto& r = Engine::instance().renderer();
+        // The renderer's camera is always Y-up.
+        CameraTour::Pose pose{yUpToTorque(r.cameraPos), yUpToTorque(r.cameraTarget)};
+        if (free) {
+            const bool demo = game.isDemoPlaying();
+            pose = {demo ? game.getFreeCamPos() : yUpToTorque(game.getFreeCamPos()),
+                    demo ? game.getFreeCamTarget() : yUpToTorque(game.getFreeCamTarget())};
+        }
+        if (!g_quickCams.save(slot, pose)) {
+            Console::instance().printf(LogLevel::Warn, "usage: quickcam_save <0-9>");
+            return;
+        }
+        Console::instance().printf(LogLevel::Info, "quickcam %d saved: %s", slot,
+                                   CameraTour::QuickCams::format(pose).c_str());
+    }, "quickcam_save <0-9> - remember the current camera");
+    con->addCommand("quickcam", [](int32_t argc, const char* const* argv) {
+        auto& game = Engine::instance().game();
+        if (refuseCameraCommand(game, "quickcam")) return;
+        std::optional<CameraTour::Pose> pose;
+        if (argc == 2) pose = g_quickCams.get(atoi(argv[1]));
+        // "quickcam x y z tx ty tz" jumps to a pose copied from chat or a link.
+        if (argc == 7) {
+            std::string text;
+            for (int i = 1; i < argc; ++i) { text += argv[i]; text += ' '; }
+            pose = CameraTour::QuickCams::parse(text);
+        }
+        if (!pose) {
+            Console::instance().printf(LogLevel::Warn, "usage: quickcam <0-9> | quickcam x y z tx ty tz");
+            return;
+        }
+        g_cameraTour.stop();
+        game.setFreeCamActive(true);
+        setFreeCamTorque(game, *pose);
+    }, "quickcam <0-9> | quickcam x y z tx ty tz - jump the free camera to a saved or pasted position");
+    con->addCommand("quickcam_show", [](int32_t argc, const char* const* argv) {
+        const auto pose = g_quickCams.get(argc > 1 ? atoi(argv[1]) : -1);
+        if (!pose) { Console::instance().printf(LogLevel::Warn, "quickcam_show: empty slot"); return; }
+        Console::instance().printf(LogLevel::Info, "%s", CameraTour::QuickCams::format(*pose).c_str());
+    }, "quickcam_show <0-9> - print a saved camera as text you can share");
     con->addCommand("postfx_reload", [](int32_t, const char* const*) {
         PostFx::Runtime::instance().reload();
     }, "postfx_reload - recompile the loaded preset's effects");
@@ -1931,7 +2166,8 @@ bool Engine::init(int argc, char* argv[]) {
         const VMValue result = scr->ts()
             ? scr->ts()->callFunction("compile", {VMValue(compileFile)}) : VMValue(0);
         if (result.toInt() != 0)
-            Console::instance().printf(LogLevel::Info, "Compile: %s completed for Tribes2", compileFile.c_str());
+            Console::instance().printf(LogLevel::Info, "Compile: %s completed for build %u",
+                compileFile.c_str(), (unsigned)T2Version::build());
         else
             Console::instance().printf(LogLevel::Error, "Compile: %s failed", compileFile.c_str());
         quit();
@@ -1999,10 +2235,7 @@ bool Engine::init(int argc, char* argv[]) {
             }
             // Parse device
             std::string devStr = args[start].toString();
-            int device = -1;
-            if (devStr == "keyboard" || devStr == "0") device = 0;
-            else if (devStr == "mouse" || devStr == "1") device = 1;
-            else if (devStr == "joystick" || devStr == "2") device = 2;
+            const int device = actionMapDeviceIndex(devStr);
             if (device < 0) { Console::instance().printf(LogLevel::Debug, "TS: bind unknown device '%s'", devStr.c_str()); return VMValue(0); }
             std::string keyName = args[start + 1].toString();
             std::string command = args.back().toString();
@@ -2068,10 +2301,7 @@ bool Engine::init(int argc, char* argv[]) {
             }
             if (args.size() - start < 4) return VMValue(0);
             std::string devStr = args[start].toString();
-            int device = -1;
-            if (devStr == "keyboard" || devStr == "0") device = 0;
-            else if (devStr == "mouse" || devStr == "1") device = 1;
-            else if (devStr == "joystick" || devStr == "2") device = 2;
+            const int device = actionMapDeviceIndex(devStr);
             std::string keyName = args[start + 1].toString();
             std::string cmdOn = args[start + 2].toString();
             std::string cmdOff = args[start + 3].toString();
@@ -2095,10 +2325,7 @@ bool Engine::init(int argc, char* argv[]) {
             }
             if (args.size() - start < 2) return VMValue(0);
             std::string devStr = args[start].toString();
-            int device = -1;
-            if (devStr == "keyboard" || devStr == "0") device = 0;
-            else if (devStr == "mouse" || devStr == "1") device = 1;
-            else if (devStr == "joystick" || devStr == "2") device = 2;
+            const int device = actionMapDeviceIndex(devStr);
             std::string keyName = args[start + 1].toString();
             s_actionBinds.erase({objName, device, keyName});
             return VMValue(1);
@@ -3028,9 +3255,24 @@ void Engine::run() {
         }
         if (isPlaying) {
             if (!gui->isDialogActive("ConsoleDlg") && !g->isGamePaused()) {
-                static bool previousTargetFinderKey = false;
-                const bool targetFinderKey = plat->input().keysDown[SCANCODE_F3];
-                if (targetFinderKey && !previousTargetFinderKey) {
+                auto& keys = plat->input().keysDown;
+                const auto& pressedThisFrame = plat->input().keyPressQueue;
+                const auto wasPressed = [&](int scancode) {
+                    return std::find(pressedThisFrame.begin(), pressedThisFrame.end(), scancode) != pressedThisFrame.end();
+                };
+                const uint8_t activeModifiers =
+                    ((keys[SCANCODE_LSHIFT] || keys[SCANCODE_RSHIFT]) ? modifierShift : 0) |
+                    ((keys[SCANCODE_LCTRL] || keys[SCANCODE_RCTRL]) ? modifierCtrl : 0) |
+                    ((keys[SCANCODE_LALT] || keys[SCANCODE_RALT]) ? modifierAlt : 0);
+                const auto replayOwnsKey = [&](int scancode) {
+                    return g->hasReplayViewControls() && activeModifiers == 0 &&
+                           !gui->activeKeyCapture() &&
+                           (scancode == SCANCODE_F3 || scancode == SCANCODE_F4) &&
+                           !plat->input().consumedSc[scancode];
+                };
+                const bool replayF3 = replayOwnsKey(SCANCODE_F3);
+                const bool replayF4 = replayOwnsKey(SCANCODE_F4);
+                if (replayF3 && wasPressed(SCANCODE_F3)) {
                     g->toggleTargetFinder();
                     if (g->targetFinderOpen()) {
                         plat->setRelativeMouse(false);
@@ -3040,10 +3282,9 @@ void Engine::run() {
                         plat->showMouse(false);
                     }
                 }
-                previousTargetFinderKey = targetFinderKey;
+                if (replayF4 && wasPressed(SCANCODE_F4)) g->toggleReplayFirstPerson();
                 // Read input
                 Game::InputMove input;
-                auto& keys = plat->input().keysDown;
                 auto& mButtons = plat->input().mouseButtons;
                 auto* tsInput = scr ? scr->ts() : nullptr;
                 static std::map<std::tuple<std::string, int, std::string>, bool>
@@ -3057,6 +3298,8 @@ void Engine::run() {
                     // key press no specific binding of an already-active map took.
                     std::set<std::string> mapsActiveAtStart;
                     std::set<int> keysTakenByBindings;
+                    if (replayF3) keysTakenByBindings.insert(SCANCODE_F3);
+                    if (replayF4) keysTakenByBindings.insert(SCANCODE_F4);
                     for (const auto& [binding, action] : bindingsSnapshot) {
                         const std::string& mapName = std::get<0>(binding);
                         if (mapName == "GlobalActionMap") { mapsActiveAtStart.insert(mapName); continue; }
@@ -3088,10 +3331,8 @@ void Engine::run() {
                     }
                     // A tap shorter than a frame is down and up within one event poll;
                     // keyPressQueue still has it, so a binding sees the press.
-                    const auto& pressedThisFrame = plat->input().keyPressQueue;
                     auto keyIsDown = [&](int scancode) {
-                        return keys[scancode] ||
-                               std::find(pressedThisFrame.begin(), pressedThisFrame.end(), scancode) != pressedThisFrame.end();
+                        return keys[scancode] || wasPressed(scancode);
                     };
                     for (const auto& [binding, action] : bindingsSnapshot) {
                         const auto& [mapName, device, keyName] = binding;
@@ -3111,8 +3352,9 @@ void Engine::run() {
                         if (device == 1 && keyName == "zaxis") {
                             const int wheel = plat->input().mouseWheel;
                             if (wheel == 0) continue;
-                            const float value = wheelAxisValue(wheel > 0 ? 1 : -1,
-                                (action.flags & ActionBinding::Inverted) != 0);
+                            const float value = applyMouseAxisBinding(wheel > 0 ? 1.0f : -1.0f,
+                                (action.flags & ActionBinding::Inverted) != 0,
+                                (action.flags & ActionBinding::HasScale) ? action.scaleFactor : 1.0f);
                             const int steps = mouseWheelSteps(wheel);
                             for (int step = 0; step < steps; ++step) {
                                 if (!action.isCmd && tsInput->hasFunction(action.cmdOn))
@@ -3126,9 +3368,12 @@ void Engine::run() {
                         if (device == 1 && (keyName == "xaxis" || keyName == "yaxis")) {
                             if (!plat->isRelativeMouse() || (gui && gui->isCursorOn())) continue;
                             // The axis event value is the mouse delta.
-                            const float value = keyName == "xaxis"
+                            const float delta = keyName == "xaxis"
                                 ? (float)plat->input().mouseDeltaX
                                 : (float)plat->input().mouseDeltaY;
+                            const float value = applyMouseAxisBinding(delta,
+                                (action.flags & ActionBinding::Inverted) != 0,
+                                (action.flags & ActionBinding::HasScale) ? action.scaleFactor : 1.0f);
                             if (value != 0.0f && !action.isCmd && tsInput->hasFunction(action.cmdOn))
                                 tsInput->callFunction(action.cmdOn, {VMValue(value)});
                             continue;
@@ -3165,10 +3410,6 @@ void Engine::run() {
                             }
                         } else {
                             const uint8_t requiredModifiers = bindingModifierMask(keyName);
-                            const uint8_t activeModifiers =
-                                ((keys[SCANCODE_LSHIFT] || keys[SCANCODE_RSHIFT]) ? modifierShift : 0) |
-                                ((keys[SCANCODE_LCTRL] || keys[SCANCODE_RCTRL]) ? modifierCtrl : 0) |
-                                ((keys[SCANCODE_LALT] || keys[SCANCODE_RALT]) ? modifierAlt : 0);
                             if (device == 0) {
                                 std::string key = keyName;
                                 const auto space = key.rfind(' ');
@@ -3199,6 +3440,10 @@ void Engine::run() {
                         const bool previous = previousActionBindings[bindingId];
                         if (down == previous) continue;
                         previousActionBindings[bindingId] = down;
+                        // Keep the stock bindings installed; just give replay
+                        // view controls priority while a local .rec is active.
+                        if (device == 0 && ((replayF3 && inputIndex == SCANCODE_F3) ||
+                                            (replayF4 && inputIndex == SCANCODE_F4))) continue;
                         // A map nearer the top of the stack took this key.
                         if (device == 0 && inputIndex >= 0 && mapName != "GlobalActionMap") {
                             const std::string owner = actionMapKeyOwner(pushedMapKeys, inputIndex);
@@ -3235,6 +3480,29 @@ void Engine::run() {
                         // A command that left play (escape: stopDemoPlayback)
                         // ends this frame's game input.
                         if (g->state() == Game::MenuScreen) break;
+                    }
+                    // Some live boot paths don't load the stock moveMap.
+                    // Supply only the missing default, never replace a user binding.
+                    if ((g->canStartNativeRecording() || g->isNativeRecording()) &&
+                        !activeModifiers && !gui->activeKeyCapture()) {
+                        if (wasPressed(SCANCODE_F3) && !plat->input().consumedSc[SCANCODE_F3] &&
+                                !keysTakenByBindings.count(SCANCODE_F3) &&
+                                !g->isNativeRecording()) {
+                            char path[64];
+                            for (int i = 0; i < 1000; ++i) {
+                                snprintf(path, sizeof(path), "recordings/demo%03d.rec", i);
+                                if (filesys->fileExists(path)) continue;
+                                tsInput->callFunction("startRecord", {VMValue(path)});
+                                break;
+                            }
+                            keysTakenByBindings.insert(SCANCODE_F3);
+                        }
+                        if (wasPressed(SCANCODE_F4) && !plat->input().consumedSc[SCANCODE_F4] &&
+                                !keysTakenByBindings.count(SCANCODE_F4) &&
+                                g->isNativeRecording()) {
+                            tsInput->callFunction("stopRecord", {});
+                            keysTakenByBindings.insert(SCANCODE_F4);
+                        }
                     }
                     // "anykey": one cancel per frame with an untaken, non-modifier press.
                     if (g->state() != Game::MenuScreen) {
@@ -3301,7 +3569,7 @@ void Engine::run() {
                     input.altFire = boundActionDown("altfire") || (mouseForGame && mButtons[3]);
                 }
                 input.reload = boundKeyDown("reload");
-                const bool demoPlayback = g->isDemoPlaying();
+                const bool demoPlayback = g->isDemoPlaying() && !g->isLiveClient();
                 input.demoPause = demoPlayback && keys[SCANCODE_P] != 0;
                 input.demoStepFrame = demoPlayback && keys[SCANCODE_PERIOD] != 0;
                 input.demoShowEvents = demoPlayback && keys[SCANCODE_E] != 0;
@@ -3348,6 +3616,7 @@ void Engine::run() {
             {
                 static double lastTiming = 0;
                 double t0 = Timer::now();
+                tickCameraTour(*g);
                 g->update(dt);
                 double t1 = Timer::now();
                 g->render(dt);  // 3D render with own beginFrame/endFrame
@@ -3596,6 +3865,7 @@ void Engine::run() {
 }
 
 void Engine::shutdown() {
+    netInterfaceShutdown();
     won::WonRuntime::instance().shutdown();
     if (!plat && !filesys && !ren && !aud && !scr && !net && !g && !gui && !tim)
         return;

@@ -109,14 +109,10 @@ static bool readPrecipitationPayload(V12BitStream& stream) {
 }
 
 static bool readSunPayload(V12BitStream& stream) {
-    if (stream.readFlag()) {
-        stream.readPoint3F();
-        stream.readFloat(8);
-        stream.readFloat(8);
-        for (int i = 0; i < 3; ++i) stream.readUnsigned(8);
-        stream.readFlag();
-        stream.readFlag();
-    }
+    if (stream.readFlag()) // texture mask
+        for (int i = 0; i < 5; ++i) stream.readString();
+    if (stream.readFlag()) // light direction, RGBA colours and flare parameters
+        for (int i = 0; i < 19; ++i) stream.readF32();
     return !stream.failed();
 }
 
@@ -194,7 +190,8 @@ static bool readWaterBlockPayload(V12BitStream& stream) {
     stream.readString();
     for (int i = 0; i < 2; ++i) stream.readString();
     stream.readSigned(32);
-    for (int i = 0; i < 4; ++i) stream.readF32();
+    // Density, viscosity, wave magnitude, opacity, environment intensity.
+    for (int i = 0; i < 5; ++i) stream.readF32();
     stream.readU8();
     if (stream.readFlag()) stream.readUnsigned(11);
     return !stream.failed();
@@ -215,9 +212,10 @@ static bool readStationFXPayload(V12BitStream& stream, bool initial) {
     return !stream.failed();
 }
 
-static bool readFireballAtmospherePayload(V12BitStream& stream, bool initial) {
+static bool readFireballAtmospherePayload(V12BitStream& stream) {
     readGameBasePayload(stream);
-    if (initial && stream.readFlag()) {
+    // The sender writes the InitialUpdateMask flag even on later updates.
+    if (stream.readFlag()) {
         for (int i = 0; i < 9; ++i) stream.readF32();
     }
     return !stream.failed();
@@ -263,73 +261,52 @@ static bool readShapeBasePayload(V12BitStream& stream, bool initial,
             state->damageRevision = ++damageRevision;
         }
     }
-    if (stream.readFlag()) {
-        for (int i = 0; i < 4; ++i) {
-            if (stream.readFlag()) {
-                const int sequence = (int)stream.readUnsigned(5);
-                const int threadState = (int)stream.readUnsigned(2);
-                const float timescale = stream.readF32();
-                const float position = stream.readF32();
-                const bool atEnd = stream.readFlag();
-                if (state) {
-                    state->threads[i].sequence = sequence;
-                    state->threads[i].state = threadState;
-                    state->threads[i].timescale = timescale;
-                    state->threads[i].position = position;
-                    state->threads[i].forward = timescale >= 0.0f;
-                    state->threads[i].atEnd = atEnd;
-                    state->threads[i].valid = true;
-                }
-            }
-        }
-    }
+    // Retail sends SoundMask before ThreadMask.
     if (stream.readFlag()) {
         for (int i = 0; i < 4; ++i) {
             if (stream.readFlag()) {
                 const bool playing = stream.readFlag();
-                int profile = -1;
-                if (playing) profile = (int)stream.readUnsigned(11);
+                const int profile = playing ? (int)stream.readUnsigned(11) : -1;
                 if (state) state->soundThreads[i] = {profile, playing, true, nextSoundThreadRevision()};
             }
         }
     }
     if (stream.readFlag()) {
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 4; ++i) {
             if (stream.readFlag()) {
-                // An ImageMask entry replaces the slot; no datablock means unmounted.
-                if (state) state->mountedImages[i] = {};
-                if (stream.readFlag()) {
-                    const int datablock = (int)stream.readUnsigned(11);
-                    if (state) state->mountedImages[i].datablockId = datablock;
-                }
-                for (int tag = 0; tag < 2; ++tag) {
-                    if (stream.readFlag()) {
-                        if (stream.readFlag()) stream.readUnsigned(10);
-                        else stream.readHuffmanString();
-                    }
-                }
-                stream.readFlag(); // animate all shapes
-                stream.readFlag(); // wet
-                stream.readFlag(); // motion
-                stream.readFlag(); // ammo
-                const bool loaded = stream.readFlag();
-                stream.readFlag(); // target
-                stream.readFlag(); // trigger down
-                stream.readFlag(); // alt trigger down
-                for (int trigger = 0; trigger < 8; ++trigger) stream.readFlag();
-                stream.readUnsigned(3); // fire count
-                stream.readUnsigned(3); // alt fire count
-                stream.readUnsigned(3); // reload count
-                const bool firing = stream.readFlag();
-                stream.readFlag(); // alt firing
-                stream.readFlag(); // reloading
+                const int sequence = (int)stream.readUnsigned(5);
+                const int threadState = (int)stream.readUnsigned(2);
+                const bool forward = stream.readFlag();
+                const bool atEnd = stream.readFlag();
                 if (state) {
-                    state->mountedImages[i].loaded = loaded;
-                    state->mountedImages[i].firing = firing;
-                    state->mountedImages[i].valid = true;
+                    auto& thread = state->threads[i];
+                    thread.sequence = sequence;
+                    thread.state = threadState;
+                    thread.timescale = forward ? 1.0f : -1.0f;
+                    thread.position = atEnd && forward ? 1.0f : 0.0f;
+                    thread.forward = forward;
+                    thread.atEnd = atEnd;
+                    thread.valid = true;
                 }
-                if (initial) stream.readFlag();
             }
+        }
+    }
+    if (stream.readFlag()) {
+        for (int i = 0; i < 8; ++i) {
+            if (!stream.readFlag()) continue;
+            const int datablock = stream.readFlag() ? (int)stream.readUnsigned(11) : -1;
+            if (stream.readFlag()) { // one skin tag or literal string
+                if (stream.readFlag()) stream.readUnsigned(10);
+                else stream.readHuffmanString();
+            }
+            stream.readFlag(); // trigger
+            const bool loaded = stream.readFlag();
+            stream.readFlag(); // ammo
+            stream.readFlag(); // wet
+            stream.readFlag(); // target
+            const unsigned fireCount = stream.readUnsigned(3);
+            const bool forceFire = initial && stream.readFlag();
+            if (state) state->mountedImages[i] = {datablock, loaded, fireCount != 0 || forceFire, true};
         }
     }
     if (stream.readFlag()) {
@@ -340,10 +317,12 @@ static bool readShapeBasePayload(V12BitStream& stream, bool initial,
             } else {
                 stream.readFlag();
             }
-            stream.readFlag();
-            if (stream.readFlag()) {
+            stream.readFlag(); // controlled
+            if (stream.readFlag()) { // fading
                 stream.readFlag();
                 stream.readF32();
+            } else {
+                stream.readFlag(); // visible when not fading
             }
         }
         if (stream.readFlag()) {
@@ -370,9 +349,13 @@ static bool readShapeBasePayload(V12BitStream& stream, bool initial,
         }
     }
     if (stream.readFlag()) {
-        if (stream.readFlag()) {
-            stream.readUnsigned(10);
-            stream.readUnsigned(5);
+        const bool mounted = stream.readFlag();
+        const int parent = mounted ? (int)stream.readUnsigned(10) : -1;
+        const uint8_t node = mounted ? (uint8_t)stream.readUnsigned(5) : 0;
+        if (state) {
+            state->hasMount = true;
+            state->mountParent = parent;
+            state->mountNode = node;
         }
     }
     return !stream.failed();
@@ -401,12 +384,8 @@ static bool readVehiclePayload(V12BitStream& stream, const V12Vec3& compressionP
         state->hasVehicleState = true;
     }
     if (controlObject) return !stream.failed(); // controlled object shortcut
-    const float energy = stream.readFloat(9);
-    if (state) {
-        state->energy = energy * 100.0f;
-        state->hasEnergy = true;
-    }
     const float packedSteering = stream.readFloat(9);
+    stream.readFloat(9); // second steering axis, not energy
     if (state) {
         state->steeringYaw = decodeVehicleSteering(packedSteering);
         state->hasSteering = true;
@@ -430,14 +409,18 @@ static bool readVehiclePayload(V12BitStream& stream, const V12Vec3& compressionP
         }
         const V12Vec3 momentum = stream.readPoint3F();
         if (state) {
-            // Vehicle packs linear momentum; use the native fallback mass.
-            state->velocity = {momentum.x / 200.0f, momentum.y / 200.0f,
-                               momentum.z / 200.0f};
-            state->hasVelocity = true;
+            state->linearMomentum = momentum;
+            state->hasLinearMomentum = true;
         }
         stream.readPoint3F();
     }
-    if (stream.readFlag()) stream.readFloat(8);
+    if (stream.readFlag()) {
+        const float energy = stream.readFloat(8);
+        if (state) {
+            state->energy = energy * 100.0f;
+            state->hasEnergy = true;
+        }
+    }
     return !stream.failed();
 }
 
@@ -568,11 +551,20 @@ static bool readTurretPayload(V12BitStream& stream, bool initial,
 }
 
 static bool readWayPointPayload(V12BitStream& stream, bool initial,
-                                const V12Vec3& compressionPoint) {
-    if (!readMissionMarkerPayload(stream, initial, compressionPoint)) return false;
-    if (stream.readFlag()) stream.readString();
-    if (stream.readFlag()) stream.readSigned(32);
-    if (stream.readFlag()) stream.readFlag();
+                                const V12Vec3& compressionPoint, PlayerGhostState* state) {
+    if (!readMissionMarkerPayload(stream, initial, compressionPoint, state)) return false;
+    if (stream.readFlag()) {
+        auto name = stream.readString();
+        if (state) state->waypointName = std::move(name);
+    }
+    if (stream.readFlag()) {
+        const int32_t team = stream.readSigned(32);
+        if (state) state->waypointTeam = team;
+    }
+    if (stream.readFlag()) {
+        const bool hidden = stream.readFlag();
+        if (state) state->waypointHidden = hidden;
+    }
     return !stream.failed();
 }
 
@@ -1018,7 +1010,7 @@ bool readGhostPayload(V12BitStream& stream, uint16_t classId, bool initial,
     case 19: // LinearProjectile
     case 46: // TracerProjectile: same wire format as LinearProjectile
         return readLinearProjectilePayload(stream, initial, compressionPoint, playerState, impacts);
-    case 8: return readFireballAtmospherePayload(stream, initial);
+    case 8: return readFireballAtmospherePayload(stream);
     case 11: return readForceFieldBarePayload(stream);
     case 3: return readBombProjectilePayload(stream, playerState, impacts);
     case 6: return readELFProjectilePayload(stream);
@@ -1028,17 +1020,29 @@ bool readGhostPayload(V12BitStream& stream, uint16_t classId, bool initial,
         if (stream.readFlag()) for (int i = 0; i < 5; ++i) stream.readF32();
         return !stream.failed();
     }
-    case 10: // FlyingVehicle
+    case 10: { // FlyingVehicle
         if (!readShapeBasePayload(stream, initial, playerState) ||
             !readVehiclePayload(stream, compressionPoint, playerState)) return false;
         if (stream.readFlag()) return !stream.failed();
-        stream.readFlag(); stream.readUnsigned(3);
+        stream.readFlag(); // create height
+        const int direction = (int)stream.readUnsigned(3);
+        if (playerState) {
+            playerState->thrustDirection = direction;
+            playerState->hasThrustDirection = true;
+        }
         return !stream.failed();
+    }
     case 15: return readInteriorInstancePayload(stream, playerState);
-    case 14: // HoverVehicle
-        return readShapeBasePayload(stream, initial, playerState) &&
-               readVehiclePayload(stream, compressionPoint, playerState) &&
-               (stream.readUnsigned(3), !stream.failed());
+    case 14: { // HoverVehicle
+        if (!readShapeBasePayload(stream, initial, playerState) ||
+            !readVehiclePayload(stream, compressionPoint, playerState)) return false;
+        const int direction = (int)stream.readUnsigned(3);
+        if (playerState) {
+            playerState->thrustDirection = direction;
+            playerState->hasThrustDirection = true;
+        }
+        return !stream.failed();
+    }
     case 16: return readItemPayload(stream, initial, compressionPoint, playerState);
     case 20: // Marker
         stream.readPoint3F(); return !stream.failed();
@@ -1081,7 +1085,7 @@ bool readGhostPayload(V12BitStream& stream, uint16_t classId, bool initial,
     case 48: return readTurretPayload(stream, initial, compressionPoint, playerState);
     case 49: return readVehicleBlockerPayload(stream);
     case 50: return readWaterBlockPayload(stream);
-    case 51: return readWayPointPayload(stream, initial, compressionPoint);
+    case 51: return readWayPointPayload(stream, initial, compressionPoint, playerState);
     case 52: {
         return readWheeledVehiclePayload(stream, initial, compressionPoint, playerState);
     }
@@ -1108,6 +1112,8 @@ bool readPlayerGhostPayload(V12BitStream& stream, bool initial,
             state->actionFirstPerson = firstPerson;
             state->actionAnimPosition = std::clamp(position, 0.0f, 1.0f);
             state->hasActionAnim = true;
+            static uint32_t actionRevision = 0;
+            state->actionRevision = ++actionRevision;
         }
     }
     if (stream.readFlag()) {
@@ -1125,20 +1131,28 @@ bool readPlayerGhostPayload(V12BitStream& stream, bool initial,
             state->hasMovement = true;
         }
         if (stream.readFlag()) stream.readUnsigned(7);
-        stream.readFlag();
-        stream.readFlag();
+        const bool falling = stream.readFlag();
+        const bool jetting = stream.readFlag();
         if (state) {
             state->position = stream.readCompressedPoint(compressionPoint);
             state->hasPosition = true;
         } else stream.readCompressedPoint(compressionPoint);
+        V12Vec3 velocity{};
         if (stream.readFlag()) {
-            stream.readUnsigned(13);
-            stream.readNormalVector(10);
+            const float speed = stream.readUnsigned(13) / 32.0f;
+            const auto direction = stream.readNormalVector(10);
+            velocity = {speed * direction.x, speed * direction.y, speed * direction.z};
         }
         const float headPitch = stream.readSignedFloat(6);
         const float headYaw = stream.readSignedFloat(6);
         const float bodyYaw = stream.readFloat(7) * 6.28318530717958647692f;
         if (state) {
+            state->falling = falling;
+            state->jetting = jetting;
+            state->hasJetting = true;
+            state->velocity = velocity; // an omitted speed in a MoveMask means stopped
+            state->hasVelocity = true;
+            state->bodyYaw = bodyYaw;
             state->headPitch = headPitch;
             state->headYaw = headYaw;
             state->hasHeadAngles = true;
@@ -1173,6 +1187,27 @@ bool readItemGhostPayload(V12BitStream& stream, bool initial,
 PlayerGhostState mergePlayerGhostState(const PlayerGhostState& base,
                                        const PlayerGhostState& update) {
     PlayerGhostState merged = base;
+    if (update.waypointName) merged.waypointName = update.waypointName;
+    if (update.waypointTeam) merged.waypointTeam = update.waypointTeam;
+    if (update.waypointHidden) merged.waypointHidden = update.waypointHidden;
+    if (update.hasMount) {
+        merged.hasMount = true;
+        merged.mountParent = update.mountParent;
+        merged.mountNode = update.mountNode;
+    }
+    if (update.hasActionAnim) {
+        merged.hasActionAnim = true;
+        merged.actionRevision = update.actionRevision;
+        merged.actionAnim = update.actionAnim;
+        merged.actionHoldAtEnd = update.actionHoldAtEnd;
+        merged.actionAtEnd = update.actionAtEnd;
+        merged.actionFirstPerson = update.actionFirstPerson;
+        merged.actionAnimPosition = update.actionAnimPosition;
+    }
+    if (update.hasArmAction) {
+        merged.hasArmAction = true;
+        merged.armAction = update.armAction;
+    }
     if (update.hasDatablock) {
         merged.datablockId = update.datablockId;
         merged.hasDatablock = true;
@@ -1226,6 +1261,14 @@ PlayerGhostState mergePlayerGhostState(const PlayerGhostState& base,
         merged.hasBraking = true;
     }
     if (update.hasVehicleState) merged.hasVehicleState = true;
+    if (update.hasThrustDirection) {
+        merged.thrustDirection = update.thrustDirection;
+        merged.hasThrustDirection = true;
+    }
+    if (update.hasLinearMomentum) {
+        merged.linearMomentum = update.linearMomentum;
+        merged.hasLinearMomentum = true;
+    }
     if (update.hasPosition) {
         merged.position = update.position;
         merged.hasPosition = true;
@@ -1242,6 +1285,8 @@ PlayerGhostState mergePlayerGhostState(const PlayerGhostState& base,
     }
     if (update.hasMovement) {
         merged.moving = update.moving;
+        merged.falling = update.falling;
+        merged.bodyYaw = update.bodyYaw;
         merged.hasMovement = true;
     }
     if (update.hasVelocity) {

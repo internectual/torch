@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <algorithm>
 #include <map>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace V12 {
@@ -26,6 +28,10 @@ struct GhostEntry {
 };
 
 struct PlayerGhostState {
+    // WayPoint's three independent masks. Absent fields are not clears.
+    std::optional<std::string> waypointName;
+    std::optional<int32_t> waypointTeam;
+    std::optional<bool> waypointHidden;
     struct ThreadState {
         int sequence = -1;
         int state = 0;
@@ -78,6 +84,12 @@ struct PlayerGhostState {
     int actionAnim = -1;
     int armAction = -1;
     bool hasActionAnim = false;
+    uint32_t actionRevision = 0;
+    // Object mount, not a ShapeBaseImage slot. A negative parent with
+    // hasMount set is an explicit dismount; otherwise leave it unchanged.
+    bool hasMount = false;
+    int mountParent = -1;
+    uint8_t mountNode = 0;
     bool hasArmAction = false;
     bool actionHoldAtEnd = false;
     bool actionAtEnd = false;
@@ -97,13 +109,19 @@ struct PlayerGhostState {
     bool braking = false;
     bool hasBraking = false;
     bool hasVehicleState = false;
+    int thrustDirection = 0;
+    bool hasThrustDirection = false;
+    V12Vec3 linearMomentum{};
+    bool hasLinearMomentum = false;
     float headPitch = 0.0f;
     float headYaw = 0.0f;
     bool hasPosition = false;
     bool hasHeadAngles = false;
     bool hasRotation = false;
     bool moving = false;
-    bool hasMovement = false;
+    bool hasMovement = false; // Player MoveMask, including falling
+    bool falling = false;
+    float bodyYaw = 0.0f;
     V12Vec3 velocity{};
     bool hasVelocity = false;
     V12Vec3 beamStart{};

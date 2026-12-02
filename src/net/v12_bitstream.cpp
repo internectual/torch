@@ -200,9 +200,11 @@ V12Vec3 V12BitStream::readCompressedPoint(const V12Vec3& compressionPoint,
             compressionPoint.z + (float)readSignedMagnitude() * scale};
 }
 
-V12AffineTransform V12BitStream::readAffineTransform(const V12Vec3& compressionPoint) {
+V12AffineTransform V12BitStream::readAffineTransform(const V12Vec3&) {
+    // BitStream::writeAffineTransform writes three world-space F32 coordinates,
+    // not a compressed point. GhostAlways uses this even with a packet anchor.
     V12AffineTransform result;
-    result.position = readCompressedPoint(compressionPoint);
+    result.position = readPoint3F();
     result.x = readF32();
     result.y = readF32();
     result.z = readF32();
@@ -253,6 +255,7 @@ std::string V12BitStream::readHuffmanString(size_t maxLength) {
 
 std::string V12BitStream::readString(size_t maxLength) {
     if (!stringBufferEnabled) return readHuffmanString(maxLength);
+    const size_t start = position();
     if (readFlag()) {
         const uint32_t offset = readUnsigned(8);
         const std::string suffix = readHuffmanString(maxLength);
@@ -265,6 +268,7 @@ std::string V12BitStream::readString(size_t maxLength) {
     } else {
         stringBuffer = readHuffmanString(maxLength);
     }
+    if (stringTrace && !failed()) stringTrace->push_back({start, position(), stringBuffer});
     return stringBuffer;
 }
 

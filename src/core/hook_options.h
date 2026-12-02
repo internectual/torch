@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct HookOptionInfo {
@@ -27,13 +28,17 @@ public:
 
     static const std::vector<HookOptionInfo>& table() {
         static const std::vector<HookOptionInfo> t = {
+            {"server.upnp", "Server hosting", "Forward the hosted UDP port with UPnP", HookOptionInfo::Bool, "0", 0, 0},
+            {"server.public_address", "Server hosting", "Manual public IPv4 address", HookOptionInfo::Text, "", 0, 0},
             {"ui.hud_get_value", "Interface", "HUD bars report their value", HookOptionInfo::Bool, "1", 0, 0},
             {"ui.vertical_fill", "Interface", "HUD bars honour verticalFill", HookOptionInfo::Bool, "1", 0, 0},
             {"ui.bar_flip", "Interface", "HUD bars honour flipVertical and flipHorizontal", HookOptionInfo::Bool, "1", 0, 0},
             {"render.datablock_rules", "Render modifiers", "Datablock modifier rules", HookOptionInfo::Text, "config/render-modifiers.datablocks.cfg", 0, 0},
             {"render.object_rules", "Render modifiers", "Object modifier rules", HookOptionInfo::Text, "config/render-modifiers.objects.cfg", 0, 0},
-            {"render.sky_rotation_speed", "Render modifiers", "Sky rotation speed (radians/sec)", HookOptionInfo::Float,
+            {"render.sky_rotation", "Render modifiers", "Rotate the sky", HookOptionInfo::Bool, "1", 0, 0},
+            {"render.sky_rotation_speed", "Render modifiers", "Sky rotation speed (radians/sec, used when $pref::skyRotationSpeed is unset)", HookOptionInfo::Float,
              "0", -20.0f, 20.0f},
+            {"render.object_cull", "Rendering", "Skip off-screen static shapes (experimental performance option)", HookOptionInfo::Bool, "0", 0, 0},
             {"postfx.enabled", "Post-processing", "ReShade-compatible effects", HookOptionInfo::Bool, "1", 0, 0},
             {"postfx.preset", "Post-processing", "Preset (name or path)", HookOptionInfo::Text, "", 0, 0},
             {"postfx.shader_path", "Post-processing", "Shaders folder", HookOptionInfo::Text, "", 0, 0},
@@ -50,6 +55,12 @@ public:
     }
 
     bool known(const std::string& key) const { return find(key) != nullptr; }
+
+    // True once the option has been given a value (even one equal to its default).
+    bool isSet(const std::string& key) const {
+        const HookOptionInfo* info = find(key);
+        return info && set_[static_cast<size_t>(info - table().data())];
+    }
 
     std::string get(const std::string& key) const {
         const HookOptionInfo* info = find(key);
@@ -85,6 +96,14 @@ public:
         return true;
     }
 
+    // Keep the transient lease separate from saved hook options.
+    void setMappedWanAddress(std::string address) { mappedWanAddress_ = std::move(address); }
+    std::string serverPublicAddress(const std::string& legacyManualAddress) const {
+        if (const auto manual = get("server.public_address"); !manual.empty()) return manual;
+        if (!legacyManualAddress.empty()) return legacyManualAddress;
+        return getBool("server.upnp") ? mappedWanAddress_ : std::string();
+    }
+
     // Bumped on every change, so loaders (rule files) can notice an edit.
     unsigned revision() const { return revision_; }
 
@@ -98,4 +117,5 @@ private:
     std::vector<std::string> values_;
     std::vector<bool> set_;
     unsigned revision_ = 0;
+    std::string mappedWanAddress_;
 };

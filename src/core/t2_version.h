@@ -77,6 +77,17 @@ inline bool selectBuild(uint32_t build) {
     return false;
 }
 
+// The two v140 dialects use different opcodes, so use the build, not the
+// marker alone, to select the native compiler target.
+inline const char* dsoCompilerTarget() {
+    switch (build()) {
+        case 25034: return "Tribes2";
+        case 24834: return "Tribes2V24834";
+        case 24837: return "Tribes2DemoV140";
+        default: return nullptr;
+    }
+}
+
 // Names a demo tag / DSO marker for messages ("24834", or "" when unknown).
 inline const char* nameForDemoTag(uint32_t tag) {
     return tag == 0x00330004 ? "25034" : tag == 0x00300004 ? "24834" : "";

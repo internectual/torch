@@ -12,6 +12,7 @@ void registerNetInterfaceNatives(TorqueScript& ts);
 // TribesGame::processPacketReceiveEvent for every waiting datagram, then
 // dispatchCheckTimeouts.
 void netInterfaceProcess(double now);
+void netInterfaceShutdown();
 
 // BanList::isBanned (game/banList.cc): whether a unique id is banned.
 bool banListIsBanned(int32_t uniqueId);

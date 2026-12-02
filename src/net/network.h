@@ -8,6 +8,7 @@
 #include <functional>
 #include <utility>
 #include <map>
+#include <optional>
 
 namespace T2Protocol {
     constexpr uint16_t DEFAULT_PORT = 28000;
@@ -142,6 +143,11 @@ public:
         std::map<std::pair<int, uint32_t>, uint32_t> sensorGroupColors;
         std::array<uint32_t, 16> targetVisible{}; // VisibleToSensor, one bit per target
      };
+    // Cheap queries for per-frame consumers. A snapshot copies the complete
+    // epoch, including asset and protocol state, and is only for seek/restore.
+    uint8_t observerSensorGroup() const noexcept;
+    uint16_t observerControlGhost() const noexcept;
+    std::optional<uint32_t> observerSensorColor(int listenerGroup, uint32_t targetMask) const;
     ObserverSnapshot observerSnapshot() const;
     bool seedObserverSnapshot(const ObserverSnapshot& snapshot);
 
@@ -168,6 +174,9 @@ public:
     void setConnectCallback(std::function<void(bool)> cb) { connectCb = cb; }
 
     bool isConnected() const { return connState >= Connected; }
+    bool startDemoRecording(const std::string& path, const std::string& mission);
+    std::string stopDemoRecording();
+    bool isDemoRecording() const;
 
 private:
     struct Impl;

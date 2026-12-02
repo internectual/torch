@@ -50,3 +50,21 @@ struct GuiMouseCapture {
     void begin(int capturedButton) { button = capturedButton; active = true; }
     void release() { button = 0; active = false; }
 };
+
+
+// Right-click menus anchor their first row at the click rather than below
+// an authored button. Keep hit testing, hover and rendering in lockstep.
+struct GuiContextPopupRect {
+    float x, y, width, rowHeight;
+    int rows;
+    int rowAt(float mx, float my) const {
+        return rowHeight > 0 && mx >= x && mx < x + width &&
+            my >= y && my < y + rowHeight * rows ? int((my-y)/rowHeight) : -1;
+    }
+};
+inline GuiContextPopupRect guiContextPopupRect(float x,float y,float width,float rowHeight,
+                                               int rows,float canvasW,float canvasH) {
+    width = std::clamp(width,0.0f,std::max(0.0f,canvasW));
+    return {std::clamp(x,0.0f,std::max(0.0f,canvasW-width)),
+            std::clamp(y,0.0f,std::max(0.0f,canvasH-rowHeight*rows)),width,rowHeight,rows};
+}

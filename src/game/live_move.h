@@ -49,6 +49,14 @@ inline constexpr bool shouldToggleLocalFreeCamera(bool liveClient) {
     return !liveClient;
 }
 
+// Console commands that place the camera away from the player work only in
+// mission preview, local play and recording playback. In a match they would be
+// an advantage, so they are refused whenever connected, spectating included.
+inline constexpr bool shouldAllowCameraCommand(bool liveClient, bool mapperMode,
+                                               bool connected) {
+    return !liveClient && (mapperMode || !connected);
+}
+
 inline bool shouldResumeLiveGameForContent(const std::string& content,
                                            bool liveClient, bool livePlaybackActive) {
     return content == "PlayGui" && liveClient && livePlaybackActive;

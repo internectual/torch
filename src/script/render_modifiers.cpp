@@ -197,18 +197,19 @@ void RenderModifiers::apply(Phase phase, bool dedicated) {
     for (const auto& w : writes)
         script += "$RenderModifier::obj = " + std::to_string(w.id) + "; $RenderModifier::obj." + w.field + " = " +
                   quoteForScript(w.value) + ";\n";
+    const bool hasWorld = Engine::instance().hasGame();
+    const auto originalMaterial = hasWorld ? Engine::instance().game().world().skyMaterialList : std::string{};
+    const bool originalSkyTextures = hasWorld && Engine::instance().game().world().sky()->useSkyTextures;
     if (!script.empty()) engine.executeString(script.c_str());
 
     // The world keeps its own copy of the material path; writing the script
     // object's field alone does not update it. Apply all Sky writes before
     // refreshing, including skies whose object name is not literally "Sky".
-    if (Engine::instance().hasGame()) {
+    if (hasWorld) {
         auto& world = Engine::instance().game().world();
-        bool changed = false;
         bool useSkyTextures = world.sky()->useSkyTextures;
         for (const auto& w : writes) {
             if (!w.sky) continue;
-            changed = true;
             if (strcasecmp(w.field.c_str(), "materialList") == 0)
                 world.setSkyMaterialList(w.value);
             else if (strcasecmp(w.field.c_str(), "useSkyTextures") == 0)
@@ -236,17 +237,19 @@ void RenderModifiers::apply(Phase phase, bool dedicated) {
                 for (const auto& action : rule->actions) {
                     if (strcasecmp(action.field.c_str(), "materialList") == 0 &&
                         world.skyMaterialList != action.value) {
-                        changed |= world.setSkyMaterialList(action.value);
+                        world.setSkyMaterialList(action.value);
                     } else if (strcasecmp(action.field.c_str(), "useSkyTextures") == 0) {
                         const bool enabled = !(action.value == "0" ||
                             strcasecmp(action.value.c_str(), "false") == 0);
-                        changed |= enabled != useSkyTextures;
                         useSkyTextures = enabled;
                     }
                 }
             }
         }
-        if (changed) {
+        // Ghosted mission fields can stay at their authored values, so the
+        // same script writes recur every frame. Reload assets only when the
+        // final rendered sky differs, not for an idempotent assignment.
+        if (world.skyMaterialList != originalMaterial || useSkyTextures != originalSkyTextures) {
             const bool loaded = world.refreshSky(useSkyTextures);
             Console::instance().printf(loaded ? LogLevel::Info : LogLevel::Warn,
                 "render modifiers: sky material '%s' %s", world.skyMaterialList.c_str(),

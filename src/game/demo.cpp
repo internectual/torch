@@ -11,6 +11,7 @@
 #include "game/mission_discovery.h"
 #include "game/observer_parity.h"
 #include "game/ghost_parity.h"
+#include "game/hud_clock.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,23 @@
 #include <memory>
 #include <sstream>
 #include <zlib.h>
+
+namespace {
+// A live parse owns the string-span tape. Delegate the trace to the V12
+// sub-reader used by datablocks as well as to DemoParser's bitstream.
+struct ActiveStringTrace {
+    const BitStream* reader = nullptr;
+    std::vector<V12BitStream::StringSpan>* output = nullptr;
+};
+thread_local ActiveStringTrace activeStringTrace;
+struct ScopedStringTrace {
+    ActiveStringTrace previous = activeStringTrace;
+    ScopedStringTrace(const BitStream& reader, std::vector<V12BitStream::StringSpan>* output) {
+        activeStringTrace = {&reader, output};
+    }
+    ~ScopedStringTrace() { activeStringTrace = previous; }
+};
+} // namespace
 
 // Pending explosion events from projectile ghost parsers
 std::vector<DemoParser::PendingExplosion> DemoParser::s_pendingExplosions;
@@ -321,6 +339,7 @@ BitStream::AffineTransform BitStream::readAffineTransform(const Vec3&) {
 }
 
 std::string BitStream::readString() {
+    const auto start = static_cast<size_t>(getCurPos());
     // BitStream::readString: with the string buffer enabled, the prefix flag
     // is always present, including for the first string after enabling it.
     if (stringBufferEnabled && readFlag()) {
@@ -329,6 +348,8 @@ std::string BitStream::readString() {
     } else {
         stringBuffer = readHuffBuffer();
     }
+    if (stringTrace && !isError())
+        stringTrace->push_back({start, static_cast<size_t>(getCurPos()), stringBuffer});
     return stringBuffer;
 }
 
@@ -349,7 +370,7 @@ std::string BitStream::unpackNetString() {
         case 0: return ""; // null
         case 1: return readString(); // Huffman
         case 2: { // tagged string ref
-            int tag = readInt(10);
+            int tag = readInt(tagBits());
             return "\\x01" + std::to_string(tag);
         }
         case 3: { // integer
@@ -410,9 +431,14 @@ void GhostTracker::createGhost(int index, int classId, const std::string& cn) {
         return;
     }
     GhostEntry e;
+    e.lifetime = nextLifetime++;
     e.classId = classId;
     e.className = registeredName ? registeredName :
         (cn.empty() ? "Class" + std::to_string(classId) : cn);
+    // Stock Vehicle ghosts start at zero and only change on an authored
+    // EnergyMask. A spectator commonly never receives one. The Player's
+    // separate energy field and default are unchanged.
+    if (ObserverParity::isVehicleClass(e.className)) e.energy = 0.0f;
     ghosts[index] = e;
 }
 void GhostTracker::deleteGhost(int index) { ghosts.erase(index); }
@@ -497,28 +523,82 @@ std::vector<std::string> DemoParser::readDemoValues(BitStream& bs) {
     return values;
 }
 
+// Use the 25034 decoder registry internally. Values returned by these readers
+// are semantic class identifiers, not raw IDs from the old recording.
+static int readDemoEventClass(BitStream& bs) {
+    int id = bs.readInt(T2Demo::NetEventClassBitSize);
+    if (bs.legacy24834()) {
+        if (id > 24) bs.fail();
+        if (id >= 5) ++id; // 25034 added GravityEvent
+    }
+    return id + T2Demo::NetEventClassFirst;
+}
+
+static int readDemoGhostClass(BitStream& bs) {
+    int id = bs.readInt(T2Demo::NetObjectClassBitSize);
+    if (bs.legacy24834()) {
+        if (id == 51 || id > 53) { // the retired WaterTest has no decoder
+            bs.fail();
+            return -1;
+        }
+        if (id > 51) --id;
+    }
+    return id + T2Demo::NetObjectClassFirst;
+}
+
+static int mapLegacyDemoDataBlock(int id) {
+    switch (id) {
+    case 128: case 129: case 130: case 132: case 133: case 135: return id;
+    case 137: case 138: case 139: case 140: case 141: case 142: case 143:
+    case 144: case 145: case 146: case 148: case 149: case 150: case 151:
+    case 152: case 153: case 154: case 155: return id - 1;
+    case 158: case 159: case 160: case 161: case 162: case 164: case 165: case 166:
+    case 167: case 169: case 170: case 171: case 172: case 173: case 174:
+    case 175: case 176: case 177: case 178: case 179: case 180: case 181:
+    case 182: case 183: return id - 3;
+    case 185: return 181;
+    default: return -1;
+    }
+}
+
 void DemoParser::readTaggedStrings(BitStream& bs) {
+    if (bs.legacy24834()) {
+        while (bs.readFlag()) {
+            const int id = bs.readU16();
+            if (!initialBlock.taggedStrings.emplace(id, bs.readString()).second) {
+                bs.fail();
+                break;
+            }
+        }
+        return;
+    }
     for (int id = 0; id < T2Demo::TaggedStringCount && !bs.isError(); ++id)
         if (bs.readFlag())
             initialBlock.taggedStrings[id] = bs.readString();
 }
 
 void DemoParser::readComplexTargetManager(BitStream& bs) {
-    bs.readU8(); bs.readU8(); bs.readU8(); bs.readU8();
+    initialDefaultSensorColor_ = bs.readU32();
     for (int group = 0; group < 32; group++)
         for (int tg = 0; tg < 32; tg++)
-            if (bs.readFlag()) { bs.readU8(); bs.readU8(); bs.readU8(); bs.readU8(); }
+            if (bs.readFlag()) initialSensorGroupColors_[{group, uint32_t(1) << tg}] = bs.readU32();
     for (int i = 0; i < 512; i++) {
         if (!bs.readFlag()) continue;
         TargetEntry te;
         te.targetId = i;
         if (bs.readFlag()) te.sensorData = bs.readF32();
         if (bs.readFlag()) te.voiceMapData = bs.readF32();
-        if (bs.readFlag()) te.name = bs.readString();
-        if (bs.readFlag()) te.skin = bs.readString();
-        if (bs.readFlag()) te.skinPref = bs.readString();
-        if (bs.readFlag()) te.voice = bs.readString();
-        if (bs.readFlag()) te.typeDescription = bs.readString();
+        auto readTargetName = [&]() -> std::string {
+            if (!bs.readFlag()) return {};
+            if (!bs.legacy24834()) return bs.readString();
+            const auto tag = initialBlock.taggedStrings.find(bs.readU16());
+            return tag != initialBlock.taggedStrings.end() ? tag->second : std::string{};
+        };
+        te.name = readTargetName();
+        te.skin = readTargetName();
+        te.skinPref = readTargetName();
+        te.voice = readTargetName();
+        te.typeDescription = readTargetName();
         te.sensorGroup = bs.readInt(5);
         te.targetData = bs.readInt(9);
         if (i >= 32 && bs.readFlag()) te.dataBlockRef = bs.readInt(11);
@@ -532,6 +612,7 @@ void DemoParser::readComplexTargetManager(BitStream& bs) {
         target.sensorGroup = te.sensorGroup;
         target.renderFlags = te.targetData;
         target.hasRenderFlags = true;
+        target.dataBlockId = std::max(0, te.dataBlockRef);
     }
 }
 
@@ -576,6 +657,25 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial,
 
 // GameBase::onTargetInfoChanged: the ghost shows its target's current info;
 // a slot with none (freed, or not sent yet) leaves it blank.
+void DemoParser::seedDemoSensorGroup(const GhostEntry* control) {
+    if (clientSensorGroupKnown_ || !control || control->className != "Player") return;
+    const auto target = targets_.find(control->targetId);
+    if (target == targets_.end() || !target->second.isClient() || target->second.sensorGroup < 0) return;
+    clientSensorGroup_ = target->second.sensorGroup;
+    clientSensorGroupKnown_ = true;
+}
+
+int DemoParser::commanderSensorGroup(int controlGhostIndex) const {
+    if (live_ || clientSensorGroupKnown_) return clientSensorGroup_;
+    const GhostEntry* control = ghostTracker.getGhost(controlGhostIndex);
+    if (!control || control->className != "Player") return clientSensorGroup_;
+    const auto target = targets_.find(control->targetId);
+    if (target == targets_.end() || !target->second.isClient() ||
+        target->second.sensorGroup < 0 || target->second.sensorGroup >= 32)
+        return clientSensorGroup_;
+    return target->second.sensorGroup;
+}
+
 void DemoParser::applyTarget(GhostEntry& ghost) const {
     static const DemoTargetState none;
     auto it = ghost.targetId >= 0 ? targets_.find(ghost.targetId) : targets_.end();
@@ -600,38 +700,165 @@ void DemoParser::targetChanged(int targetId) {
     syncTargetPlayer(targetId);
 }
 
-// The roster holds client targets only: a flag or other named target is not
-// a player. A field still waiting on its NetString leaves the entry as is.
+static std::optional<int> rosterNumber(std::string_view text) {
+    if (text.empty()) return {};
+    int value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{} || end != text.data() + text.size()) return {};
+    return value;
+}
+
+static std::string rosterName(std::string_view value) {
+    if (value.starts_with("\x01") || value.starts_with("\\x01")) return {};
+    std::string name;
+    for (unsigned char c : value) {
+        if (name.size() == 63) break;
+        if (c >= 32 && c != 127 && c != '<' && c != '>' && c != '&')
+            name.push_back(static_cast<char>(c));
+    }
+    return name;
+}
+
+static int rosterTarget(std::string_view text) {
+    const int target = rosterNumber(text).value_or(-1);
+    return target >= 32 && target < 512 ? target : -1;
+}
+
+// Retain client-ID rows when the target is freed or its slot is reused.
+// Target metadata is a fallback for recordings without a complete roster.
 void DemoParser::syncTargetPlayer(int targetId) {
-    auto player = std::find_if(playerInfo_.begin(), playerInfo_.end(),
-        [&](const DemoPlayerInfo& entry) { return entry.targetId == targetId; });
+    auto inferred = std::find_if(playerInfo_.begin(), playerInfo_.end(),
+        [&](const auto& player) { return player.clientId < 0 && player.targetId == targetId; });
     auto it = targets_.find(targetId);
-    if (it == targets_.end()) {
-        if (player != playerInfo_.end()) playerInfo_.erase(player);
+    if (it != targets_.end()) {
+        const auto& target = it->second;
+        if (target.pendingType >= 0 || (target.isClient() && target.pendingName >= 0)) return;
+        const auto name = rosterName(target.name);
+        if (target.isClient() && !name.empty()) {
+            auto confirmed = std::find_if(playerInfo_.begin(), playerInfo_.end(), [&](const auto& player) {
+                return player.clientId >= 0 && player.targetId == targetId && player.name == name;
+            });
+            if (confirmed != playerInfo_.end()) {
+                confirmed->skin = target.skin;
+                if (inferred != playerInfo_.end()) playerInfo_.erase(inferred);
+                return;
+            }
+            // Keep unmatched candidates only for recordings without a saved
+            // client roster; never present a stale/reused slot as a second row.
+            if (std::none_of(playerInfo_.begin(), playerInfo_.end(),
+                             [](const auto& player) { return player.clientId >= 0; })) {
+                if (inferred == playerInfo_.end()) {
+                    playerInfo_.emplace_back();
+                    inferred = playerInfo_.end() - 1;
+                    inferred->targetId = targetId;
+                }
+                inferred->name = name;
+                inferred->skin = target.skin;
+                if (target.sensorGroup >= 0) inferred->teamId = target.sensorGroup;
+                return;
+            }
+        }
+    }
+    if (inferred != playerInfo_.end()) playerInfo_.erase(inferred);
+}
+
+int DemoParser::scopedPlayerGhost(const PlayerInfo& player, int preferredGhost) const {
+    if (player.teamId == 0 || player.name.empty()) return -1;
+    // Some 25034 captures kept old client target IDs in the saved PlayerList;
+    // the TargetManager's IDs belong to the current map. Use a unique full
+    // name if the slot differs, never the unmatched numeric slot by itself.
+    const bool uniqueName = std::count_if(playerInfo_.begin(), playerInfo_.end(),
+        [&](const auto& row) { return row.name == player.name; }) == 1;
+    int result = -1;
+    int priority = -1;
+    for (int index : ghostTracker.getAllIndices()) {
+        const auto* ghost = ghostTracker.getGhost(index);
+        if (!ghost || !ObserverParity::isPlayerClass(ghost->className) ||
+            !ObserverParity::isReadySpectatableTarget(ghost->className, ghost->damageState, ghost->hasPosition) ||
+            rosterName(ghost->playerName) != player.name) continue;
+        const bool sameTarget = player.targetId >= 32 && ghost->targetId == player.targetId;
+        if (!sameTarget && !uniqueName) continue;
+        const int rank = (sameTarget ? 2 : 0) + (index == preferredGhost ? 1 : 0);
+        if (rank > priority || (rank == priority && index < result)) {
+            priority = rank;
+            result = index;
+        }
+    }
+    return result;
+}
+
+void DemoParser::applyRecordedRosterCommand(const std::vector<std::string>& args) {
+    if (args.size() < 4 || args[0] != "ServerMessage") return;
+    const auto& command = args[1];
+    if (command == "SetLineHud") {
+        // Match stock CTF player rows, never parse arbitrary score GUI markup.
+        constexpr std::string_view row =
+            "<tab:20,320>\t<spush>%5<clip:200>%1</clip><rmargin:260><just:right>%2<spop>"
+            "<rmargin:560><just:left>\t%6<clip:200>%3</clip><just:right>%4";
+        constexpr std::string_view observerRow =
+            "<tab:20,320>\t<spush>%5<clip:200><a:gamelink\t%7>%1</a></clip>"
+            "<rmargin:260><just:right>%2<spop><rmargin:560><just:left>\t%6<clip:200>"
+            "<a:gamelink\t%8>%3</a></clip><just:right>%4";
+        if (args.size() < 6 || args[3] != "scoreScreen" || !rosterNumber(args[4]) ||
+            (args[5] != row && args[5] != observerRow)) return;
+        for (int team = 1; team <= 2; ++team) {
+            const size_t index = 6 + 2 * (team - 1);
+            if (args.size() <= index + 1) continue;
+            const auto name = rosterName(args[index]);
+            if (name.empty()) continue;
+            const auto score = rosterNumber(args[index + 1]);
+            if (!score) continue;
+            DemoPlayerInfo* match = nullptr;
+            for (auto& player : playerInfo_) {
+                if (player.teamId != team || player.name != name) continue;
+                if (match) { match = nullptr; break; }
+                match = &player;
+            }
+            if (match) match->score = score;
+        }
         return;
     }
-    const DemoTargetState& target = it->second;
-    if (target.pendingType >= 0 || (target.isClient() && target.pendingName >= 0)) return;
-    if (!target.isClient() || target.name.empty()) {
-        if (player != playerInfo_.end()) playerInfo_.erase(player);
-        return;
-    }
-    if (player == playerInfo_.end()) {
+    const size_t idIndex = command == "MsgPlayerScore" ? 3 :
+                           command == "MsgClientJoinTeam" || command == "MsgClientNameChanged" ? 5 : 4;
+    if (args.size() <= idIndex) return;
+    const auto id = rosterNumber(args[idIndex]);
+    if (!id || *id <= 0) return;
+    auto player = std::find_if(playerInfo_.begin(), playerInfo_.end(),
+        [&](const auto& row) { return row.clientId == *id; });
+    if (command == "MsgClientJoin") {
+        auto name = rosterName(args[3]);
+        if (name.empty() || player != playerInfo_.end() || playerInfo_.size() >= 128) return;
         DemoPlayerInfo added;
-        added.targetId = targetId;
+        added.clientId = *id;
+        added.name = std::move(name);
+        added.teamId = 0;
+        if (args.size() > 5) added.targetId = rosterTarget(args[5]);
+        std::erase_if(playerInfo_, [&](const auto& row) {
+            return row.clientId < 0 && row.targetId == added.targetId && row.name == added.name;
+        });
         playerInfo_.push_back(std::move(added));
-        player = playerInfo_.end() - 1;
+        syncTargetPlayer(playerInfo_.back().targetId);
+    } else if (player != playerInfo_.end()) {
+        if (command == "MsgClientDrop") playerInfo_.erase(player);
+        else if (command == "MsgClientJoinTeam" && args.size() >= 7) {
+            if (auto team = rosterNumber(args[6]); team && *team >= 0 && *team <= 31)
+                player->teamId = *team;
+        } else if (command == "MsgClientNameChanged") {
+            auto name = rosterName(args[4]);
+            if (!name.empty()) player->name = std::move(name);
+        } else if (command == "MsgPlayerScore" && args.size() >= 5) {
+            if (auto score = rosterNumber(args[4])) player->score = score;
+            if (args.size() >= 6) player->ping = rosterNumber(args[5]).value_or(player->ping);
+            if (args.size() >= 7) player->packetLoss = rosterNumber(args[6]).value_or(player->packetLoss);
+        }
     }
-    player->name = target.name;
-    player->skin = target.skin;
-    if (target.sensorGroup >= 0) player->teamId = target.sensorGroup;
 }
 
 void DemoParser::readEventStartBlock(BitStream& bs) {
     initialBlock.nextRecvEventSeq = bs.readU32();
     while (bs.readFlag() && !bs.isError()) {
         NetEventInfo ev{};
-        ev.classId = bs.readInt(T2Demo::NetEventClassBitSize) + T2Demo::NetEventClassFirst;
+        ev.classId = readDemoEventClass(bs);
         ev.guaranteed = true;
         ev.dataBitsStart = bs.getCurPos();
         const bool decoded = readEventPayload(bs, ev, Vec3{}, false);
@@ -658,7 +885,7 @@ bool DemoParser::readGhostStartBlock(BitStream& bs, bool useIBTracker) {
     while (bs.readFlag() && !bs.isError()) {
         GhostUpdate gu{};
         gu.index = bs.readInt(T2Demo::GhostIdBitSize);
-        gu.classId = bs.readInt(T2Demo::NetObjectClassBitSize) + T2Demo::NetObjectClassFirst;
+        gu.classId = readDemoGhostClass(bs);
         lastGhostIndex = gu.index;
         lastGhostClass = gu.classId;
         std::string cn;
@@ -767,6 +994,15 @@ bool DemoParser::readSimDataBlockEvent(BitStream& bs) {
     DataBlockHeader header{};
     header.objectId = (uint32_t)bs.readInt(T2Demo::SimDBEventObjectIdBits);
     header.classId = (uint32_t)bs.readInt(T2Demo::SimDBEventClassIdBits) + T2Demo::DataBlockClassFirst;
+    if (bs.legacy24834()) {
+        const int mapped = mapLegacyDemoDataBlock(header.classId);
+        if (mapped < 0) {
+            Console::instance().printf(LogLevel::Error,
+                "Demo: unverified 24834 datablock class %u", header.classId);
+            return false;
+        }
+        header.classId = static_cast<uint32_t>(mapped);
+    }
     header.index = (uint32_t)bs.readInt(T2Demo::SimDBEventIndexBits);
     header.total = (uint32_t)bs.readInt(T2Demo::SimDBEventTotalBits);
     header.dataBitsStart = bs.getCurPos();
@@ -778,7 +1014,8 @@ bool DemoParser::readSimDataBlockEvent(BitStream& bs) {
     V12BitStream payload(bs.getBuffer(), bs.getBufferSize(),
                          (size_t)header.dataBitsStart);
     payload.restoreStringBuffer(bs.stringBufferOn(), bs.stringBufferContents());
-    if (!V12::readDataBlockPayload(payload, header.classId, &decoded) || payload.failed()) {
+    if (activeStringTrace.reader == &bs) payload.setStringTrace(activeStringTrace.output);
+    if (!V12::readDataBlockPayload(payload, header.classId, &decoded, bs.legacy24834()) || payload.failed()) {
         const char* className = V12::dataBlockClassName(header.classId - T2Demo::DataBlockClassFirst);
         Console::instance().printf(LogLevel::Error,
             "Demo: unsupported or malformed datablock class %u %s",
@@ -859,6 +1096,7 @@ const std::string& DemoParser::getPlayerNameForSkin(const std::string& skin) con
 
 bool DemoParser::readInitialBlock(const uint8_t* data, size_t size, uint32_t protocolVersion) {
     BitStream bs(data, size);
+    bs.setLegacy24834(protocolVersion == T2Demo::Legacy24834Tag);
     auto fail = [&](const char* stage) {
         Console::instance().printf(LogLevel::Error,
             "Demo: initial block parse failed at %s (bit %d/%d)",
@@ -909,14 +1147,43 @@ bool DemoParser::readInitialBlock(const uint8_t* data, size_t size, uint32_t pro
     readConnectionProtocol(bs);
     initialBlock.roundTripTime = bs.readF32();
     initialBlock.packetLoss = bs.readF32();
-    readPathManager(bs);
+    if (bs.legacy24834()) {
+        const uint32_t paths = bs.readU32();
+        if (paths > static_cast<uint32_t>(bs.getRemainingBits() / 64)) return fail("path count");
+        for (uint32_t path = 0; path < paths; ++path) {
+            bs.readU32(); // path ID
+            const uint32_t records = bs.readU32();
+            if (records > static_cast<uint32_t>(bs.getRemainingBits() / 128)) return fail("path record count");
+            bs.skipBits(static_cast<int>(records * 128));
+        }
+        // The start block holds a second NetConnection string table, with
+        // alternating runs of present strings and empty slots. None are the
+        // TargetManager tags already read above.
+        constexpr uint32_t slots = 65535;
+        for (uint32_t pos = 0; pos < slots;) {
+            const uint32_t present = bs.readU32();
+            if (bs.isError() || present > slots - pos ||
+                present > static_cast<uint32_t>(bs.getRemainingBits() / 9))
+                return fail("legacy network string table");
+            for (uint32_t n = 0; n < present; ++n) bs.readString();
+            pos += present;
+            if (pos == slots) break;
+            const uint32_t absent = bs.readU32();
+            if (bs.isError() || !absent || absent > slots - pos)
+                return fail("legacy network string table");
+            pos += absent;
+        }
+    } else {
+        readPathManager(bs);
+    }
     initialBlock.notifyCount = bs.readU32();
     readEventStartBlock(bs);
     if (!readGhostStartBlock(bs, true) || bs.isError())
         return fail("events or ghosts");
 
     initialBlock.controlObjectGhostIndex = bs.readS32();
-    if (initialBlock.controlObjectGhostIndex >= 0) {
+    // 24834 records the control ghost index, not a copy of its control packet.
+    if (initialBlock.controlObjectGhostIndex >= 0 && !bs.legacy24834()) {
         const GhostEntry* control = ibGhostTracker.getGhost(
             initialBlock.controlObjectGhostIndex);
         if (!control || !readInitialControlPacket(bs, *control, initialBlock.controlYaw,
@@ -929,7 +1196,40 @@ bool DemoParser::readInitialBlock(const uint8_t* data, size_t size, uint32_t pro
     initialBlock.missionCRC = bs.readU32();
     readSimpleTargetManager(bs);
     readSimpleTargetManager(bs);
+    if (bs.legacy24834() && (bs.getRemainingBits() < 8 || bs.getRemainingBits() > 15 ||
+                             initialBlock.missionName.empty()))
+        return fail("legacy mission tail");
     return bs.isError() ? fail("mission tail") : true;
+}
+
+// 24834 adds a millisecond timestamp before each otherwise-compatible block.
+static bool unpackLegacyDemoBlocks(uint8_t* data, size_t& size, uint32_t duration,
+                                   std::vector<uint32_t>& timestamps) {
+    uint32_t lastTime = 0;
+    size_t write = 0;
+    for (size_t read = 0; read < size;) {
+        if (size - read < 6) return false;
+        const uint32_t time = uint32_t(data[read]) | (uint32_t(data[read + 1]) << 8) |
+            (uint32_t(data[read + 2]) << 16) | (uint32_t(data[read + 3]) << 24);
+        const unsigned word = data[read + 4] | (unsigned(data[read + 5]) << 8);
+        const unsigned type = word >> 12, payload = word & 0xfff;
+        if (time < lastTime || (duration && time > duration) || payload > size - read - 6)
+            return false;
+        switch (type) {
+        case T2Demo::BlockTypePacket: if (!payload) return false; break;
+        case T2Demo::BlockTypeSendPacket: if (payload != 0) return false; break;
+        case T2Demo::BlockTypeMove: if (payload != 64) return false; break;
+        case T2Demo::BlockTypeInfo: if (payload != 8) return false; break;
+        default: return false;
+        }
+        lastTime = time;
+        timestamps.push_back(time);
+        memmove(data + write, data + read + 4, payload + 2);
+        write += payload + 2;
+        read += payload + 6;
+    }
+    size = write;
+    return write != 0;
 }
 
 // ─── Block stream ────────────────────────────────────────────
@@ -940,6 +1240,9 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
     }
     header = {};
     initialBlock = {};
+    initialClockAnchor_.reset();
+    clockAnchor_.reset();
+    commandHud_ = {};
     ibGhostTracker.clear();
     ghostTracker.clear();
     playerInfo_.clear();
@@ -949,11 +1252,17 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
     targets_.clear();
     targetVisible_.fill(0);
     initialTargets_.clear();
+    sensorGroupColors_.clear();
+    initialSensorGroupColors_.clear();
+    defaultSensorColor_ = initialDefaultSensorColor_ = 0xff0000ffu;
+    clientSensorGroup_ = initialClientSensorGroup_ = 0;
+    clientSensorGroupKnown_ = initialClientSensorGroupKnown_ = false;
     missionChanges_.clear();
     missionCrcChanges_.clear();
     eventLog_.clear();
     decompressedSize = 0;
     moveTicksBefore_.clear();
+    legacyBlockTimesMs_.clear();
     packetsParsed = 0;
     parseFault_.clear();
     packetsDroppedAfterFault_ = 0;
@@ -968,9 +1277,10 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
             "Demo: unsupported recording signature '%s'", header.identString.c_str());
         return false;
     }
-    // The header tag must be the targeted build's (t2Build / t2DemoTag); a recording from another
-    // build needs that build's block formats, which the native parser does not read yet.
-    if (header.protocolVersion != T2Version::demoTag()) {
+    // Playback chooses its wire layout from the file independently of the
+    // active DSO/network/recording target.
+    const bool legacy24834 = header.protocolVersion == T2Demo::Legacy24834Tag;
+    if (!T2Demo::isPlaybackTag(header.protocolVersion, T2Version::demoTag())) {
         const char* from = T2Version::nameForDemoTag(header.protocolVersion);
         Console::instance().printf(LogLevel::Error,
             "Demo: unsupported protocol 0x%08X%s%s (targeting 0x%08X, build %u)",
@@ -1007,35 +1317,45 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
     offset += header.initialBlockSize;
 
     playerInfo_.clear();
-    for (const auto& target : initialBlock.targetEntries) {
-        if (target.name.empty() || !TargetNames::isClientType(target.typeDescription)) continue;
-        DemoPlayerInfo player;
-        player.name = target.name;
-        player.skin = target.skin;
-        player.teamId = target.sensorGroup;
-        player.damage = target.damageLevel;
-        player.targetId = target.targetId;
-        playerInfo_.push_back(std::move(player));
-    }
-    // The recordings.cs PLAYERLIST demo value uses the same roster field
-    // order as MapGenius: name, ..., client id, ..., ping, packet loss.
+    // recordings.cs PLAYERLIST is saved independently of ghost scope.
+    // A missing target (including the observer sentinel) is not a missing
+    // client. Keep the recorded identity, team and score as typed data.
     if (initialBlock.demoValues.size() >= 2) {
-        size_t valueIndex = 1; // MISC precedes PLAYERLIST.
-        const int playerCount = std::max(0, atoi(initialBlock.demoValues[valueIndex++].c_str()));
-        for (int i = 0; i < playerCount && valueIndex < initialBlock.demoValues.size(); ++i) {
-            std::string field;
-            std::vector<std::string> fields;
-            std::stringstream row(initialBlock.demoValues[valueIndex++]);
-            while (std::getline(row, field, '\t')) fields.push_back(field);
-            if (fields.size() < 8) continue;
-            const int clientId = atoi(fields[2].c_str());
-            auto player = std::find_if(playerInfo_.begin(), playerInfo_.end(),
-                [&](const DemoPlayerInfo& entry) { return entry.name == fields[0]; });
-            if (player != playerInfo_.end()) {
-                player->clientId = clientId;
-                player->ping = atoi(fields[6].c_str());
-                player->packetLoss = atoi(fields[7].c_str());
+        size_t valueIndex = 2;
+        const auto playerCount = rosterNumber(initialBlock.demoValues[1]);
+        const bool countValid = playerCount && *playerCount >= 0 && *playerCount <= 128 &&
+            static_cast<size_t>(*playerCount) <= initialBlock.demoValues.size() - valueIndex;
+        if (!countValid) valueIndex = initialBlock.demoValues.size();
+        for (int i = 0; countValid && i < *playerCount; ++i) {
+            std::array<std::string_view, 16> fields;
+            std::string_view row = initialBlock.demoValues[valueIndex++];
+            bool complete = true;
+            for (size_t j = 0; j < fields.size(); ++j) {
+                const auto tab = row.find('\t');
+                if ((tab == std::string_view::npos) != (j + 1 == fields.size())) {
+                    complete = false;
+                    break;
+                }
+                fields[j] = row.substr(0, tab);
+                if (tab != std::string_view::npos) row.remove_prefix(tab + 1);
             }
+            if (!complete) continue;
+            const auto id = rosterNumber(fields[2]);
+            const auto team = fields[4].empty() ? std::optional<int>{0} : rosterNumber(fields[4]);
+            auto name = rosterName(fields[0]);
+            if (!id || *id <= 0 || !team || *team < 0 || *team > 31 || name.empty() ||
+                std::any_of(playerInfo_.begin(), playerInfo_.end(), [&](const auto& player) {
+                    return player.clientId == *id;
+                })) continue;
+            DemoPlayerInfo player;
+            player.clientId = *id;
+            player.name = std::move(name);
+            player.teamId = *team;
+            player.targetId = rosterTarget(fields[3]);
+            player.score = rosterNumber(fields[5]);
+            player.ping = rosterNumber(fields[6]).value_or(0);
+            player.packetLoss = rosterNumber(fields[7]).value_or(0);
+            playerInfo_.push_back(std::move(player));
         }
         // recordings.cs getState order after PLAYERLIST: RETICLE, BACKPACK,
         // WEAPON, INVENTORY (then SCORE, CLOCK, CHAT, GRAVITY).
@@ -1063,7 +1383,7 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
         initialBackpackHud_.bitmap = field(backpack, 0);
         initialBackpackHud_.active = atoi(field(backpack, 1).c_str()) != 0;
         initialBackpackHud_.text = field(backpack, 2);
-        if (!field(backpack, 4).empty()) initialBackpackHud_.packIndex = atoi(field(backpack, 4).c_str());
+        // Field 4 is the script's pack-present boolean, not an item index.
         // WEAPON: visible, background, highlight, infinite, count, slots,
         // active; count rows of (name, bitmap); slot rows of (id, count).
         const auto weapons = next();
@@ -1092,6 +1412,9 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
         const auto inventory = next();
         if (inventory.size() >= 7) {
             initialInventoryHud_.backgroundBitmap = inventory[1];
+            initialInventoryHud_.highlightBitmap = inventory[2];
+            initialInventoryHud_.infiniteAmountBitmap = inventory[3];
+            if (!inventory[6].empty()) initialInventoryHud_.activeIndex = atoi(inventory[6].c_str());
             const int count = std::clamp(atoi(inventory[4].c_str()), 0, 64);
             const int slotCount = std::clamp(atoi(inventory[5].c_str()), 0, 64);
             for (int i = 0; i < count; ++i) {
@@ -1100,18 +1423,45 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
             }
             for (int i = 0; i < slotCount; ++i) {
                 const auto slot = next();
-                if (!field(slot, 0).empty())
-                    initialInventoryHud_.slots[atoi(slot[0].c_str())] = atoi(field(slot, 1).c_str());
+                if (!field(slot, 0).empty()) {
+                    const int id = atoi(slot[0].c_str());
+                    const int amount = atoi(field(slot, 1).c_str());
+                    if (initialInventoryHud_.slots.try_emplace(id, amount).second)
+                        initialInventoryHud_.slotOrder.push_back(id);
+                }
+            }
+        }
+        // SCORE is a counted variable-length group before the CLOCK row.
+        const auto score = next();
+        if (score.size() >= 3) {
+            size_t count = 0;
+            const auto& number = score[2];
+            const auto [end, code] = std::from_chars(number.data(), number.data() + number.size(), count);
+            if (code == std::errc{} && end == number.data() + number.size() &&
+                count < values.size() - valueIndex) {
+                valueIndex += count;
+                const auto clock = next();
+                if (clock.size() == 2 && clock[0] == "1")
+                    initialClockAnchor_ = HudClock::recordedAnchor(0, clock[1], 1.0 / 60.0);
             }
         }
     }
     initialTaggedStrings_ = initialBlock.taggedStrings;
-    initialPlayerInfo_ = playerInfo_;
     resetHudState();
     // Start-block ghosts carry target ids; resolve them against the initial
     // TargetManager state.
     targets_ = initialTargets_;
+    for (const auto& [id, _] : targets_) syncTargetPlayer(id);
+    initialPlayerInfo_ = playerInfo_;
     targetVisible_.fill(0);
+    sensorGroupColors_ = initialSensorGroupColors_;
+    defaultSensorColor_ = initialDefaultSensorColor_;
+    // Most recordings start after the recorder joined their team, so the
+    // first SetSensorGroupEvent may not be in the recording. A controlled
+    // Player with a recorded client target establishes the opening team.
+    seedDemoSensorGroup(ibGhostTracker.getGhost(initialBlock.controlObjectGhostIndex));
+    initialClientSensorGroup_ = clientSensorGroup_;
+    initialClientSensorGroupKnown_ = clientSensorGroupKnown_;
     for (GhostTracker* tracker : {&ibGhostTracker, &ghostTracker}) {
         for (int index : tracker->getAllIndices())
             if (GhostEntry* ghost = tracker->getMutableGhost(index))
@@ -1139,11 +1489,37 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
     size_t outSize = std::max(compSize * 4, (size_t)262144);
     if (outSize > kMaxDecompressedBlock) outSize = kMaxDecompressedBlock;
     decompressed = (uint8_t*)malloc(outSize);
+    if (!decompressed) {
+        inflateEnd(&strm);
+        return false;
+    }
     strm.next_out = decompressed;
     strm.avail_out = (uInt)outSize;
 
     ret = inflate(&strm, Z_FINISH);
-    if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
+    if (legacy24834) {
+        while (ret == Z_BUF_ERROR && strm.avail_out == 0 && outSize < kMaxDecompressedBlock) {
+            const size_t nextSize = std::min(outSize * 2, kMaxDecompressedBlock);
+            auto* next = static_cast<uint8_t*>(realloc(decompressed, nextSize));
+            if (!next) break;
+            decompressed = next;
+            strm.next_out = decompressed + outSize;
+            strm.avail_out = static_cast<uInt>(nextSize - outSize);
+            outSize = nextSize;
+            ret = inflate(&strm, Z_FINISH);
+        }
+        decompressedSize = strm.total_out;
+        const bool correct = ret == Z_STREAM_END && strm.avail_in == 0;
+        inflateEnd(&strm);
+        if (!correct || !unpackLegacyDemoBlocks(decompressed, decompressedSize, header.demoLengthMs, legacyBlockTimesMs_)) {
+            Console::instance().printf(LogLevel::Error, "Demo: malformed or unsupported 24834 timed block stream");
+            free(decompressed);
+            decompressed = nullptr;
+            decompressedSize = 0;
+            legacyBlockTimesMs_.clear();
+            return false;
+        }
+    } else if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR) {
         inflateEnd(&strm);
         memset(&strm, 0, sizeof(strm));
         strm.next_in = (Bytef*)(buf + offset);
@@ -1157,8 +1533,10 @@ bool DemoParser::load(const uint8_t* buffer, size_t size) {
             inflateEnd(&strm); return false;
         }
     }
-    decompressedSize = strm.total_out;
-    inflateEnd(&strm);
+    if (!legacy24834) {
+        decompressedSize = strm.total_out;
+        inflateEnd(&strm);
+    }
 
     // Init packet parser state
     std::copy(std::begin(initialBlock.connectionState.lastSeqRecvdAtSend),
@@ -1212,6 +1590,33 @@ int DemoParser::getMoveBlockCount() const {
     return count;
 }
 
+float DemoParser::playbackCursorTime(int cursor) {
+    if (legacyBlockTimesMs_.empty())
+        return T2Demo::playbackBlockTime(cursor, getMoveTicksBefore());
+    if (cursor <= 0) return 0.0f;
+    const size_t index = std::min(static_cast<size_t>(cursor), legacyBlockTimesMs_.size()) - 1;
+    return static_cast<float>(legacyBlockTimesMs_[index] / 1000.0);
+}
+
+float DemoParser::playbackEventTime(int index) {
+    // Unlike the 25034 tick clock, the old timestamp belongs to the block
+    // itself. Its boundary is just after the block is consumed.
+    if (!legacyBlockTimesMs_.empty() && index >= 0)
+        return playbackCursorTime(std::min(static_cast<size_t>(index) + 1, legacyBlockTimesMs_.size()));
+    return playbackCursorTime(index);
+}
+
+int DemoParser::playbackCursorAt(float seconds) {
+    if (legacyBlockTimesMs_.empty())
+        return T2Demo::playbackTargetBlock(seconds, getMoveTicksBefore());
+    if (!std::isfinite(seconds) || seconds < 0.0f) return 0;
+    // Compare in seconds to the exact same float conversion used for seeks:
+    // every tied block at the selected millisecond becomes eligible together.
+    auto it = std::upper_bound(legacyBlockTimesMs_.begin(), legacyBlockTimesMs_.end(), seconds,
+        [](float t, uint32_t ms) { return t < static_cast<float>(ms / 1000.0); });
+    return static_cast<int>(it - legacyBlockTimesMs_.begin());
+}
+
 const std::vector<int>& DemoParser::getMoveTicksBefore() {
     if (!moveTicksBefore_.empty() || !decompressed) return moveTicksBefore_;
     moveTicksBefore_.push_back(0);
@@ -1227,6 +1632,9 @@ const std::vector<int>& DemoParser::getMoveTicksBefore() {
 }
 
 void DemoParser::beginLiveStream(uint32_t sequence) {
+    liveRecorder_ = {};
+    liveRecordingNextEvent_ = 0;
+    legacyBlockTimesMs_.clear();
     moveQueue_ = {};
     if (decompressed) free(decompressed);
     decompressed = nullptr;
@@ -1242,6 +1650,11 @@ void DemoParser::beginLiveStream(uint32_t sequence) {
     targets_.clear();
     targetVisible_.fill(0);
     initialTargets_.clear();
+    sensorGroupColors_.clear();
+    initialSensorGroupColors_.clear();
+    defaultSensorColor_ = initialDefaultSensorColor_ = 0xff0000ffu;
+    clientSensorGroup_ = initialClientSensorGroup_ = 0;
+    clientSensorGroupKnown_ = initialClientSensorGroupKnown_ = false;
     missionChanges_.clear();
     missionCrcChanges_.clear();
     eventLog_.clear();
@@ -1285,10 +1698,18 @@ DemoBlock* DemoParser::nextBlock() {
     block->data.assign(decompressed + blockStreamOffset + 2,
                        decompressed + blockStreamOffset + 2 + size);
     blockStreamOffset += 2 + size;
+    if (live_ && liveRecorder_.recording() && block->type == T2Demo::BlockTypeMove && size == 64) {
+        std::array<uint8_t, 64> move;
+        std::copy_n(block->data.begin(), move.size(), move.begin());
+        const uint32_t id = uint32_t(move[48]) | uint32_t(move[49]) << 8 |
+                            uint32_t(move[50]) << 16 | uint32_t(move[51]) << 24;
+        liveRecorder_.liveMove(move, id);
+    }
     return block;
 }
 
 void DemoParser::reset() {
+    commandHud_ = {};
     blockStreamOffset = 0; blockCursor_ = 0; blockCount_ = -1;
     ghostResets_ = 0;
     compressionPoint = initialBlock.initialCompressionPoint;
@@ -1297,6 +1718,10 @@ void DemoParser::reset() {
     playerInfo_ = initialPlayerInfo_;
     targets_ = initialTargets_;
     targetVisible_.fill(0);
+    sensorGroupColors_ = initialSensorGroupColors_;
+    defaultSensorColor_ = initialDefaultSensorColor_;
+    clientSensorGroup_ = initialClientSensorGroup_;
+    clientSensorGroupKnown_ = initialClientSensorGroupKnown_;
     currentMissionCrc_ = initialBlock.missionCRC;
     currentMission_ = missionChanges_.empty() ? "" : missionChanges_[0].second;
     nextChangeIdx_ = 0;
@@ -1330,11 +1755,37 @@ void DemoParser::reset() {
 
 void DemoParser::resetMissionState() {
     // The new mission's ghosts are the connection's (EndGhosting cleared the
-    // old ones); only presentation state resets here.
-    playerInfo_ = initialPlayerInfo_;
+    // old ones); roster identity persists on the same connection.
     resetHudState();
     s_pendingExplosions.clear();
     s_pendingBlowUps.clear();
+}
+
+// Default client $BackpackHudData from scripts/hud.cs. The network
+// command carries only the index, not the graphic.
+static const char* retailBackpackBitmap(int index) {
+    static constexpr const char* bitmaps[] = {
+        "gui/hud_new_packammo", "gui/hud_new_packcloak", "gui/hud_new_packenergy",
+        "gui/hud_new_packrepair", "gui/hud_new_packsatchel", "gui/hud_new_packshield",
+        "gui/hud_new_packinventory", "gui/hud_new_packmotionsens", "gui/hud_new_packradar",
+        "gui/hud_new_packturretout", "gui/hud_new_packturretin", "gui/hud_new_packsensjam",
+        "gui/hud_new_packturret", "gui/hud_new_packturret", "gui/hud_new_packturret",
+        "gui/hud_new_packturret", "gui/hud_new_packturret", "gui/hud_new_packturret",
+        "gui/hud_satchel_unarmed", "gui/hud_new_packenergy"
+    };
+    return index >= 0 && index < (int)std::size(bitmaps) ? bitmaps[index] : "";
+}
+static const char* retailBackpackModeBitmap(const std::string& name) {
+    if (name == "setsatchelarmed") return "gui/hud_satchel_armed";
+    if (name == "setcloakiconon") return "gui/hud_new_packcloak_armed";
+    if (name == "setcloakiconoff") return "gui/hud_new_packcloak";
+    if (name == "setrepairpackiconon") return "gui/hud_new_packrepair_armed";
+    if (name == "setrepairpackiconoff") return "gui/hud_new_packrepair";
+    if (name == "setshieldiconon") return "gui/hud_new_packshield_armed";
+    if (name == "setshieldiconoff") return "gui/hud_new_packshield";
+    if (name == "setsenjamiconon") return "gui/hud_new_packsensjam_armed";
+    if (name == "setsenjamiconoff") return "gui/hud_new_packsensjam";
+    return nullptr;
 }
 
 void DemoParser::handleHudRemoteCommand(const std::string& funcName,
@@ -1406,8 +1857,13 @@ void DemoParser::handleHudRemoteCommand(const std::string& funcName,
         weaponsHud_.activeIndex = -1;
     } else if (name == "setinventoryhuditem" && has(3)) {
         const int slot = number(0);
-        if (number(2) != 0) inventoryHud_.slots[slot] = number(1);
-        else inventoryHud_.slots.erase(slot);
+        if (number(2) != 0) {
+            if (inventoryHud_.slots.try_emplace(slot, number(1)).second)
+                inventoryHud_.slotOrder.push_back(slot);
+        } else if (inventoryHud_.slots.erase(slot)) {
+            std::erase(inventoryHud_.slotOrder, slot);
+            if (inventoryHud_.activeIndex == slot) inventoryHud_.activeIndex = -1;
+        }
     } else if (name == "setinventoryhudamount" && has(2)) {
         const int slot = number(0);
         if (inventoryHud_.slots.find(slot) != inventoryHud_.slots.end())
@@ -1419,28 +1875,21 @@ void DemoParser::handleHudRemoteCommand(const std::string& funcName,
     } else if (name == "setinventoryhudclearall") {
         // clientCmdSetInventoryHudClearAll: clear the items and the backpack.
         inventoryHud_.slots.clear();
+        inventoryHud_.slotOrder.clear();
+        inventoryHud_.activeIndex = -1;
         backpackHud_ = {};
     } else if (name == "setbackpackhuditem" && has(2)) {
         backpackHud_.packIndex = number(0);
         backpackHud_.active = number(1) != 0;
-        backpackHud_.bitmap.clear();
-        if (!backpackHud_.active) {
-            backpackHud_.text.clear();
-        }
+        backpackHud_.bitmap = backpackHud_.active ? retailBackpackBitmap(backpackHud_.packIndex) : "";
+        if (!backpackHud_.active) backpackHud_.text.clear();
     } else if (name == "setbackpackhudbitmap" && has(1)) {
         backpackHud_.bitmap = arg(0);
     } else if (name == "updatepacktext" && has(1)) {
         backpackHud_.text = arg(0);
-    } else if (name == "setsatchelarmed" ||
-               name == "setcloakiconon" || name == "setcloakiconoff" ||
-               name == "setrepairpackiconon" || name == "setrepairpackiconoff" ||
-               name == "setshieldiconon" || name == "setshieldiconoff" ||
-               name == "setsenjamiconon" || name == "setsenjamiconoff") {
-        // These stock commands toggle the backpack icon directly in TorqueScript.
-        backpackHud_.active = name == "setsatchelarmed" ||
-            (name.size() >= 2 && name.substr(name.size() - 2) == "on");
-        backpackHud_.bitmap.clear();
-        if (!backpackHud_.active) backpackHud_.text.clear();
+    } else if (const char* bitmap = retailBackpackModeBitmap(name)) {
+        // Activating/deactivating a pack changes its icon, not its presence.
+        backpackHud_.bitmap = bitmap;
     } else if (name == "setvweaponshudactive" && has(1)) {
         vehicleHud_.activeWeapon = number(0);
         if (has(2)) vehicleHud_.vehicleType = arg(1);
@@ -1458,6 +1907,7 @@ void DemoParser::handleHudRemoteCommand(const std::string& funcName,
 }
 
 void DemoParser::resetHudState() {
+    clockAnchor_ = initialClockAnchor_;
     weaponsHud_ = initialWeaponsHud_;
     backpackHud_ = initialBackpackHud_;
     inventoryHud_ = initialInventoryHud_;
@@ -1493,11 +1943,16 @@ DemoParserSnapshot DemoParser::captureSnapshot() const {
     snapshot.currentMission = currentMission_;
     snapshot.nextChangeIdx = nextChangeIdx_;
     snapshot.eventLog = eventLog_;
+    snapshot.commandHud = commandHud_;
+    snapshot.clockAnchor = clockAnchor_;
     snapshot.playerInfo = playerInfo_;
     snapshot.skinToPlayer = skinToPlayer_;
     snapshot.targets = targets_;
     snapshot.targetVisible = targetVisible_;
     snapshot.clientSensorGroup = clientSensorGroup_;
+    snapshot.clientSensorGroupKnown = clientSensorGroupKnown_;
+    snapshot.defaultSensorColor = defaultSensorColor_;
+    snapshot.sensorGroupColors = sensorGroupColors_;
     snapshot.weaponsHud = weaponsHud_;
     snapshot.backpackHud = backpackHud_;
     snapshot.inventoryHud = inventoryHud_;
@@ -1541,11 +1996,16 @@ bool DemoParser::restoreSnapshot(const DemoParserSnapshot& snapshot) {
     currentMission_ = snapshot.currentMission;
     nextChangeIdx_ = snapshot.nextChangeIdx;
     eventLog_ = snapshot.eventLog;
+    commandHud_ = snapshot.commandHud;
+    clockAnchor_ = snapshot.clockAnchor;
     playerInfo_ = snapshot.playerInfo;
     skinToPlayer_ = snapshot.skinToPlayer;
     targets_ = snapshot.targets;
     targetVisible_ = snapshot.targetVisible;
     clientSensorGroup_ = snapshot.clientSensorGroup;
+    clientSensorGroupKnown_ = snapshot.clientSensorGroupKnown;
+    defaultSensorColor_ = snapshot.defaultSensorColor;
+    sensorGroupColors_ = snapshot.sensorGroupColors;
     weaponsHud_ = snapshot.weaponsHud;
     backpackHud_ = snapshot.backpackHud;
     inventoryHud_ = snapshot.inventoryHud;
@@ -1800,6 +2260,15 @@ GameState DemoParser::readGameState(BitStream& bs) {
                 }
                 gs.compressionPoint = gs.cameraPosition;
                 gs.compressionPointUpdated = true;
+            } else if (control && ghostClassIs(control->className,"Turret")) {
+                // Turret::readPacketData follows the ShapeBase energy fields:
+                // state Dormant..DeactivateForReplace, activation, phi, theta.
+                bs.readRangedU32(0,4);
+                auto& aim = gs.controlTurret;
+                aim.activation = bs.readF32();
+                aim.phi = bs.readF32();
+                aim.theta = bs.readF32();
+                aim.present = std::isfinite(aim.activation) && std::isfinite(aim.phi) && std::isfinite(aim.theta);
             } else if (control && control->classId == 25) {
                 // Player::readPacketData: ShapeBase state, movement, view,
                 // optional piloted object, and final movement flags.
@@ -1826,6 +2295,7 @@ GameState DemoParser::readGameState(BitStream& bs) {
                 cu.headZ = gs.controlHeadZ;
                 cu.rotZ = gs.controlRotZ;
                 cu.headInRadians = true;
+                cu.hasMovementFlags = false;
                 cu.allowWarp = false; // readPacketData places the player exactly
                 gs.hasControlRotation = true;
                 if (bs.readFlag()) {
@@ -1860,15 +2330,19 @@ GameState DemoParser::readGameState(BitStream& bs) {
                         // vehicle's readPacketData. Missing this nested
                         // payload shifts the remainder of the packet.
                         bs.readF32(); bs.readF32(); // vehicle energy/recharge
-                        bs.readF32(); bs.readF32(); // steering
-                        const Vec3 vehiclePosition{bs.readF32(), bs.readF32(), bs.readF32()};
-                        gs.compressionPoint = vehiclePosition;
+                        auto& update = gs.controlVehicle;
+                        update.present = true;
+                        update.classId = piloted->classId;
+                        update.steeringYaw = bs.readF32();
+                        bs.readF32(); // steering Y
+                        update.position = bs.readPoint3F();
+                        gs.compressionPoint = update.position;
                         gs.compressionPointUpdated = true;
-                        bs.readF32(); bs.readF32(); bs.readF32(); bs.readF32(); // orientation
-                        bs.readPoint3F(); // linear momentum
+                        update.rotation = {bs.readF32(), bs.readF32(), bs.readF32(), bs.readF32()};
+                        update.linearMomentum = bs.readPoint3F();
                         bs.readPoint3F(); // angular momentum
                         bs.readFlag(); // disable move
-                        bs.readFlag(); // frozen
+                        update.frozen = bs.readFlag();
                         if (piloted->classId == 52) {
                             bs.readFlag(); // braking
                             for (int i = 0; i < 18; ++i) bs.readF32();
@@ -1923,8 +2397,8 @@ void DemoParser::readEvents(BitStream& bs, std::vector<NetEventInfo>& outEvents,
             }
             previousGuaranteedSequence = ev.sequenceNumber;
         }
-        int rawId = bs.readInt(T2Demo::NetEventClassBitSize);
-        ev.classId = rawId + T2Demo::NetEventClassFirst;
+        ev.classId = readDemoEventClass(bs);
+        const int rawId = ev.classId - T2Demo::NetEventClassFirst;
         if (rawId >= 0 && rawId < T2Demo::NetEventClassCount) {
             if (const char* name = V12::eventClassName((size_t)rawId)) ev.eventName = name;
         } else {
@@ -1984,7 +2458,7 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         // as an event while ghosting is activated.
         const int index = bs.readInt(10);
         if (bs.readFlag()) {
-            const int classId = bs.readInt(T2Demo::NetObjectClassBitSize) + T2Demo::NetObjectClassFirst;
+            const int classId = readDemoGhostClass(bs);
             if (bs.isError()) return false;
             std::string className;
             if (const char* name = V12::ghostClassName((size_t)classId)) className = name;
@@ -2025,10 +2499,10 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
             readPath();
         }
     } else if (ev.classId == T2Demo::NetEventClassFirst + 7) { // NetStringEvent
-        const int id = bs.readInt(10);
-        if (bs.readFlag()) {
+        const int id = bs.readInt(bs.tagBits());
+        if (bs.legacy24834() || bs.readFlag()) {
             const std::string value = bs.readString();
-            if (applyEffects && !bs.isError() && id >= 0 && id < 1024) {
+            if (applyEffects && !bs.isError()) {
                 initialBlock.taggedStrings[id] = value;
                 // Targets whose fields arrived ahead of this string.
                 for (auto& [targetId, target] : targets_)
@@ -2074,8 +2548,13 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         }
     } else if (ev.classId == T2Demo::NetEventClassFirst + 20) { // SimTargetAudioEvent
         ev.targetId = bs.readInt(9);
-        bs.readInt(12); // file tag
-        bs.readRangedU32(3, 1026); // audio description ID
+        if (bs.legacy24834()) {
+            bs.readU16(); // file tag
+            if (bs.readFlag()) bs.readInt(11); // audio description ID
+        } else {
+            bs.readInt(12); // file tag
+            bs.readRangedU32(3, 1026); // audio description ID
+        }
         if (bs.readFlag()) {
             const Vec3 position = bs.readCompressedPoint(compressionPoint, 0.5f);
             ev.audioPosition = {position.x, position.y, position.z};
@@ -2116,7 +2595,10 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         const int group = bs.readInt(5);
         if (getenv("TORCH_NET_TRACE"))
             Console::instance().printf(LogLevel::Info, "NET sensor group set: %d (applied=%d)", group, applyEffects ? 1 : 0);
-        if (applyEffects) clientSensorGroup_ = group;
+        if (applyEffects) {
+            clientSensorGroup_ = group;
+            clientSensorGroupKnown_ = true;
+        }
     } else if (ev.classId == T2Demo::NetEventClassFirst + 16) { // SetServerTargetEvent
         if (bs.readFlag()) bs.readInt(9);
         bs.readF32(); bs.readF32(); bs.readF32();
@@ -2124,10 +2606,11 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         ev.hasTargetInfo = true;
         ev.targetId = bs.readInt(9);
         // -1: not in this update.
+        const int emptyTag = bs.legacy24834() ? DemoTargetState::LegacyEmptyTag : DemoTargetState::EmptyTag;
         auto readTag = [&](std::string& value) {
             if (!bs.readFlag()) return -1;
-            const int tag = bs.readFlag() ? bs.readInt(10) : DemoTargetState::EmptyTag;
-            if (tag != DemoTargetState::EmptyTag) {
+            const int tag = bs.readFlag() ? bs.readInt(bs.tagBits()) : emptyTag;
+            if (tag != emptyTag) {
                 auto it = initialBlock.taggedStrings.find(tag);
                 if (it != initialBlock.taggedStrings.end()) value = it->second;
             }
@@ -2148,10 +2631,10 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         if (!applyEffects) return true;
         DemoTargetState& target = targets_[ev.targetId];
         const auto& netStrings = initialBlock.taggedStrings;
-        DemoTargetState::updateString(netStrings, target.name, target.pendingName, nameTag);
-        DemoTargetState::updateString(netStrings, target.skin, target.pendingSkin, skinTag);
-        DemoTargetState::updateString(netStrings, target.skinPref, target.pendingSkinPref, skinPrefTag);
-        DemoTargetState::updateString(netStrings, target.type, target.pendingType, typeTag);
+        DemoTargetState::updateString(netStrings, target.name, target.pendingName, nameTag, emptyTag);
+        DemoTargetState::updateString(netStrings, target.skin, target.pendingSkin, skinTag, emptyTag);
+        DemoTargetState::updateString(netStrings, target.skinPref, target.pendingSkinPref, skinPrefTag, emptyTag);
+        DemoTargetState::updateString(netStrings, target.type, target.pendingType, typeTag, emptyTag);
         if (ev.targetSensorGroup >= 0) target.sensorGroup = ev.targetSensorGroup;
         if (ev.targetDataBlockId != -2) target.dataBlockId = ev.targetDataBlockId;
         if (ev.hasTargetRenderFlags) {
@@ -2309,7 +2792,8 @@ static void readShapeBaseData(BitStream& bs, bool isInitial, GhostEntry* entry =
                     }
                 }
                 if (bs.readFlag()) {
-                    if (bs.readFlag()) bs.readInt(10);
+                    if (bs.legacy24834()) bs.readU16();
+                    else if (bs.readFlag()) bs.readInt(10);
                     else {
                         std::string value = bs.readString();
                         if (entry && entry->skinName.empty() && !value.empty())
@@ -2534,7 +3018,10 @@ static void readVehicleData(BitStream& bs, bool isInitial, const Vec3& cp, Ghost
         }
         bs.readPoint3F(); // angMomentum
     }
-    if (bs.readFlag()) bs.readFloat(8); // EnergyMask
+    if (bs.readFlag()) { // EnergyMask; absence leaves the previous value alone
+        const float energy = bs.readFloat(8);
+        if (entry) entry->energy = energy * 100.0f;
+    }
 }
 
 static void readFlyingVehicleData(BitStream& bs, bool isInitial, const Vec3& cp, GhostEntry* entry) {
@@ -2653,6 +3140,7 @@ static void readMissionMarkerData(BitStream& bs, bool isInitial, const Vec3& cp,
     if (bs.readFlag()) {
         if (entry) {
             entry->position = bs.readPoint3F();
+            entry->hasPosition = true;
             const float qx = bs.readF32();
             const float qy = bs.readF32();
             const float qz = bs.readF32();
@@ -2677,9 +3165,18 @@ static void readSpawnSphereData(BitStream& bs, bool isInitial, const Vec3& cp, G
 
 static void readWayPointData(BitStream& bs, bool isInitial, const Vec3& cp, GhostEntry* entry) {
     readMissionMarkerData(bs, isInitial, cp, entry);
-    if (bs.readFlag()) bs.readString();
-    if (bs.readFlag()) bs.readS32();
-    if (bs.readFlag()) bs.readFlag();
+    if (bs.readFlag()) {
+        auto name = bs.readString();
+        if (entry) entry->waypoint.name = std::move(name);
+    }
+    if (bs.readFlag()) {
+        const int32_t team = bs.readS32();
+        if (entry) entry->waypoint.team = team;
+    }
+    if (bs.readFlag()) {
+        const bool hidden = bs.readFlag();
+        if (entry) entry->waypoint.hidden = hidden;
+    }
 }
 
 static void readProjectileData(BitStream& bs, bool isInitial, const Vec3& cp, GhostEntry* entry) {
@@ -2952,7 +3449,7 @@ static void readLinearProjectileData(BitStream& bs, bool isInitial, const Vec3& 
     if (bs.readFlag()) { // InitialUpdateMask
         if (bs.readFlag()) { // hidden/already exploded
             Vec3 expPos = bs.readCompressedPoint(cp);
-            Vec3 normal = bs.readNormalVector(14);
+            Vec3 normal = bs.readNormalVector(bs.legacy24834() ? 10 : 14);
             const bool endedWithDecal = bs.readFlag();
             DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
                 entry ? entry->datablockId : -1, endedWithDecal, entry && entry->clientExploded});
@@ -2960,7 +3457,7 @@ static void readLinearProjectileData(BitStream& bs, bool isInitial, const Vec3& 
         } else { // live projectile
             if (entry) entry->position = bs.readCompressedPoint(cp);
             else bs.readCompressedPoint(cp);
-             Vec3 dir = bs.readNormalVector(14); // direction
+             Vec3 dir = bs.readNormalVector(bs.legacy24834() ? 10 : 14); // direction
             if (entry && (dir.x != 0 || dir.y != 0 || dir.z != 0)) {
                 float yaw = atan2f(dir.x, dir.y);
                 entry->rotation = torqueYawQuaternion(yaw);
@@ -2992,7 +3489,7 @@ static void readLinearProjectileData(BitStream& bs, bool isInitial, const Vec3& 
         }
     } else { // non-initial: explosion
         Vec3 expPos = bs.readCompressedPoint(cp);
-        Vec3 normal = bs.readNormalVector(14);
+        Vec3 normal = bs.readNormalVector(bs.legacy24834() ? 10 : 14);
         bs.readFlag();
         DemoParser::s_pendingExplosions.push_back({expPos, normal, 0.0f,
             entry ? entry->datablockId : -1, false, entry && entry->clientExploded});
@@ -3648,11 +4145,21 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial, const
     // A decoded ghost payload establishes a position even when that position
     // is the valid world origin. Do not make renderers infer validity from
     // the coordinate value.
-    if (entry) entry->hasPosition = true;
+    // A WayPoint has no drawable position until its MissionMarker transform
+    // arrives; a name-only or visibility update must not create one at (0,0,0).
+    if (entry && cn != "WayPoint") entry->hasPosition = true;
     return true;
 }
 
-void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, int seqNumber, const Vec3* compressionPoint) {
+void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, int seqNumber,
+                            const Vec3* compressionPoint,
+                            std::vector<V12::ObserverDemoRecording::GhostRecord>* lifetime) {
+    using Operation = V12::ObserverDemoRecording::GhostRecord::Operation;
+    const auto noteLifetime = [&](int index, unsigned begin, Operation operation) {
+        if (lifetime && !bs.isError())
+            lifetime->push_back({static_cast<unsigned>(index), begin,
+                                 static_cast<unsigned>(bs.getCurPos()), operation});
+    };
     const Vec3 cp = compressionPoint ? *compressionPoint : Vec3{};
     if (!bs.readFlag()) return;
     int idSize = bs.readInt(3) + 3;
@@ -3666,12 +4173,15 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
     // The update being read when the stream runs out (the malformed report).
     int failIndex = -1, failClass = -1, failStart = -1;
     bool failNew = false;
-    while (bs.readFlag() && !bs.isError() && (int)outGhosts.size() < maxGhosts) {
+    while (true) {
+        const auto recordStart = static_cast<unsigned>(bs.getCurPos());
+        if (!bs.readFlag() || bs.isError() || (int)outGhosts.size() >= maxGhosts) break;
         GhostUpdate gu{};
         gu.index = bs.readInt(idSize);
         if (bs.isError()) break;
         if (bs.readFlag()) {
             gu.type = GhostUpdate::Delete;
+            noteLifetime(gu.index, recordStart, Operation::Delete);
             ghostTracker.deleteGhost(gu.index);
             if (gu.index >= 0 && gu.index < 1024) ghostDeletedSeq_[gu.index] = packetsSeen_;
             continue;
@@ -3679,7 +4189,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
         bool isNew = !ghostTracker.hasGhost(gu.index);
         if (isNew) {
             gu.type = GhostUpdate::Create;
-            gu.classId = bs.readInt(T2Demo::NetObjectClassBitSize) + T2Demo::NetObjectClassFirst;
+            gu.classId = readDemoGhostClass(bs);
             if (!V12::ghostClassName((size_t)gu.classId))
                 Console::instance().printf(LogLevel::Error,
                     "Demo: first unknown packet ghost seq=%d index=%d class=%d bit=%d",
@@ -3719,6 +4229,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
             break;
         }
         gu.updateBitsEnd = bs.getCurPos();
+        noteLifetime(gu.index, recordStart, isNew ? Operation::Create : Operation::Update);
         // A TargetMask update may have moved the ghost off its target.
         if (entry) applyTarget(*entry);
         outGhosts.push_back(gu);
@@ -3789,11 +4300,58 @@ void DemoParser::recordParseFault(const char* stage, int blockIndex) {
         "Demo: parse fault (%s); later packets are dropped", parseFault_.c_str());
 }
 
+void DemoParser::applyRecordedCommandHud(const PacketData& packet, double seconds) {
+    auto& markers = commandHud_.markers;
+    auto expire = [seconds](const auto& marker) {
+        return !marker.assigned && seconds > marker.receivedAt + RecordedCommandMarker::OfferLifetime;
+    };
+    if (!markers.empty()) std::erase_if(markers, expire);
+    for (const auto& ev : packet.events) {
+        if (ev.ghostMessage == 2 || ev.resetClientTargets >= 0) commandHud_ = {};
+        if (!ev.arguments.empty()) {
+            if (ev.arguments[0] == "TaskInfo" && ev.arguments.size() >= 5)
+                commandHud_.pendingDescription = stripDemoColorCodes(ev.arguments[4]);
+            else if (ev.arguments[0] == "ResetTaskList" || ev.arguments[0] == "MissionEnd")
+                commandHud_ = {};
+        }
+        if (ev.hasTargetFree)
+            std::erase_if(markers, [&](const auto& marker) { return marker.targetId == ev.targetId; });
+        if (ev.removeClientTargetType == 0 || ev.removeClientTargetType == 1)
+            std::erase_if(markers, [&](const auto& marker) { return marker.assigned == (ev.removeClientTargetType == 0); });
+        if (!ev.hasTargetTo) continue;
+        // The stock list has one assignment and up to 15 outstanding offers.
+        // An accepted order replaces its temporary offer as well.
+        if (ev.targetToAssign)
+            std::erase_if(markers, [&](const auto& marker) {
+                return marker.assigned || (ev.targetToId >= 0 && marker.targetId == ev.targetToId) ||
+                    (ev.targetToId < 0 && marker.targetId < 0 && !commandHud_.pendingDescription.empty() &&
+                     marker.text == commandHud_.pendingDescription);
+            });
+        else if (std::count_if(markers.begin(), markers.end(), [](const auto& m) { return !m.assigned; }) >= 15)
+            markers.erase(std::find_if(markers.begin(), markers.end(), [](const auto& m) { return !m.assigned; }));
+        markers.push_back({seconds, ev.targetToId, ev.targetToAssign, ev.targetToHasPosition,
+                           ev.targetToPosition, commandHud_.pendingDescription});
+    }
+    if (std::none_of(markers.begin(), markers.end(), [](const auto& m) { return m.targetId >= 0; })) return;
+    // Scoped objects supply the current position. If one drops out of scope
+    // retain the recorded/last known position; never draw at a fabricated origin.
+    for (int index : ghostTracker.getAllIndices()) {
+        const auto* ghost = ghostTracker.getGhost(index);
+        if (!ghost || ghost->targetId < 0 || !ghost->hasPosition) continue;
+        for (auto& marker : markers) {
+            if (marker.targetId != ghost->targetId) continue;
+            marker.position = ghost->position;
+            marker.hasPosition = true;
+        }
+    }
+}
+
 PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIndex) {
     parsingBlockIndex_ = blockIndex;
-    s_packetTime = blockIndex >= 0 ? T2Demo::playbackBlockTime(blockIndex, getMoveTicksBefore()) : 0.0f;
+    s_packetTime = blockIndex >= 0 ? playbackEventTime(blockIndex) : 0.0f;
     PacketData pd{};
     BitStream bs(data, size);
+    bs.setLegacy24834(header.protocolVersion == T2Demo::Legacy24834Tag);
     pd.dnetHeader = readDnetHeader(bs);
     if (bs.isError()) {
         Console::instance().printf(LogLevel::Error,
@@ -3808,7 +4366,19 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         return pd;
     }
     bool dispatchData = false;
-    if (!applyProtocolHeader(pd.dnetHeader, dispatchData)) {
+    if (bs.legacy24834()) {
+        // These are incoming packets captured by the game's demo writer, not
+        // live traffic. The recording doesn't represent a sender we can ACK:
+        // applying live ACK windows drops good data from retail fixtures.
+        if (!pd.dnetHeader.gameFlag || pd.dnetHeader.ackByteCount > 4 ||
+            pd.dnetHeader.packetType > 2) {
+            recordParseFault("legacy packet header", blockIndex);
+            return pd;
+        }
+        dispatchData = pd.dnetHeader.packetType == 0;
+        ++packetsParsed;
+        ++packetsSeen_;
+    } else if (!applyProtocolHeader(pd.dnetHeader, dispatchData)) {
         Console::instance().printf(LogLevel::Error,
             "Demo: rejected packet header seq=%d ack=%d type=%d at bit=%d (block=%d)",
             pd.dnetHeader.seqNumber, pd.dnetHeader.highestAck,
@@ -3816,6 +4386,11 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         return pd;
     }
     if (!dispatchData) return pd;
+    const size_t payloadStart = bs.getCurPos();
+    std::vector<V12BitStream::StringSpan> liveRecordingStrings;
+    auto* trace = live_ && liveRecorder_.needsSeed() ? &liveRecordingStrings : nullptr;
+    const ScopedStringTrace scopedTrace(bs, trace);
+    bs.traceStrings(trace);
     if (bs.readFlag()) { bs.readInt(10); bs.readInt(10); }
     if (bs.readFlag()) { bs.readInt(10); bs.readInt(10); }
     bs.setStringBufferEnabled(true);
@@ -3828,6 +4403,7 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
             "Demo: malformed packet seq=%d at game state bit=%d/%d (block=%d)",
             pd.dnetHeader.seqNumber, bs.getCurPos(), bs.getMaxPos(), blockIndex);
         bs.setStringBufferEnabled(false);
+        if (live_) liveRecorder_.invalidate();
         recordParseFault("gameState", blockIndex);
         return pd;
     }
@@ -3839,11 +4415,15 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
             "Demo: malformed or unsupported event section seq=%d at bit=%d/%d (block=%d)",
             pd.dnetHeader.seqNumber, bs.getCurPos(), bs.getMaxPos(), blockIndex);
         bs.setStringBufferEnabled(false);
+        if (live_) liveRecorder_.invalidate();
         recordParseFault("event", blockIndex);
         return pd;
     }
-    readGhosts(bs, pd.ghosts, pd.dnetHeader.seqNumber, &pd.gameState.compressionPoint);
+    std::vector<V12::ObserverDemoRecording::GhostRecord> lifetime;
+    readGhosts(bs, pd.ghosts, pd.dnetHeader.seqNumber, &pd.gameState.compressionPoint,
+               live_ && (liveRecorder_.ready() || liveRecorder_.recording()) ? &lifetime : nullptr);
     bs.setStringBufferEnabled(false);
+    if (bs.legacy24834() && bs.getRemainingBits() > 7) bs.fail();
     if (bs.isError()) {
         // What preceded the ghosts: a desync upstream shows as a bad first ghost.
         std::string events;
@@ -3852,10 +4432,134 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
             "Demo: packet seq=%d game state ended at bit %d, events [%s ] at bits %d-%d",
             pd.dnetHeader.seqNumber, gameStateEnd, events.c_str(), gameStateEnd, eventsEnd);
         recordParseFault("ghost", blockIndex);
+    } else if (pd.gameState.controlVehicle.present) {
+        // The locally controlled vehicle sends a control shortcut instead
+        // of its usual PositionMask. Both a live pilot and a demo recorder
+        // need this full transform for the vehicle and its mounted eye.
+        const auto& update = pd.gameState.controlVehicle;
+        if (GhostEntry* v = ghostTracker.getMutableGhost(pd.gameState.controlPilotedGhostIndex);
+            v && v->classId == update.classId) {
+            v->position = update.position;
+            v->hasPosition = true;
+            v->rotation = update.rotation;
+            v->hasRotation = true;
+            v->linearMomentum = update.linearMomentum;
+            v->hasLinearMomentum = true;
+            v->steeringYaw = update.steeringYaw;
+            v->hasSteering = true;
+            v->frozen = update.frozen;
+        }
     }
-    if (blockIndex >= 0) {
-        const double blockTime = T2Demo::playbackBlockTime(blockIndex, getMoveTicksBefore());
+    if (!bs.isError() && pd.gameState.controlTurret.present) {
+        const auto& aim = pd.gameState.controlTurret;
+        if (GhostEntry* t = ghostTracker.getMutableGhost(pd.gameState.controlObjectGhostIndex);
+            t && ghostClassIs(t->className,"Turret")) {
+            float thetaMin = 45.0f, thetaMax = 135.0f;
+            if (const auto db = initialBlock.dataBlocks.find(t->datablockId);
+                db != initialBlock.dataBlocks.end() && db->second.decoded.hasTurretTheta) {
+                thetaMin = db->second.decoded.turretThetaMin;
+                thetaMax = db->second.decoded.turretThetaMax;
+            }
+            t->hasTurretAim = true;
+            t->turretActivation = std::clamp(aim.activation,0.0f,1.0f);
+            t->turretPhi = aim.phi/360.0f;
+            t->turretTheta = std::clamp((aim.theta-thetaMin)/std::max(1.f,thetaMax-thetaMin),0.f,1.f);
+        }
+    }
+    if (live_ && !bs.isError()) {
+        std::vector<std::array<unsigned, 3>> dbs;
+        std::vector<std::array<unsigned, 4>> ghosts;
+        unsigned epoch = 0;
+        bool startupComplete = false, boundary = false, privateMessage = false;
         for (const auto& event : pd.events) {
+            if (event.guaranteed) {
+                const unsigned delta = (event.sequenceNumber - liveRecordingNextEvent_) & 127u;
+                if (delta >= 64) continue; // duplicate reliable event
+                if (delta != 0) {
+                    if (std::getenv("TORCH_RECORD_TRACE"))
+                        fprintf(stderr, "RECORD: reliable gap block=%d next=%u event=%d class=%d\n",
+                                blockIndex, liveRecordingNextEvent_, event.sequenceNumber, event.classId);
+                    liveRecorder_.invalidate();
+                    break;
+                }
+                ++liveRecordingNextEvent_;
+            }
+            const int id = event.classId - T2Demo::NetEventClassFirst;
+            if (id == 19 && liveRecorder_.needsSeed()) {
+                BitStream fields(data, size, event.dataBitsStart);
+                if (fields.readFlag())
+                    dbs.push_back({static_cast<unsigned>(fields.readInt(11)),
+                                   static_cast<unsigned>(event.dataBitsStart),
+                                   static_cast<unsigned>(event.dataBitsEnd)});
+            }
+            if (id == 3 && liveRecorder_.needsSeed()) {
+                BitStream fields(data, size, event.dataBitsStart);
+                const unsigned index = fields.readInt(10);
+                if (fields.readFlag()) {
+                    const unsigned classId = fields.readInt(7);
+                    ghosts.push_back({index, classId, static_cast<unsigned>(fields.getCurPos()),
+                                      static_cast<unsigned>(event.dataBitsEnd)});
+                }
+            }
+            if (event.ghostMessage == 3) epoch = event.ghostSequence;
+            if (event.ghostMessage == 0) startupComplete = true;
+            // We do not serialize two mission epochs into a single capture.
+            if (event.ghostMessage == 2 || (event.ghostMessage == 3 && !liveRecorder_.needsSeed()))
+                boundary = true;
+            if (id == 20 || id == 22) privateMessage = true;
+            if (id == 9)
+                for (size_t i = 0; i < std::min<size_t>(2, event.arguments.size()); ++i) {
+                    const auto& name = event.arguments[i];
+                    if (name == "ChatMessage" || name == "CannedChatMessage" || name == "TeamMessage" ||
+                        name == "ServerChatMessage" || name == "ServerMessageChat" || name == "ServerMessageTeam")
+                        privateMessage = true;
+                }
+        }
+        const auto& gs = pd.gameState;
+        if (gs.cameraFov > 0) liveRecordingFov_ = gs.cameraFov;
+        const bool wasReady = liveRecorder_.ready(), wasWaiting = liveRecorder_.needsSeed();
+        liveRecorder_.livePacket({data, size}, payloadStart, liveRecordingStrings,
+            initialBlock.taggedStrings, dbs, ghosts, ghostTracker.size(),
+            gs.compressionPoint.x == 0 && gs.compressionPoint.y == 0 && gs.compressionPoint.z == 0,
+            liveRecordingNextEvent_, epoch, startupComplete,
+            gs.hasControlRotation && gs.controlPlayer.hasPosition,
+            privateMessage, boundary, liveRecordingFirstPerson_, liveRecordingFov_, lifetime);
+        if (std::getenv("TORCH_RECORD_TRACE") &&
+                (startupComplete || boundary || wasReady != liveRecorder_.ready() ||
+                 wasWaiting != liveRecorder_.needsSeed() ||
+                 (gs.hasControlRotation && gs.controlPlayer.hasPosition && blockIndex % 31 == 0)))
+            fprintf(stderr, "RECORD: block=%d ready=%d>%d waiting=%d>%d ghostcount=%d dbpacket=%zu ghostpacket=%zu epoch=%u startup=%d priv=%d boundary=%d player=%d cp=(%f,%f,%f)\n",
+                blockIndex, wasReady, liveRecorder_.ready(), wasWaiting, liveRecorder_.needsSeed(),
+                ghostTracker.size(), dbs.size(), ghosts.size(), epoch, startupComplete,
+                privateMessage, boundary, gs.hasControlRotation && gs.controlPlayer.hasPosition,
+                gs.compressionPoint.x, gs.compressionPoint.y, gs.compressionPoint.z);
+    } else if (live_ && bs.isError()) {
+        liveRecorder_.invalidate();
+    }
+    // Some recordings start on a camera (e.g. before the round begins)
+    // and acquire a Player in the timed stream. Do not infer a team for
+    // cameras, spectators, or a live connection; explicit events take priority.
+    if (!live_ && pd.gameState.controlObjectDirty)
+        seedDemoSensorGroup(ghostTracker.getGhost(pd.gameState.controlObjectGhostIndex));
+    if (blockIndex >= 0) {
+        const double blockTime = playbackEventTime(blockIndex);
+        if (!live_) applyRecordedCommandHud(pd, blockTime);
+        if (!live_ && !bs.isError())
+            for (const auto& event : pd.events)
+                if (event.classId == T2Demo::NetEventClassFirst + 9)
+                    applyRecordedRosterCommand(event.rawArguments.empty() ? event.arguments : event.rawArguments);
+        for (const auto& event : pd.events) {
+            // File replay, block seek and rewind all decode the same packets.
+            // Reduce recorded HUD commands here without invoking historical
+            // script callbacks, presentation effects, or audio.
+            if (!live_ && !bs.isError() && event.classId == T2Demo::NetEventClassFirst + 9 &&
+                !event.arguments.empty() && event.arguments[0] != "ServerMessage")
+                handleHudRemoteCommand(event.arguments[0], event.arguments);
+            if (!live_ && !bs.isError() && event.arguments.size() >= 5 &&
+                event.arguments[0] == "ServerMessage" && event.arguments[1] == "MsgSystemClock") {
+                if (auto anchor = HudClock::recordedAnchor(blockTime, event.arguments[4], 1000.0))
+                    clockAnchor_ = anchor;
+            }
             if (event.message.empty()) continue;
             DemoTimedEvent timeline;
             timeline.time = blockTime;

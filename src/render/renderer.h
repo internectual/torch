@@ -435,6 +435,12 @@ struct TerrainBlock {
     // beyond the mission's emptySquares override and must survive save/load.
     std::vector<uint8_t> terrainAttributes;
     std::vector<MeshData> meshes;
+    struct RenderTile {
+        Point3F lo{}, hi{};
+        uint32_t firstIndex = 0, indexCount = 0;
+    };
+    std::vector<RenderTile> renderTiles;
+
     std::vector<Texture> detailTextures;
     // TerrainBlock.detailTexture: one texture drawn over the terrain near the
     // eye after fog, 62 texels per metre across the block.
@@ -455,10 +461,17 @@ struct TerrainBlock {
     std::vector<std::string> textureNames;
     bool loaded = false;
 
+    // Tile indices in world +X/+Z, inclusive. Only repeat blocks that the
+    // mission area actually needs; the central block remains at index zero.
+    std::array<int, 4> repeatBlocks{};
+    void coverMissionArea(float minX, float minZ, float maxX, float maxZ);
     bool contains(float wx, float wz) const {
         if (size < 2 || squareSize <= 0.0f) return false;
-        return wx >= worldOffset.x && wx <= worldOffset.x + size * squareSize &&
-               wz <= worldOffset.z && wz >= worldOffset.z - size * squareSize;
+        const float span = size * squareSize;
+        return wx >= worldOffset.x + repeatBlocks[0] * span &&
+               wx <= worldOffset.x + (repeatBlocks[1] + 1) * span &&
+               wz >= worldOffset.z + (repeatBlocks[2] - 1) * span &&
+               wz <= worldOffset.z + repeatBlocks[3] * span;
     }
 
     float sampleHeight(float wx, float wz) const;

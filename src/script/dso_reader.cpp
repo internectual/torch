@@ -149,12 +149,14 @@ bool DSOReader::read(const uint8_t* data, size_t size, DSOFile& out) {
     // Version (u32 LE)
     out.version = readU32(ptr, remaining);
     Console::instance().printf(LogLevel::Debug, "DSO version: %u", out.version);
-    // The retail loader rejects a script whose marker is not its build's (0xae for 25034, 0x8c for
-    // 24834). Reading older bytecode is still being researched, so only note a mismatch here.
-    if (out.version != T2Version::dsoMarker())
-        Console::instance().printf(LogLevel::Warn, "DSO marker 0x%x%s%s does not match the targeted build (0x%x)",
-            (unsigned)out.version, *T2Version::nameForDsoMarker(out.version) ? " from build " : "",
-            T2Version::nameForDsoMarker(out.version), (unsigned)T2Version::dsoMarker());
+    // The retail loader requires its own marker. Torch chooses the opcode
+    // map from the file and can load supported scripts from other builds.
+    if (out.version != T2Version::dsoMarker()) {
+        const char* build = T2Version::nameForDsoMarker(out.version);
+        Console::instance().printf(*build ? LogLevel::Debug : LogLevel::Warn,
+            "DSO marker 0x%x%s%s does not match the targeted build (0x%x)",
+            (unsigned)out.version, *build ? " from build " : "", build, (unsigned)T2Version::dsoMarker());
+    }
 
     // Global string table
     if (!readStringTable(ptr, remaining, out.globalStrings)) return false;

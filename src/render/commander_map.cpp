@@ -41,6 +41,11 @@ DemoParser* connection() {
     return parser && (g.isLiveClient() || g.isDemoPlaying()) ? parser : nullptr;
 }
 
+int viewSensorGroup(const DemoParser& parser) {
+    const int orbit = game().getObservedGhostIndex();
+    return parser.commanderSensorGroup(orbit >= 0 ? orbit : game().getControlGhostIndex());
+}
+
 ColorF colorBytes(uint32_t packed) {
     return {(packed & 0xff) / 255.0f, ((packed >> 8) & 0xff) / 255.0f, ((packed >> 16) & 0xff) / 255.0f,
             ((packed >> 24) & 0xff) / 255.0f};
@@ -497,8 +502,8 @@ void CommanderMap::updateEntries() {
     if (!parser) return;
     syncTargets();
     const uint32_t now = virtualMs();
-    const int myGroup = parser->clientSensorGroup();
     const int ctrlGhost = game().getControlGhostIndex();
+    const int myGroup = viewSensorGroup(*parser);
     // TargetInfo::targetObject: the ghost that set the target (ids 32 and up).
     std::array<int, HudBase> objectOf;
     objectOf.fill(-1);
@@ -527,13 +532,22 @@ void CommanderMap::updateEntries() {
                 e.hasObject = true;
                 if (EngineClasses::isA(obj->className, "Player")) e.flags |= PlayerFlag;
                 e.icon = db->cmdIconRef ? CommanderIcons::fromDataBlock(db->cmdIconRef) : nullptr;
-                e.typeTag = tagOf(ti->second.type);
-                if (isTypeVisible(e.typeTag)) e.flags |= TypeVisibleFlag;
-                e.sensorGroup = ti->second.sensorGroup;
                 e.flags |= InitFlag;
             }
+            // Target metadata can arrive after its ghost, or change when a
+            // player changes teams. Don't tie it to the ghost's lifetime.
+            e.typeTag = tagOf(ti->second.type);
+            e.sensorGroup = ti->second.sensorGroup;
+            e.flags = (e.flags & ~TypeVisibleFlag) |
+                      (isTypeVisible(e.typeTag) ? static_cast<uint32_t>(TypeVisibleFlag) : 0u);
+            // Demo packets carry visibility deltas; the opening baseline
+            // is not restored. A scoped friendly has a real recorded
+            // position and can be drawn without revealing unseen enemies.
+            const bool scopedFriendly = game().isDemoPlaying() && myGroup > 0 &&
+                                        ti->second.sensorGroup == myGroup && obj->hasPosition;
             e.flags = (e.flags & ~VisibleFlag) |
-                      (parser->isTargetVisibleToSensor(e.id) ? static_cast<uint32_t>(VisibleFlag) : 0u);
+                      (parser->isTargetVisibleToSensor(e.id) || scopedFriendly ?
+                          static_cast<uint32_t>(VisibleFlag) : 0u);
             e.hudRef = -1;
             e.flags &= ~TaskTargetFlag;
             e.flags = (e.flags & ~FriendlyFlag) |
@@ -809,6 +823,20 @@ void CommanderMap::followLastSelected() {
     }
 }
 
+void CommanderMap::centerOnPlayer() {
+    DemoParser* parser = connection();
+    if (!parser) return;
+    const auto& tracker = parser->getGhostTracker();
+    const GhostEntry* actor = tracker.getGhost(game().getControlGhostIndex());
+    if ((!actor || !EngineClasses::isA(actor->className,"Player")) && game().getObservedGhostIndex() >= 0)
+        actor = tracker.getGhost(game().getObservedGhostIndex());
+    if (!actor || !actor->hasPosition || !EngineClasses::isA(actor->className,"Player")) return;
+    camPos_[0] = actor->position.x;
+    camPos_[1] = actor->position.y;
+    followId_ = actor->targetId;
+    clampCamera();
+}
+
 // --- camera -----------------------------------------------------------------------
 
 void CommanderMap::resetCamera() {
@@ -921,6 +949,13 @@ void CommanderMap::updateCamera() {
     lastTime_ = now;
 }
 
+void CommanderMap::applyZoomTap(uint32_t started, int direction) {
+    if (virtualMs()-started >= 100u) return; // held inputs already integrate per frame
+    const float h = std::max(1.0f,desiredZ_-boxMin_[2]+fieldF("cameraOffset",10.0f));
+    desiredZ_ = std::clamp(desiredZ_ + h*.14f*direction,boxMin_[2],std::max(boxMin_[2],boxMax_[2]));
+    camPos_[2] = std::max(desiredZ_,ceiling_);
+}
+
 void CommanderMap::updateMouseDrag() {
     if ((mouseState_ & 8) && mouseMode_ == 1 && (mouseState_ & 1)) {
         if (grabValid_) {
@@ -937,8 +972,9 @@ void CommanderMap::updateMouseDrag() {
                 camPos_[2] = grabPoint_[2] - d[2] * t;
             }
         } else {
-            camPos_[0] = camPos_[0] - (float)(curEvent_.x - lastEvent_.x) * 0.5f;
-            camPos_[1] = camPos_[1] - (float)(lastEvent_.y - curEvent_.y) * 0.5f;
+            const float metersPerPixel = 2.0f*std::max(1.0f,desiredZ_-boxMin_[2])/std::max(1.0f,viewport_[3]);
+            camPos_[0] -= (float)(curEvent_.x-lastEvent_.x)*metersPerPixel;
+            camPos_[1] += (float)(curEvent_.y-lastEvent_.y)*metersPerPixel;
         }
     }
     lastEvent_ = curEvent_;
@@ -1078,7 +1114,8 @@ void CommanderMap::renderSensors() {
     const bool renderAll = fieldB("renderSensors", false);
     for (int i = head_; i != -1; i = entries_[i].next) {
         Entry& e = entries_[i];
-        if (e.kind != 0 || (e.flags & (FriendlyFlag | InitFlag)) != (FriendlyFlag | InitFlag)) continue;
+        constexpr uint32_t drawable = FriendlyFlag | InitFlag | PositionFlag | VisibleFlag;
+        if (e.kind != 0 || (e.flags & drawable) != drawable) continue;
         const GhostEntry* ghost = e.ghost >= 0 ? parser->getGhostTracker().getGhost(e.ghost) : nullptr;
         if (!ghost || !EngineClasses::isA(ghost->className, "ShapeBase")) continue;
         const V12::DecodedDataBlock* db = dataBlock(ghost->datablockId);
@@ -1183,7 +1220,7 @@ void CommanderMap::renderIcons(float, float) {
     if (!parser || !ctl_) return;
     auto& r = Engine::instance().renderer();
     const uint32_t now = virtualMs();
-    const int myGroup = parser->clientSensorGroup();
+    const int myGroup = viewSensorGroup(*parser);
     std::vector<Entry*> edgeList, selList, playerList;
     const bool edges = fieldB("enableEdgeMarkers", true);
     const ColorF selectedColor = fieldColor("selectedObjectColor", {1, 0, 1, 128 / 255.0f});
@@ -1455,6 +1492,7 @@ void CommanderMap::onMouseDown(GuiControl& ctl, const GuiEvent& ev) {
             if (!mod || !(entries_[i].flags & PlayerFlag)) setSelected(entries_[i], false, true);
         lastSelected_ = -1;
     } else if (mouseMode_ == 2) {
+        zoomLeftDown_ = virtualMs();
         moveBits_ |= 0x10;
     } else if (mouseMode_ == 1) {
         const float scr[3] = {(float)ev.x, (float)ev.y, 1.0f};
@@ -1506,11 +1544,12 @@ void CommanderMap::onMouseUp(GuiControl& ctl, const GuiEvent& ev) {
                 Entry* hit = hitTest(ev.x, ev.y);
                 if (hit && (hit->flags & InitFlag)) setSelected(*hit, !(hit->flags & SelectedFlag), true);
             }
-        } else if (mouseMode_ == 2)
-            moveBits_ |= 0x10;
+        } else if (mouseMode_ == 2) {
+            applyZoomTap(zoomLeftDown_,-1);
+        }
         GuiShared::mouseUnlock(&ctl);
     }
-    moveBits_ = 0;
+    moveBits_ &= ~0x10u;
     if (mouseState_ & 8) cursorForMode();
     curEvent_ = ev;
     mouseState_ &= ~1u;
@@ -1522,8 +1561,10 @@ void CommanderMap::onRightMouseDown(GuiControl& ctl, const GuiEvent& ev) {
     if (mouseMode_ == 0) {
         Entry* hit = hitTest(ev.x, ev.y);
         rightClickId_ = hit && hit->hasObject ? hit->id : -1;
-    } else if (mouseMode_ == 2)
+    } else if (mouseMode_ == 2) {
+        zoomRightDown_ = virtualMs();
         moveBits_ |= 0x20;
+    }
     GuiShared::mouseLock(&ctl);
 }
 
@@ -1533,7 +1574,9 @@ void CommanderMap::onRightMouseUp(GuiControl& ctl, const GuiEvent& ev) {
     DemoParser* parser = connection();
     auto* ts = ScriptEngine::instance().ts();
     if (parser && ts) {
-        if (mouseMode_ == 2) moveBits_ &= ~0x20u;
+        if (mouseMode_ == 2) {
+            if (mouseState_ & 2) applyZoomTap(zoomRightDown_,1);
+        }
         else if (mouseMode_ == 0 && !(mouseState_ & 4)) {
             const float scr[3] = {(float)ev.x, (float)ev.y, 1.0f};
             float world[3];
@@ -1588,7 +1631,7 @@ void CommanderMap::onRightMouseUp(GuiControl& ctl, const GuiEvent& ev) {
             }
         }
     }
-    moveBits_ = 0;
+    moveBits_ &= ~0x20u;
     if (mouseState_ & 8) cursorForMode();
     mouseState_ &= ~2u;
 }
@@ -1632,6 +1675,15 @@ void registerCommanderNatives(TorqueScript& ts) {
     ts.registerNative("GuiCommanderMap::followLastSelected", [map](const Args& args) -> VMValue {
         if (CommanderMap* m = map(args)) m->followLastSelected();
         return VMValue("");
+    });
+    // The stock popup compares each target's group with ServerConnection.getSensorGroup() to pick
+    // the friendly or enemy task list. A recording has no ServerConnection object, so without this
+    // the call yields -1 and every target looks hostile. Returns the group the map colours by, which
+    // for a live connection is the same value GameConnection::getSensorGroup gives.
+    ts.registerNative("ServerConnection::getSensorGroup", [](const Args&) -> VMValue {
+        if (!Engine::instance().hasGame()) return VMValue(-1);
+        const DemoParser* parser = connection();
+        return VMValue((int32_t)(parser ? viewSensorGroup(*parser) : -1));
     });
     ts.registerNative("GuiCommanderMap::resetCamera", [map](const Args& args) -> VMValue {
         if (CommanderMap* m = map(args)) m->resetCamera();

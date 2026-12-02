@@ -1,6 +1,7 @@
 #include "net/v12_datablocks.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 using Stream = V12BitStream;
@@ -319,27 +320,10 @@ void splash(Stream& s) {
     if (d) { d->hasSplash = true; d->splash = std::move(value); }
 }
 
+// Retail 25034 DecalData::unpackData (Linux 0x082076b8) reads two
+// floats and a string. The 7-bit wire class and absolute demo class
+// differ only by the registry offset, not by payload layout.
 void decal(Stream& s) {
-    auto* d = activeDecoded;
-    const std::string texture = s.readString();
-    const int32_t lifetime = s.readSigned(32);
-    const int32_t fadeTime = s.readSigned(32);
-    const uint32_t rows = s.readUnsigned(8);
-    const uint32_t cols = s.readUnsigned(8);
-    const bool randomize = s.readFlag();
-    const bool renderPriority = s.readFlag();
-    if (d) {
-        d->hasDecal = true;
-        d->decal.texture = texture;
-        d->decal.lifetimeMS = lifetime;
-        d->decal.fadeTimeMS = fadeTime;
-        d->decal.textureRows = rows ? rows : 1;
-        d->decal.textureCols = cols ? cols : 1;
-        d->decal.randomize = randomize;
-        d->decal.renderPriority = renderPriority;
-    }
-}
-void legacyDecal(Stream& s) {
     const float sizeX = s.readF32();
     const float sizeY = s.readF32();
     const std::string texture = s.readString();
@@ -348,9 +332,8 @@ void legacyDecal(Stream& s) {
         activeDecoded->decal.texture = texture;
         activeDecoded->decal.sizeX = sizeX;
         activeDecoded->decal.sizeY = sizeY;
-        // Legacy DecalManager used a fixed five-second queue timeout and
-        // faded during its final quarter; the legacy datablock has no timing
-        // fields of its own.
+        // Stock DecalManager uses a fixed five-second queue timeout with
+        // a fade during its final quarter; the datablock has no timing fields.
         activeDecoded->decal.lifetimeMS = 5000;
         activeDecoded->decal.fadeTimeMS = 1250;
     }
@@ -478,9 +461,17 @@ void shapeBase(Stream& s) {
     if (s.readFlag()) f32s(s, 3);
     for (int i = 0; i < 8; ++i) {
         if (!s.readFlag()) continue;
-        s.readString();
-        if (s.readFlag()) s.readString();
-        for (int j = 0; j < 5; ++j) s.readFlag();
+        V12::DecodedDataBlock::HudSlot slot;
+        slot.present = true;
+        slot.friendlyImage = s.readString();
+        if (s.readFlag()) slot.enemyImage = s.readString();
+        else slot.enemyImage = slot.friendlyImage;
+        slot.center = s.readFlag();
+        slot.modulated = s.readFlag();
+        slot.always = s.readFlag();
+        slot.distance = s.readFlag();
+        slot.name = s.readFlag();
+        if (activeDecoded) activeDecoded->hudSlots[i] = slot;
     }
 }
 
@@ -651,11 +642,11 @@ void shapeImage(Stream& s) {
     if (activeDecoded && anyState) activeDecoded->imageStates = std::move(states);
 }
 
-void player(Stream& s) {
+void player(Stream& s, bool legacy24834) {
     // PlayerData::unpackData (retail layout, as the reference parser decodes it).
     shapeBase(s);
     PlayerPrediction::Data d;
-    d.renderFirstPerson = s.readFlag();
+    if (!legacy24834) d.renderFirstPerson = s.readFlag();
     d.minLookAngle = s.readF32();
     d.maxLookAngle = s.readF32();
     d.maxFreelookAngle = s.readF32();
@@ -712,7 +703,15 @@ void player(Stream& s) {
     const uint32_t dustEmitter = optionalRef(s);
     refs(s, 1); // splash
     refs(s, 3); // splash emitters
-    f32s(s, 11); // heat rates, ground impact shake
+    const float heatDecay = s.readF32();
+    const float heatIncrease = s.readF32();
+    if (activeDecoded) {
+        if (std::isfinite(heatDecay) && heatDecay >= 0.0f)
+            activeDecoded->playerHeatDecayPerSec = heatDecay;
+        if (std::isfinite(heatIncrease) && heatIncrease >= 0.0f)
+            activeDecoded->playerHeatIncreasePerSec = heatIncrease;
+    }
+    f32s(s, 9); // ground impact shake
     if (activeDecoded) {
         d.mass = activeDecoded->shapeMass;
         d.drag = activeDecoded->shapeDrag;
@@ -819,7 +818,7 @@ void effect(Stream& s, int index) {
 
 namespace V12 {
 bool readDataBlockPayload(V12BitStream& s, size_t classId,
-                          DecodedDataBlock* decoded) {
+                          DecodedDataBlock* decoded, bool legacy24834) {
     activeDecoded = decoded;
     if (activeDecoded) *activeDecoded = {};
     const size_t i = classId >= 128 ? classId - 128 : classId;
@@ -841,7 +840,7 @@ bool readDataBlockPayload(V12BitStream& s, size_t classId,
           }
           break;
      case 8: debrisData(s); break;
-     case 9: (classId >= 128 ? legacyDecal : decal)(s); break; case 10: { // ELFProjectileData
+     case 9: decal(s); break; case 10: { // ELFProjectileData
         projectile(s);
         float f[6];
         for (float& v : f) v = s.readF32(); // beamRange, mainBeam width/speed/repeat, lightning width/dist
@@ -993,7 +992,7 @@ bool readDataBlockPayload(V12BitStream& s, size_t classId,
      }
     case 25: linear(s); break; case 26: shapeBase(s); break; case 27: particle(s); break;
     case 28: s.readF32(); break; case 29: emitter(s); break;
-     case 30: player(s); break; case 31: { // PrecipitationData
+     case 30: player(s, legacy24834); break; case 31: { // PrecipitationData
         refs(s,1); // sound profile
         const int32_t type = (int32_t)s.readUnsigned(32);
         const float maxSize = s.readF32();
@@ -1145,9 +1144,10 @@ bool readDataBlockPayload(V12BitStream& s, size_t classId,
            shapeBase(s); s.readFlag(); s.readUnsigned(32);
            const float thetaMin = s.readF32(), thetaMax = s.readF32();
            s.readF32(); // thetaNull
-           s.readFlag(); ranged(s,3,1); f32s(s,2);
+           s.readFlag(); const auto primaryAxis = s.readRange(0,3); f32s(s,2);
            if (activeDecoded) {
                activeDecoded->hasTurretTheta = true;
+               activeDecoded->turretPrimaryAxis = (int)primaryAxis;
                activeDecoded->turretThetaMin = std::clamp(thetaMin, 0.0f, 90.0f);
                activeDecoded->turretThetaMax = std::clamp(thetaMax, 90.0f, 180.0f);
            }

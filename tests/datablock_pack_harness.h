@@ -21,7 +21,8 @@ struct PackRoundTrip {
 
 inline PackRoundTrip packRoundTrip(const std::string& className,
                                    const std::map<std::string, std::string>& fields,
-                                   const std::map<std::string, uint32_t>& refs = {}) {
+                                   const std::map<std::string, uint32_t>& refs = {},
+                                   bool relativeClass = false) {
     ScriptObject object;
     object.className = className;
     for (const auto& [key, value] : fields) object.fields[key] = VMValue(value);
@@ -43,7 +44,7 @@ inline PackRoundTrip packRoundTrip(const std::string& className,
     stream.setStringBuffer(true);
     const int index = DataBlockPack::classIndex(className);
     assert(index >= 0);
-    result.readOk = V12::readDataBlockPayload(stream, (size_t)index + 128, &result.decoded) && !stream.failed();
+    result.readOk = V12::readDataBlockPayload(stream, (size_t)index + (relativeClass ? 0 : 128), &result.decoded) && !stream.failed();
     result.consumedBits = stream.position();
     if (!result.exact())
         fprintf(stderr, "%s: wrote %zu bits, reader consumed %zu (ok=%d)\n", className.c_str(),

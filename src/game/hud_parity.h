@@ -9,11 +9,30 @@ inline bool crosshairVisible(bool dead, bool liveObserver, bool targetFinderOpen
     return !dead && !liveObserver && !targetFinderOpen;
 }
 
+// Stock observer cameras show the compass and the elapsed-time digits, but
+// not the authored player-only timer backing or the sensor status artwork.
+// Keep custom skins and other uses of these GUI classes independent.
+inline bool hideObserverHudBitmap(bool observer, std::string_view control, std::string_view bitmap) {
+    if (!observer) return false;
+    if (control == "clockHud" || control == "clockHUD")
+        return bitmap == "gui/hud_mistimer";
+    return (control == "sensorHud" || control == "sensorHudBack") && bitmap == "gui/hud_new_ping";
+}
+
 // A flag is usually an Item ghost, not a class whose name contains "Flag";
 // the target system's render bit supplies that identity.
 inline bool navHudMarkerEligible(bool isFlag, bool playerClass, bool vehicleClass,
                                 bool beaconClass, bool flagClass) {
     return isFlag || playerClass || vehicleClass || beaconClass || flagClass;
+}
+
+// Assets participate in reticle acquisition, not the persistent marker pass.
+inline bool navHudAssetAcquirable(std::string_view className, int targetId,
+                                  bool hasPosition, int damageState) {
+    return targetId >= 0 && hasPosition && damageState < 2 &&
+        (className == "StaticShape" || className == "Turret" ||
+         className == "Sensor" || className == "ShapeBase" ||
+         className.ends_with("Vehicle"));
 }
 
 // The retail acquisition pass rejects targets beyond its world-space range;
@@ -54,6 +73,13 @@ inline float resourceFraction(float value, float maximum = 100.0f) {
     if (!std::isfinite(value) || !std::isfinite(maximum) || maximum <= 0.0f)
         return 0.0f;
     return std::clamp(value / maximum, 0.0f, 1.0f);
+}
+
+// Retail HudHeat follows a Camera's orbit object. A followed Vehicle
+// reports a full strip; this is not the vehicle's simulated jet heat.
+// Other orbit targets do not have a thermal reading on this HUD.
+inline float cameraThermalFill(bool player, bool vehicle, float playerHeat) {
+    return player ? resourceFraction(playerHeat, 1.0f) : vehicle ? 1.0f : 0.0f;
 }
 
 // HUD bars reserve one pixel on each side for their outline. Do not emit an

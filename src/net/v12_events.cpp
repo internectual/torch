@@ -2,10 +2,12 @@
 #include "net/remote_command.h"
 #include "net/v12_datablocks.h"
 #include "net/v12_registry.h"
+#include "net/v12_protocol.h"
 
 #include <utility>
 #include <sstream>
 #include <cstdlib>
+#include <cmath>
 
 namespace V12 {
 
@@ -64,6 +66,7 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
         event.guaranteed = guaranteedPhase;
         event.sequence = header.sequence;
         event.classId = header.classId;
+        event.startBit = stream.position();
         if (guaranteedPhase) previousSequence = header.sequence;
 
         if (header.classId == 7) {
@@ -108,8 +111,11 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
             event.ghostAlwaysHasData = stream.readFlag();
             if (event.ghostAlwaysHasData) {
                 event.ghostAlwaysClass = (uint8_t)stream.readUnsigned(7);
-                // Embedded object data is class-specific and has no length.
-                return false;
+                // GhostAlways embeds the same initial update as a normal create.
+                event.ghostAlwaysState.emplace();
+                if (event.ghostAlwaysClass >= GhostClassCount ||
+                    !readGhostPayload(stream, event.ghostAlwaysClass, true,
+                                      compressionPoint, &*event.ghostAlwaysState)) return false;
             }
         } else if (header.classId == 4) {
             event.hasGhostingMessage = true;
@@ -150,6 +156,7 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
         } else if (header.classId == 19) {
             event.datablockProcess = stream.readFlag();
             if (!event.datablockProcess) {
+                event.endBit = stream.position();
                 events.push_back(std::move(event));
                 more = stream.readFlag();
                 continue;
@@ -163,8 +170,10 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
             event.datablockClass = (uint8_t)stream.readUnsigned(7);
             event.datablockIndex = (uint16_t)stream.readUnsigned(11);
             event.datablockTotal = (uint16_t)stream.readUnsigned(12);
-            if (stream.failed() || event.datablockTotal == 0 ||
-                event.datablockIndex >= event.datablockTotal)
+            // Retail also accepts unbatched definitions (e.g. replay
+            // bootstrap), which advertise the exact index/total pair 0/0.
+            const bool standalone = event.datablockIndex == 0 && event.datablockTotal == 0;
+            if (stream.failed() || (!standalone && event.datablockIndex >= event.datablockTotal))
                 return false;
             if (const char* name = dataBlockClassName(event.datablockClass))
                 event.datablockClassName = name;
@@ -271,6 +280,7 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
             // and desynchronize the following event list.
             return false;
         }
+        event.endBit = stream.position();
         events.push_back(std::move(event));
         more = stream.readFlag();
     }
@@ -281,12 +291,14 @@ bool readServerPacketEvents(V12BitStream& stream, NetStringTable& strings,
                             std::vector<ServerEvent>& events,
                             ServerGameState* state,
                             V12Vec3* compressionPoint,
-                            size_t* eventsEnd) {
+                            size_t* eventsEnd,
+                            const GhostTracker* knownGhosts) {
     stream.setStringBuffer(true);
-    const uint32_t rateBits = stream.readUnsigned(2);
-    static constexpr int rateFields[] = {4, 6, 8, 10};
-    if (stream.failed() || rateBits >= 4) return false;
-    for (int i = 0; i < rateFields[rateBits]; ++i) stream.readFloat(7);
+    // NetConnection sends two independent rate flags, with two 10-bit
+    // values only when each flag is present. A normal packet with no
+    // rate changes has no fields between the flags and the move ACK.
+    RateInfo rates;
+    if (!readRateInfo(stream, rates)) return false;
 
     const uint32_t lastMoveAck = stream.readUnsigned(32);
     if (state) state->lastMoveAck = lastMoveAck;
@@ -325,17 +337,57 @@ bool readServerPacketEvents(V12BitStream& stream, NetStringTable& strings,
         if (state) state->controlPresent = true;
         const bool dirty = stream.readFlag();
         if (state) state->controlDirty = dirty;
+        V12Vec3 origin;
         if (dirty) {
-            // A derived control-object payload follows the base fields. Its
-            // length depends on the datablock, so do not guess its boundary.
-            return false;
+            const uint16_t index = (uint16_t)stream.readUnsigned(10);
+            const auto* ghost = knownGhosts ? knownGhosts->get(index) : nullptr;
+            // The payload is unframed. Only decode the observer Camera layout
+            // when its class is already known from ghost creation.
+            if (!ghost || ghost->classId != 4) return false;
+            const size_t controlStart = stream.position();
+            stream.readF32(); // ShapeBase energy
+            stream.readF32(); // ShapeBase recharge rate
+            origin = stream.readPoint3F();
+            const float pitch = stream.readF32();
+            const float yaw = stream.readF32();
+            const uint32_t mode = stream.readRange(0, 4);
+            if (mode > 4) return false;
+            std::optional<ObserverCameraOrbit> orbit;
+            if (mode == 3 || mode == 4) {
+                auto& fields = orbit.emplace();
+                fields.minimum = stream.readF32();
+                fields.maximum = stream.readF32();
+                fields.current = stream.readF32();
+                if (mode == 3) {
+                    fields.observeThrough = stream.readFlag();
+                    fields.target = static_cast<uint16_t>(stream.readUnsigned(10)); // zero is a valid index
+                } else {
+                    fields.point = stream.readCompressedPoint(compressionPoint ? *compressionPoint : V12Vec3{});
+                }
+                const auto& p = fields.point;
+                if (!std::isfinite(fields.minimum) || !std::isfinite(fields.maximum) ||
+                    !std::isfinite(fields.current) || fields.minimum < 0.f ||
+                    fields.maximum < fields.minimum || fields.maximum > 10000.f ||
+                    !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                    orbit.reset(); // keep the validated camera anchor, not an invalid orbit
+            }
+            if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+                !std::isfinite(pitch) || !std::isfinite(yaw)) return false;
+            if (state) {
+                state->controlGhost = index;
+                state->controlStartBit = controlStart;
+                state->controlEndBit = stream.position();
+                state->hasCameraTransform = true;
+                state->cameraPitch = pitch;
+                state->cameraYaw = yaw;
+                state->cameraOrbit = orbit;
+            }
+        } else {
+            origin = stream.readPoint3F();
         }
-        const float x = stream.readF32();
-        const float y = stream.readF32();
-        const float z = stream.readF32();
-        if (compressionPoint) *compressionPoint = {x, y, z};
+        if (compressionPoint) *compressionPoint = origin;
         if (state) {
-            state->compressionPoint = {x, y, z};
+            state->compressionPoint = origin;
             state->hasCompressionPoint = true;
         }
     }

@@ -2149,11 +2149,13 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
         for (size_t j = 0; j < nodes.size(); j++) {
             if (lower(nodes[j].name) == name && count-- == 0) { nodeMap[i] = (int32_t)j; break; }
         }
-        if (nodeMap[i] < 0) {
-            Console::instance().printf(LogLevel::Warn,
-                "DSQ: sequence node '%s' not found in base shape; skipping that node", name.c_str());
-        } else ++matchedNodes;
+        if (nodeMap[i] >= 0) ++matchedNodes;
     }
+    // Sequences routinely list nodes a base shape lacks (the "mesh N" object
+    // entries); that is not worth a warning per node per sequence.
+    if (numNodes > matchedNodes)
+        Console::instance().printf(LogLevel::Debug,
+            "DSQ: %d of %d sequence nodes not in base shape; skipped", numNodes - matchedNodes, (int)numNodes);
     if (numNodes > 0 && matchedNodes == 0) return -1;
     r.s32(); // legacy object count
     r.s32(); // old shape object count

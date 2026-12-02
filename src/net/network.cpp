@@ -1,4 +1,8 @@
 #include "net/network.h"
+#include "net/observer_demo_recording.h"
+#include "net/observer_score_hud.h"
+#include "net/observer_replay_control.h"
+#include "sim/net_string_table.h"
 #include "core/t2_version.h"
 #include "net/master_query.h"
 #include "net/v12_protocol.h"
@@ -23,6 +27,8 @@
 #include <utility>
 #include <sstream>
 #include <random>
+#include <charconv>
+#include <optional>
 #include <curl/curl.h>
 
 static const char* nativeFlagStatus(const std::string& status) {
@@ -56,7 +62,13 @@ struct Connection::Impl {
     uint32_t serverConnectSequence = 0;
     std::vector<uint8_t> connectRequest;
     V12::ProtocolState nativeProtocol;
+    V12::ObserverDemoRecording demoRecorder;
     V12::NetStringTable nativeStrings;
+    // Connection-string IDs are scoped to the direction that assigned them.
+    V12::NetStringTable outgoingStrings;
+    std::optional<uint32_t> missionSequence;
+    unsigned missionPhase = 0;
+    bool nativeMissionReady = false;
     V12::GhostTracker nativeGhosts;
     std::map<uint16_t, V12::PlayerGhostState> nativePlayerStates;
     std::map<uint16_t, V12::PlayerGhostState> pendingNativeStats;
@@ -89,6 +101,7 @@ struct Connection::Impl {
     bool nativeMatchStarted = false;
     bool nativeMatchEnded = false;
     bool nativeGhosting = false;
+    bool nativeGhostsReady = false;
     uint32_t nativeClockRemainingMs = 0;
     std::vector<std::string> nativeLoadInfoLines;
     std::map<uint32_t, std::vector<V12::ClientEvent>> sentNativeEventPackets;
@@ -109,8 +122,13 @@ struct Connection::Impl {
     static constexpr uint32_t NativeSendWindow = 30;
 
     void clearNativeState() {
+        demoRecorder = {};
         nativeProtocol.reset(nativeProtocol.connectionSequence());
         nativeStrings.clear();
+        outgoingStrings.clear();
+        missionSequence.reset();
+        missionPhase = 0;
+        nativeMissionReady = false;
         nativeGhosts.clear();
         nativePlayerStates.clear();
         pendingNativeStats.clear();
@@ -141,6 +159,7 @@ struct Connection::Impl {
         nativeMatchStarted = false;
         nativeMatchEnded = false;
         nativeGhosting = false;
+        nativeGhostsReady = false;
         nativeClockRemainingMs = 0;
         nativeLoadInfoLines.clear();
         sentNativeEventPackets.clear();
@@ -149,6 +168,49 @@ struct Connection::Impl {
         nativeRateAdvertised = false;
         lastNativeDataSend = 0;
         lastPing = 0;
+    }
+
+    void queueNativeCommand(const std::string& command, const std::vector<std::string>& args,
+                            bool tagFirstArgument = false) {
+        auto events = V12::buildRemoteCommandEvents(outgoingStrings, command, args, tagFirstArgument);
+        for (auto& event : events) {
+            event.sequence = nextNativeEventSequence++ & 0x7f;
+            pendingNativeEvents.push_back(std::move(event));
+        }
+    }
+
+    void acknowledgeMissionPhase(const V12::ServerEvent& event) {
+        // Only protocol-defined responses to this connection's ordered mission
+        // load. Never open the observer's script command allowlist.
+        if (!event.guaranteed || event.classId != 9 || event.arguments.size() < 2) return;
+        const auto& command = event.arguments[0];
+        const auto& text = event.arguments[1];
+        uint32_t sequence = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), sequence);
+        if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+            return;
+        if (command == "MissionEnd" && missionSequence == sequence) {
+            missionSequence.reset();
+            missionPhase = 0;
+            nativeMissionReady = false;
+            return;
+        }
+        if (command == "MissionStartPhase1" && event.arguments.size() == 4 &&
+            (!missionSequence || sequence > *missionSequence)) {
+            missionSequence = sequence;
+            missionPhase = 1;
+            nativeMissionReady = false;
+            nativeGhostsReady = false;
+            queueNativeCommand("MissionStartPhase1Done", {std::to_string(sequence)});
+        } else if (command == "MissionStartPhase2" && event.arguments.size() == 2 &&
+                   missionPhase == 1 && missionSequence == sequence) {
+            missionPhase = 2;
+            queueNativeCommand("MissionStartPhase2Done", {std::to_string(sequence)});
+        } else if (command == "MissionStartPhase3" && event.arguments.size() == 3 &&
+                   missionPhase == 2 && missionSequence == sequence && nativeGhostsReady) {
+            missionPhase = 3;
+            queueNativeCommand("MissionStartPhase3Done", {std::to_string(sequence)});
+        }
     }
 
     void flushNativeMove() {
@@ -200,6 +262,19 @@ uint64_t Connection::sentPacketCount() const { return impl->sentPacketCount; }
 uint64_t Connection::receivedPacketCount() const { return impl->receivedPacketCount; }
 uint64_t Connection::sentByteCount() const { return impl->sentByteCount; }
 uint64_t Connection::receivedByteCount() const { return impl->receivedByteCount; }
+
+bool Connection::startDemoRecording(const std::string& path, const std::string& mission) {
+    return impl->nativeMissionReady && impl->demoRecorder.start(path, mission,
+        impl->nativeMissionCrc, Engine::instance().timer().now());
+}
+
+std::string Connection::stopDemoRecording() {
+    return impl->demoRecorder.stop(Engine::instance().timer().now());
+}
+
+bool Connection::isDemoRecording() const {
+    return impl->demoRecorder.recording();
+}
 
 void Connection::resetProtocolEpoch() {
     impl->clearNativeState();
@@ -278,6 +353,20 @@ bool Connection::connect(const char* host, uint16_t port) {
 
     Console::instance().printf(LogLevel::Info, "Connecting to %s:%d", host, port);
     return true;
+}
+
+uint8_t Connection::observerSensorGroup() const noexcept {
+    return impl->nativePlayerSensorGroup;
+}
+
+uint16_t Connection::observerControlGhost() const noexcept {
+    return impl->nativeControlGhost;
+}
+
+std::optional<uint32_t> Connection::observerSensorColor(int listenerGroup, uint32_t targetMask) const {
+    const auto color = impl->nativeSensorGroupColors.find({listenerGroup, targetMask});
+    if (color == impl->nativeSensorGroupColors.end()) return std::nullopt;
+    return color->second;
 }
 
 Connection::ObserverSnapshot Connection::observerSnapshot() const {
@@ -511,6 +600,7 @@ void Connection::update() {
     // ── Receive packets ──────────────────────────────────────────
     // Keep one byte of headroom so an oversized UDP datagram is observable
     // instead of being silently truncated to the native limit.
+    bool nativeDataReceived = false;
     uint8_t buf[V12::MaxPacketDataSize + 1];
     sockaddr_in from{};
     socklen_t fromLen = sizeof(from);
@@ -621,16 +711,21 @@ void Connection::update() {
                     impl->sendRaw(impl->nativeProtocol.buildPacket(V12::PacketType::Ack));
                 if (result.accepted && result.dispatchData &&
                     header.packetType == V12::PacketType::Data) {
+                    nativeDataReceived = true;
                     std::vector<V12::ServerEvent> events;
                     V12::ServerGameState gameState;
-                    V12Vec3 compressionPoint;
+                    V12Vec3 compressionPoint = impl->nativeCompressionPoint;
                     V12BitStream payload(buf, (size_t)n, stream.position());
+                    std::vector<V12BitStream::StringSpan> demoStrings;
+                    if (impl->demoRecorder.needsSeed()) payload.setStringTrace(&demoStrings);
                     V12::NetStringTable packetStrings = impl->nativeStrings;
                     V12::GhostTracker packetGhosts = impl->nativeGhosts;
                     if (V12::readServerPacketEvents(payload, packetStrings, events,
                                                      &gameState,
-                                                     &compressionPoint, nullptr)) {
-                        bool endGhosting = false;
+                                                     &compressionPoint, nullptr, &packetGhosts)) {
+                        std::vector<V12::GhostUpdate> updates;
+                        std::map<uint16_t, V12::PlayerGhostState> playerStates;
+                        std::vector<std::pair<uint16_t, V12::ProjectileImpact>> projectileImpacts;
                         impl->nativeLastMoveAck = gameState.lastMoveAck;
                           if (gameState.hasCompressionPoint)
                               impl->nativeCompressionPoint = gameState.compressionPoint;
@@ -640,7 +735,7 @@ void Connection::update() {
                           }
                          for (const auto& [index, mask] : gameState.targetVisibleToggles)
                              impl->nativeTargetVisible[index & 15] ^= mask;
-                        if (gameState.controlPresent && !gameState.controlDirty)
+                        if (gameState.hasCameraTransform)
                             impl->nativeControlGhost = gameState.controlGhost;
                         if (stateCb) stateCb(gameState);
                         for (const auto& event : events) {
@@ -667,6 +762,7 @@ void Connection::update() {
                                              uint32_t(1) << targetGroup}] = event.sensorColors[targetGroup];
                                  }
                              }
+                            impl->acknowledgeMissionPhase(event);
                             if (event.classId == 9 && commandCb)
                                 commandCb(event.message);
                             if (event.classId == 9 && clientCommandCb)
@@ -687,6 +783,7 @@ void Connection::update() {
                                     impl->nativeMatchStarted = true;
                                     impl->nativeMatchEnded = false;
                                 } else if (type == "MsgClientReady") {
+                                    impl->nativeMissionReady = impl->missionPhase == 3;
                                     impl->nativeMatchStarted = false;
                                     impl->nativeMatchEnded = false;
                                 } else if (!wrapped && type == "MissionEnd") {
@@ -919,43 +1016,41 @@ void Connection::update() {
                                                 event.datablockClassName,
                                                 event.datablockData);
                             }
-                             if (event.hasGhostingMessage && event.ghostMessage == 0) {
-                                // The server is beginning a fresh world pass.
-                                // Clear the transactional tracker before its
-                                // creates are decoded below.
-                                 packetGhosts.clear();
-                                  impl->nativeGhosting = true;
-                                 impl->nativeControlGhost = 0;
-                                 impl->nativeControlAssigned = false;
-                                 if (targetControlCb)
-                                     targetControlCb(false, 0, false, {}, true);
-                                 if (targetCb) {
-                                     for (const auto& [targetId, target] : impl->nativeTargets)
-                                         targetCb(nullptr, targetId);
-                                 }
-                                 impl->nativeTargets.clear();
-                                impl->nativePlayerStates.clear();
-                                 impl->nativeGhostDatablocks.clear();
-                                 impl->nativeProjectileImpacts.clear();
-                                 impl->nativeDatablocks.clear();
-                                V12::ClientPacketOptions responseOptions;
-                                responseOptions.events.push_back(
-                                    V12::makeGhostingMessageEvent(
-                                        event.ghostSequence, 1, event.ghostCount));
-                                responseOptions.events.front().sequence =
-                                    impl->nextNativeEventSequence++ & 0x7f;
-                                impl->pendingNativeEvents.push_back(
-                                    std::move(responseOptions.events.front()));
-                                impl->flushNativeMove();
+                            if (event.hasGhostingMessage) {
+                                if (event.ghostMessage == 3 || event.ghostMessage == 2) {
+                                    for (const auto& ghost : packetGhosts.entries())
+                                        updates.push_back({V12::GhostUpdate::Operation::Delete,
+                                                           ghost.index, ghost.classId});
+                                    packetGhosts.clear();
+                                    playerStates.clear();
+                                    impl->nativeGhostsReady = false;
+                                    impl->nativeControlGhost = 0;
+                                    impl->nativeControlAssigned = false;
+                                    if (targetControlCb)
+                                        targetControlCb(false, 0, false, {}, true);
+                                    impl->nativeGhosting = event.ghostMessage == 3;
+                                } else if (event.ghostMessage == 0) {
+                                    // GhostAlwaysDone requests ReadyForNormalGhosts;
+                                    // neither the new ghosts nor their datablocks are discarded.
+                                    impl->nativeGhostsReady =
+                                        impl->missionPhase == 2 &&
+                                        impl->missionSequence == event.ghostSequence;
+                                    impl->nativeGhosting = false;
+                                    auto ack = V12::makeGhostingMessageEvent(
+                                        event.ghostSequence, 1, event.ghostCount);
+                                    ack.sequence = impl->nextNativeEventSequence++ & 0x7f;
+                                    impl->pendingNativeEvents.push_back(std::move(ack));
+                                }
                             }
-                             if (event.hasGhostingMessage && event.ghostMessage == 2) {
-                                 endGhosting = true;
-                                 impl->nativeGhosting = false;
-                             }
+                            if (event.hasGhostAlways && event.ghostAlwaysState) {
+                                const uint16_t index = event.ghostAlwaysIndex;
+                                const uint16_t classId = event.ghostAlwaysClass;
+                                if (packetGhosts.create(index, classId)) {
+                                    updates.push_back({V12::GhostUpdate::Operation::Create, index, classId});
+                                    playerStates[index] = *event.ghostAlwaysState;
+                                }
+                            }
                         }
-                        std::vector<V12::GhostUpdate> updates;
-                        std::map<uint16_t, V12::PlayerGhostState> playerStates;
-                        std::vector<std::pair<uint16_t, V12::ProjectileImpact>> projectileImpacts;
                         const bool ghostsOk = V12::readGhostUpdates(
                             payload, packetGhosts, updates,
                             [&](V12BitStream& ghost, uint16_t index, uint16_t classId, bool initial) {
@@ -981,6 +1076,9 @@ void Connection::update() {
                         if (ghostsOk) {
                             impl->nativeStrings = std::move(packetStrings);
                             impl->nativeGhosts = std::move(packetGhosts);
+                            impl->demoRecorder.packet({buf, static_cast<size_t>(n)},
+                                stream.position(), gameState, events, impl->nativeStrings,
+                                impl->nativeGhosts, demoStrings, now);
                             if (projectileImpactCb) {
                                 for (const auto& [index, impact] : projectileImpacts) {
                                     if (!impl->nativeProjectileImpacts.insert(index).second)
@@ -1000,6 +1098,12 @@ void Connection::update() {
                             for (const auto& update : updates) {
                                 if (update.operation == V12::GhostUpdate::Operation::Delete) {
                                     impl->nativePlayerStates.erase(update.index);
+                                    // A new ghost at this index is not the old mount parent.
+                                    for (auto& [index, state] : impl->nativePlayerStates) {
+                                        if (state.mountParent != update.index) continue;
+                                        state.mountParent = -1;
+                                        state.mountNode = 0;
+                                    }
                                     impl->nativeGhostDatablocks.erase(update.index);
                                     impl->nativeProjectileImpacts.erase(update.index);
                                     if (ghostCb) ghostCb(update, nullptr);
@@ -1033,10 +1137,7 @@ void Connection::update() {
                                 }
                             }
                         }
-                        // Ghosting completion is a state transition, not a new
-                        // protocol epoch. Clearing here discards the ghosts,
-                        // mission CRC, and datablocks received in this packet.
-                        (void)endGhosting;
+
                     }
                 }
                 continue;
@@ -1053,7 +1154,13 @@ void Connection::update() {
         return;
     }
 
+    const uint64_t beforeFlush = impl->sentPacketCount;
     impl->flushNativeMove();
+    // During a spectator join there are no player moves to piggyback on.
+    // Waiting for the keepalive stalls the server's reliable load window.
+    if (nativeDataReceived && connState >= Connected &&
+        beforeFlush == impl->sentPacketCount)
+        impl->sendRaw(impl->nativeProtocol.buildPacket(V12::PacketType::Ack));
 
     // ── Send Connect retry (no response yet) ────────────────────
     if (connState == Connecting && (now - impl->connectTime) > 1.0) {
@@ -1133,19 +1240,41 @@ void Connection::sendCommandPacket(const char* command) {
 void Connection::sendRemoteCommand(const std::string& command,
                                    const std::vector<std::string>& args) {
     if (command.empty() || connState < Connected) return;
-    std::vector<std::string> wireArgs = args;
-    std::vector<std::string> argv{command};
-    argv.insert(argv.end(), wireArgs.begin(), wireArgs.end());
-    if (!isObserverSetupCommand(argv)) {
-        Console::instance().printf(LogLevel::Warn,
-            "Ignored observer command: %s", command.c_str());
+    // Torque's script tags name process-local strings, not wire IDs. Resolve
+    // only for the scoreboard request, then publish fresh IDs to this peer.
+    const auto scriptText = [](const std::string& token) -> std::string {
+        if (!NetStrings::isTag(token)) return token;
+        uint32_t id = 0;
+        const auto* begin = token.data() + 1;
+        const auto* end = token.data() + token.size();
+        const auto parsed = std::from_chars(begin, end, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+        const auto* value = NetStrings::lookup(id);
+        return value ? *value : std::string{};
+    };
+    const std::string name = scriptText(command);
+    if (args.size() == 1 &&
+        ObserverScoreHud::allows(impl->nativeMissionReady, name, scriptText(args[0]))) {
+        impl->queueNativeCommand(name, {"scoreScreen"}, true);
+        impl->flushNativeMove();
         return;
     }
-    auto events = V12::buildRemoteCommandEvents(impl->nativeStrings, command, wireArgs);
-    for (auto& event : events)
-        event.sequence = impl->nextNativeEventSequence++ & 0x7f;
-    for (auto& event : events)
-        impl->pendingNativeEvents.push_back(std::move(event));
+    if (args.size() == 1) {
+        const auto text = scriptText(args[0]);
+        if (ObserverReplayControl::allows(impl->nativeMissionReady, name, text)) {
+            impl->queueNativeCommand("MessageSent", {text}, true);
+            impl->flushNativeMove();
+            return;
+        }
+    }
+    std::vector<std::string> argv{command};
+    argv.insert(argv.end(), args.begin(), args.end());
+    if (!isObserverSetupCommand(argv)) {
+        Console::instance().printf(LogLevel::Warn,
+            "Ignored observer command: %s", name.empty() ? command.c_str() : name.c_str());
+        return;
+    }
+    impl->queueNativeCommand(command, args);
     impl->flushNativeMove();
 }
 

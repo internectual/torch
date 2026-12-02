@@ -189,16 +189,17 @@ static void testDataBlocks() {
     assert(decoded.emitter.useEmitterSizes && decoded.emitter.useEmitterColors);
 
     V12BitWriter decal;
+    f32(decal, 0.125f); f32(decal, 0.25f);
     decal.writeHuffmanString("decals/hit");
-    decal.writeUnsigned(2500, 32); decal.writeUnsigned(300, 32);
-    decal.writeUnsigned(2, 8); decal.writeUnsigned(4, 8);
-    decal.writeFlag(true); decal.writeFlag(true);
-    decoded = {};
-    auto decalStream = stream(decal);
-    assert(V12::readDataBlockPayload(decalStream, 9, &decoded));
-    assert(decoded.hasDecal && decoded.decal.texture == "decals/hit");
-    assert(decoded.decal.lifetimeMS == 2500 && decoded.decal.textureCols == 4);
-    assert(decoded.decal.randomize && decoded.decal.renderPriority);
+    decal.writeUnsigned(0x0d, 5);
+    for (const size_t decalClass : {9u, 137u}) {
+        decoded = {};
+        auto decalStream = stream(decal);
+        assert(V12::readDataBlockPayload(decalStream, decalClass, &decoded));
+        assert(decoded.hasDecal && decoded.decal.texture == "decals/hit");
+        assert(decoded.decal.sizeX == 0.125f && decoded.decal.sizeY == 0.25f);
+        assert(decalStream.readUnsigned(5) == 0x0d && !decalStream.failed());
+    }
 
     V12BitWriter explosion;
     explosion.writeHuffmanString("explosion"); ref(explosion, 0); ref(explosion, 31);
@@ -319,6 +320,28 @@ static void testFreeCameraSpeedParity() {
                      0.7071067f) < 0.00001f);
     assert(std::fabs(freeCameraMoveScale(true, false, false, true, true, false) -
                      0.5773502f) < 0.00001f);
+}
+
+static void testFreeCameraAxes() {
+    auto near = [](float a, float b) { return std::fabs(a - b) < 0.0001f; };
+    const float eastYaw = 1.5707963f;
+    // Demo playback (Torque, z up), facing east: right is south, up is +z.
+    const FreeCamBasis demo = freeCameraBasis(eastYaw, 0.0f, true);
+    assert(near(demo.forward[0], 1) && near(demo.right[1], -1) && near(demo.up[2], 1));
+    // Turning right raises yaw there; looking up raises z.
+    assert(freeCameraBasis(eastYaw + 0.1f, 0.0f, true).forward[1] < 0.0f);
+    assert(freeCameraBasis(eastYaw, 0.1f, true).forward[2] > 0.0f);
+    // Y-up world space keeps its previous directions.
+    const FreeCamBasis world = freeCameraBasis(eastYaw, 0.0f, false);
+    assert(near(world.forward[0], 1) && near(world.right[2], 1) && near(world.up[1], 1));
+    // Angles taken from a look direction reproduce it in either space.
+    for (const bool zUp : {false, true}) {
+        float yaw = 0, pitch = 0;
+        assert(freeCameraAngles(1.0f, 2.0f, -2.0f, zUp, yaw, pitch));
+        const FreeCamBasis b = freeCameraBasis(yaw, pitch, zUp);
+        assert(near(b.forward[0], 1.0f / 3) && near(b.forward[1], 2.0f / 3) && near(b.forward[2], -2.0f / 3));
+        assert(!freeCameraAngles(0, 0, 0, zUp, yaw, pitch));
+    }
 }
 
 static void testCameraPitchParity() {
@@ -460,6 +483,10 @@ static void testObserverTeamLabel() {
 }
 
 static void testResourceBarFractions() {
+    assert(HudParity::cameraThermalFill(false, true, 0.0f) == 1.0f);
+    assert(HudParity::cameraThermalFill(false, false, 1.0f) == 0.0f);
+    assert(HudParity::cameraThermalFill(true, false, 0.35f) == 0.35f);
+    assert(HudParity::cameraThermalFill(true, false, 1.25f) == 1.0f);
     assert(HudParity::resourceFraction(0.0f) == 0.0f);
     assert(HudParity::resourceFraction(50.0f) == 0.5f);
     assert(HudParity::resourceFraction(150.0f) == 1.0f);
@@ -778,6 +805,31 @@ static void testTerrainHoles() {
     assert(!terrain.isEmptySquare(0.1f, 4.1f));
 }
 
+static void testTerrainRepeatsAcrossMissionBoundary() {
+    TerrainBlock terrain;
+    terrain.heights.assign(256 * 256, 20.0f);
+    // Drafts (b): the mission area straddles the southern seam of ShockRidge.
+    assert(!terrain.contains(400.0f, -1500.0f));
+    terrain.coverMissionArea(-120.0f, -1928.0f, 920.0f, 200.0f);
+    assert((terrain.repeatBlocks == std::array<int, 4>{0, 0, -1, 0}));
+    assert(terrain.contains(400.0f, -1500.0f));
+    assert(!terrain.contains(1100.0f, -1500.0f));
+    assert(terrain.sampleHeight(400.0f, -1500.0f) ==
+           terrain.sampleHeight(400.0f, 548.0f));
+
+    std::vector<Point3F> tris;
+    terrain.appendTrianglesInRect(401.0f, -1501.0f, 402.0f, -1500.0f, tris);
+    assert(tris.size() == 6 && tris.front().z < -1024.0f);
+    terrain.setEmptySquareRuns({178u | (59u << 8) | (1u << 16)});
+    assert(terrain.isEmptySquare(401.0f, -1500.0f));
+    tris.clear();
+    terrain.appendTrianglesInRect(401.0f, -1501.0f, 402.0f, -1500.0f, tris);
+    assert(tris.empty());
+
+    terrain.coverMissionArea(-1024.0f, -1024.0f, 1024.0f, 1024.0f);
+    assert((terrain.repeatBlocks == std::array<int, 4>{}));
+}
+
 static void testTerrainSplitInterpolation() {
     TerrainBlock terrain;
     terrain.size = 2;
@@ -874,6 +926,57 @@ static void testSparseDamageAndUnmountMerge() {
            metadata.score == 12 && metadata.team == 2);
 }
 
+static void testNativeStaticShapeAffineTransform() {
+    V12BitWriter writer;
+    writer.writeFlag(false); // GameBase datablock
+    writer.writeFlag(false); // GameBase target
+    writer.writeFlag(false); // ShapeBase masks
+    writer.writeFlag(true); // StaticShape TransformMask
+    for (float v : {175.5f, -91.25f, 36.0f, 0.0f, 0.0f, 0.5f})
+        f32(writer, v); // absolute point, then quaternion x/y/z
+    writer.writeFlag(true); // negative w
+    for (float v : {1.0f, 2.0f, 1.0f}) f32(writer, v); // scale
+    writer.writeFlag(true); // powered
+    writer.writeUnsigned(0x1b, 5);
+
+    auto payload = stream(writer);
+    V12::PlayerGhostState state;
+    assert(V12::readGhostPayload(payload, 39, true, {1000.0f, 2000.0f, 3000.0f}, &state));
+    assert(state.hasPosition && state.position.x == 175.5f &&
+           state.position.y == -91.25f && state.position.z == 36.0f);
+    assert(state.hasRotation && state.rotation.z == 0.5f &&
+           std::abs(state.rotationW + std::sqrt(0.75f)) < 1e-6f);
+    assert(payload.readUnsigned(5) == 0x1b);
+}
+
+static void testNativeSunAndWaterPayloadAlignment() {
+    V12BitWriter sun;
+    sun.writeFlag(true);
+    for (int i = 0; i < 5; ++i) sun.writeHuffmanString("flare_" + std::to_string(i));
+    sun.writeFlag(true);
+    for (int i = 0; i < 19; ++i) f32(sun, 0.25f * i);
+    sun.writeUnsigned(0x13, 5);
+    auto sunPayload = stream(sun);
+    assert(V12::readGhostPayload(sunPayload, 42, true, {}, nullptr));
+    assert(sunPayload.readUnsigned(5) == 0x13);
+
+    V12BitWriter water;
+    for (float v : {90.0f, 11.0f, 7.0f, 0.0f, 0.0f, 0.0f}) f32(water, v);
+    water.writeFlag(false); // positive quaternion w
+    for (float v : {6.0f, 5.0f, 4.0f}) f32(water, v);
+    for (const char* name : {"surface", "environment", "submerge0", "submerge1"})
+        water.writeHuffmanString(name);
+    water.writeUnsigned(3, 32);
+    for (float v : {1.0f, 0.5f, 0.2f, 0.6f, 0.3f}) f32(water, v);
+    water.writeUnsigned(1, 8); // remove wet edges
+    water.writeFlag(true); // audio environment datablock
+    water.writeUnsigned(319, 11);
+    water.writeUnsigned(0x1f, 5);
+    auto waterPayload = stream(water);
+    assert(V12::readGhostPayload(waterPayload, 50, true, {}, nullptr));
+    assert(waterPayload.readUnsigned(5) == 0x1f);
+}
+
 static void testVehicleStateMergeAndControl() {
     V12BitWriter writer;
     writer.writeFlag(false); // no game-base datablock
@@ -881,26 +984,51 @@ static void testVehicleStateMergeAndControl() {
     writer.writeFlag(false); // no shape-base mask
     writer.writeFlag(true);  // jetting
     writer.writeFlag(true);  // controlled-object shortcut
+    writer.writeUnsigned(2, 3); // HoverVehicle still carries thrust
+    writer.writeUnsigned(0x19, 5);
 
     V12::PlayerGhostState state;
     auto payload = stream(writer);
     assert(V12::readGhostPayload(payload, 14, false, {}, &state));
     assert(state.hasVehicleState && state.hasJetting && state.jetting &&
            state.hasControlObject && state.controlObject);
+    assert(state.hasThrustDirection && state.thrustDirection == 2);
+    assert(payload.readUnsigned(5) == 0x19);
+    assert(!state.hasLinearMomentum);
+
+    V12BitWriter flying;
+    for (int i = 0; i < 3; ++i) flying.writeFlag(false); // GameBase, target, ShapeBase
+    flying.writeFlag(true); // jetting, valid even when control state omits thrust
+    flying.writeFlag(true); // Vehicle controlled
+    flying.writeFlag(true); // FlyingVehicle controlled
+    flying.writeUnsigned(0x17, 5);
+    auto controlPayload = stream(flying);
+    V12::PlayerGhostState flyingControl;
+    assert(V12::readGhostPayload(controlPayload, 10, false, {}, &flyingControl));
+    assert(flyingControl.jetting && flyingControl.hasJetting && !flyingControl.hasThrustDirection);
+    assert(controlPayload.readUnsigned(5) == 0x17);
 
     V12::PlayerGhostState base;
     base.energy = 25.0f;
     base.hasEnergy = true;
     base.braking = false;
     base.hasBraking = true;
+    base.thrustDirection = 2;
+    base.hasThrustDirection = true;
+    base.linearMomentum = {32.0f, -50.0f, 18.0f};
+    base.hasLinearMomentum = true;
+    const auto coasting = V12::mergePlayerGhostState(base, flyingControl);
+    assert(coasting.thrustDirection == 2 && coasting.linearMomentum.y == -50.0f);
     V12::PlayerGhostState update;
     update.energy = 75.0f;
     update.hasEnergy = true;
     update.braking = true;
     update.hasBraking = true;
     update.hasVehicleState = true;
+    update.hasThrustDirection = true; // a new, explicitly forward thrust
     const auto merged = V12::mergePlayerGhostState(base, update);
     assert(merged.energy == 75.0f && merged.braking && merged.hasVehicleState);
+    assert(merged.thrustDirection == 0 && merged.hasLinearMomentum && merged.linearMomentum.z == 18.0f);
 }
 
 static void testMountedImageWireOrder() {
@@ -909,32 +1037,23 @@ static void testMountedImageWireOrder() {
     writer.writeFlag(false); // no game-base mask
     writer.writeFlag(true);  // shape-base mask
     writer.writeFlag(false); // no damage
-    writer.writeFlag(false); // no threads
     writer.writeFlag(false); // no sound threads
+    writer.writeFlag(false); // no animation threads
     writer.writeFlag(true);  // image mask
     writer.writeFlag(true);  // slot 0
-    writer.writeFlag(false); // no image datablock
-    writer.writeFlag(false); // no skin tag
-    writer.writeFlag(false); // no script animation prefix
-    writer.writeFlag(false); // animate all shapes
-    writer.writeFlag(true);  // wet
-    writer.writeFlag(false); // motion
-    writer.writeFlag(false); // ammo
+    writer.writeFlag(true); writer.writeUnsigned(77, 11);
+    writer.writeFlag(false); // no skin
+    writer.writeFlag(false); // trigger
     writer.writeFlag(true);  // loaded
+    writer.writeFlag(false); // ammo
+    writer.writeFlag(true);  // wet
     writer.writeFlag(false); // target
-    writer.writeFlag(false); // trigger down
-    writer.writeFlag(false); // alt trigger down
-    for (int i = 0; i < 8; ++i) writer.writeFlag(false); // generic triggers
-    writer.writeUnsigned(3, 3); // fire count
-    writer.writeUnsigned(0, 3); // alt fire count
-    writer.writeUnsigned(0, 3); // reload count
-    writer.writeFlag(true);  // firing
-    writer.writeFlag(false); // alt firing
-    writer.writeFlag(false); // reloading
-    writer.writeFlag(true);  // initial image state
+    writer.writeUnsigned(0, 3); // fire count
+    writer.writeFlag(true);  // initial force-fire flag
     for (int i = 1; i < 8; ++i) writer.writeFlag(false); // unused image slots
     writer.writeFlag(false); // no cloak/shield/invincible mask
     writer.writeFlag(false); // no mount update
+    writer.writeUnsigned(0x16, 5);
 
     V12::PlayerGhostState state;
     auto payload = stream(writer);
@@ -942,6 +1061,8 @@ static void testMountedImageWireOrder() {
     assert(state.mountedImages[0].valid);
     assert(state.mountedImages[0].loaded);
     assert(state.mountedImages[0].firing);
+    assert(state.mountedImages[0].datablockId == 77);
+    assert(payload.readUnsigned(5) == 0x16 && !payload.failed());
 }
 
 static void testShapeBaseV12OrderAndReset() {
@@ -952,43 +1073,37 @@ static void testShapeBaseV12OrderAndReset() {
     writer.writeFlag(true);  // damage mask
     writer.writeUnsigned(10, 6);
     writer.writeUnsigned(2, 2);
-    writer.writeFlag(true);  // whiteout
-    writer.writeUnsigned(0, 9); writer.writeUnsigned(0, 8);
-    writer.writeFlag(true);  // animation mask
-    writer.writeFlag(true);  // animation slot 0
-    writer.writeUnsigned(17, 5);
-    writer.writeUnsigned(2, 2);
-    f32(writer, 1.5f);
-    f32(writer, 0.25f);
-    writer.writeFlag(true);  // at end
-    for (int i = 1; i < 4; ++i) writer.writeFlag(false);
-    writer.writeFlag(true);  // sound mask
+    writer.writeFlag(true);  // blow apart
+    writer.writeUnsigned(0, 9); writer.writeUnsigned(0, 8); // damage normal
+    writer.writeFlag(true);  // sound mask comes first
     writer.writeFlag(true);  // sound slot 0
     writer.writeFlag(true);  // playing
     writer.writeUnsigned(321, 11);
     for (int i = 1; i < 4; ++i) writer.writeFlag(false);
+    writer.writeFlag(true);  // animation mask
+    writer.writeFlag(true);  // animation slot 0
+    writer.writeUnsigned(17, 5);
+    writer.writeUnsigned(2, 2);
+    writer.writeFlag(true); // forward
+    writer.writeFlag(true); // at end
+    for (int i = 1; i < 4; ++i) writer.writeFlag(false);
     writer.writeFlag(true);  // image mask
     writer.writeFlag(true);  // image slot 0
     writer.writeFlag(true); writer.writeUnsigned(77, 11);
-    writer.writeFlag(false); // no skin tag
-    writer.writeFlag(false); // no script animation prefix
-    writer.writeFlag(false); // animate all shapes
-    writer.writeFlag(true);  // wet
-    writer.writeFlag(false); // motion
-    writer.writeFlag(true);  // ammo
+    writer.writeFlag(false); // no skin
+    writer.writeFlag(false); // trigger
     writer.writeFlag(false); // loaded
+    writer.writeFlag(true);  // ammo
+    writer.writeFlag(true);  // wet
     writer.writeFlag(false); // target
-    writer.writeFlag(false); // trigger down
-    writer.writeFlag(false); // alt trigger down
-    for (int i = 0; i < 8; ++i) writer.writeFlag(false);
-    writer.writeUnsigned(4, 3); writer.writeUnsigned(0, 3); writer.writeUnsigned(0, 3);
-    writer.writeFlag(true); writer.writeFlag(false); writer.writeFlag(false);
+    writer.writeUnsigned(4, 3); // fire count, no initial flag on update
     for (int i = 1; i < 8; ++i) writer.writeFlag(false);
     writer.writeFlag(true);  // cloak/shield/invincible mask
     writer.writeFlag(true);  // cloak update
     writer.writeFlag(true);  // cloaked
-    writer.writeFlag(false); // cloak skin update
-    writer.writeFlag(false); // no cloak fade
+    writer.writeFlag(false); // not controlled
+    writer.writeFlag(false); // not fading
+    writer.writeFlag(true);  // currently visible
     writer.writeFlag(true);  // shield update
     writer.writeFlag(false); // shield normal, then level
     writer.writeUnsigned(0, 9); writer.writeUnsigned(0, 8);
@@ -1001,11 +1116,11 @@ static void testShapeBaseV12OrderAndReset() {
     auto payload = stream(writer);
     assert(V12::readGhostPayload(payload, 31, false, {}, &state));
     assert(state.hasHealth && state.hasMaxHealth && state.maxHealth == 100.0f &&
-           state.damageState == 2);
+           state.damageState == 2 && state.blowApart);
     assert(state.soundThreads[0].valid && state.soundThreads[0].playing &&
            state.soundThreads[0].profileId == 321);
     assert(state.threads[0].sequence == 17 && state.threads[0].state == 2 &&
-           state.threads[0].timescale == 1.5f && state.threads[0].position == 0.25f);
+           state.threads[0].forward && state.threads[0].atEnd && state.threads[0].position == 1.0f);
     assert(state.mountedImages[0].datablockId == 77 && state.mountedImages[0].firing);
     assert(state.hasCloak && state.cloaked && state.hasShield);
     assert(payload.readUnsigned(6) == 0x2a && !payload.failed());
@@ -1780,8 +1895,14 @@ static void testHudStateAndLifecycleParity() {
     parser.handleHudRemoteCommand("updatePackText", {"updatePackText", "2"});
     assert(parser.getBackpackHud().packIndex == 6 && parser.getBackpackHud().active);
     assert(parser.getBackpackHud().text == "2");
+    assert(parser.getBackpackHud().bitmap == "gui/hud_new_packinventory");
+    parser.handleHudRemoteCommand("setBackpackHudItem", {"setBackpackHudItem", "3", "1"});
     parser.handleHudRemoteCommand("setRepairPackIconOff", {"setRepairPackIconOff"});
+    assert(parser.getBackpackHud().active && parser.getBackpackHud().text == "2");
+    assert(parser.getBackpackHud().bitmap == "gui/hud_new_packrepair");
+    parser.handleHudRemoteCommand("setBackpackHudItem", {"setBackpackHudItem", "0", "0"});
     assert(!parser.getBackpackHud().active && parser.getBackpackHud().text.empty());
+    assert(parser.getBackpackHud().bitmap.empty());
 
     // Mission transitions and replay seeks must not carry HUD state forward.
     parser.handleHudRemoteCommand("setWeaponsHudActive", {"setWeaponsHudActive", "2"});
@@ -1931,8 +2052,10 @@ static void testMatchRuntimeParity() {
 static void testSparseScreenEffectParity() {
     V12::ServerGameState live;
     V12BitWriter writer;
-    writer.writeUnsigned(0, 2); // rate fields
-    for (int i = 0; i < 4; ++i) writer.writeUnsigned(0, 7);
+    V12::RateInfo rates;
+    rates.hasCurrent = true; rates.updateDelay = 32; rates.packetSize = 450;
+    rates.hasMaximum = true; rates.maxUpdateDelay = 32; rates.maxPacketSize = 512;
+    V12::writeRateInfo(writer, rates);
     writer.writeUnsigned(0, 32); // last move ack
     writer.writeFlag(true);      // effects section
     writer.writeFlag(true); writer.writeUnsigned(64, 7);
@@ -2013,6 +2136,12 @@ static void testHudCrosshairVisibility() {
     assert(!HudParity::crosshairVisible(true, false, false));
     assert(!HudParity::crosshairVisible(false, true, false));
     assert(!HudParity::crosshairVisible(false, false, true));
+    assert(HudParity::navHudAssetAcquirable("StaticShape", 48, true, 0));
+    assert(HudParity::navHudAssetAcquirable("Turret", 49, true, 1));
+    assert(!HudParity::navHudAssetAcquirable("StaticShape", -1, true, 0));
+    assert(!HudParity::navHudAssetAcquirable("Turret", 49, false, 0));
+    assert(!HudParity::navHudAssetAcquirable("Turret", 49, true, 2));
+    assert(!HudParity::navHudAssetAcquirable("VehicleBlocker", 49, true, 0));
     assert(HudParity::navHudMarkerEligible(true, false, false, false, false));
     assert(HudParity::navHudMarkerEligible(false, true, false, false, false));
     assert(!HudParity::navHudMarkerEligible(false, false, false, false, false));
@@ -2066,10 +2195,12 @@ static void testConsoleAssignmentWhitespaceParity() {
 }
 
 int main() {
-    testDataBlocks(); testProjectileImpact(); testTerrainRaycastNormalParity(); testProjectileDatablockReferences(); testProjectileVisualDefaults(); testTerrainHoles();
+    testDataBlocks(); testProjectileImpact(); testTerrainRaycastNormalParity(); testProjectileDatablockReferences(); testProjectileVisualDefaults(); testTerrainHoles(); testTerrainRepeatsAcrossMissionBoundary();
     testTerrainSplitInterpolation();
     testSparseVehicleStateMerge(); testSparseAppearanceStateMerge();
     testSparseDamageAndUnmountMerge();
+    testNativeStaticShapeAffineTransform();
+    testNativeSunAndWaterPayloadAlignment();
     testVehicleStateMergeAndControl();
     testMountedImageWireOrder();
     testShapeBaseV12OrderAndReset();
@@ -2095,6 +2226,7 @@ int main() {
     testMissionHiddenObjectParity();
     testGhostClassParity();
     testFreeCameraSpeedParity();
+    testFreeCameraAxes();
     testCameraPitchParity();
     testAnimationDeltaParity();
     testDtsThreadTimingParity();

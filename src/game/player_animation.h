@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,14 @@ inline bool hasRunContact(float feetHeight, float floorHeight, float normalUp,
     if (std::fabs(feetHeight - floorHeight) > 0.03f && feetHeight > floorHeight)
         return false;
     return normalUp > std::cos(runSurfaceAngleDeg * 3.14159265358979323846f / 180.0f);
+}
+
+// The dismount may have no ActionMask. Only release the held seat pose
+// from that mount, never a newer action or a held death sequence.
+inline bool releasedMountAction(bool mounted, uint32_t revision,
+                                uint32_t dismountRevision, const std::string& clip) {
+    return !mounted && revision != 0 && revision == dismountRevision &&
+           (sameName(clip, "sitting") || sameName(clip, "scoutroot"));
 }
 
 // Normalized position of a wired action at `now`: the packed position plus

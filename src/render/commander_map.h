@@ -109,6 +109,7 @@ public:
     void clearSelection(bool keepPlayers);
     void clearHilight();
     void followLastSelected();
+    void centerOnPlayer();
     void resetCamera();
     bool selectControlObject();
     bool selectClientTarget(ClientTargetObject* target, bool sel);
@@ -147,6 +148,7 @@ private:
     float fov_ = 90.0f;
     float ceiling_ = 0.0f;
     uint32_t lastTime_ = 0;
+    uint32_t zoomLeftDown_ = 0, zoomRightDown_ = 0;
     bool haveTerrain_ = false;
     float lastExtent_[4] = {0, 0, 0, 0};
     // The projection the frame was drawn with (canvas logical coordinates).
@@ -180,6 +182,7 @@ private:
     void computeMaxZ();
     void clampCamera();
     void updateCamera();
+    void applyZoomTap(uint32_t started, int direction);
     void updateMouseDrag();
     bool objectPosition(const Entry& e, float out[3]) const;
     void cursorForMode();

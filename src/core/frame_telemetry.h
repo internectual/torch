@@ -186,13 +186,16 @@ public:
     bool writeCsv(const std::string& path) const {
         FILE* f = fopen(path.c_str(), "w");
         if (!f) return false;
-        fprintf(f, "t,interval_ms,swap_ms,events_ms,net_ms,update_ms,render_ms,ticks,pkt_rx,pkt_tx,since_rx_ms,since_tx_ms,lag_ms,render_t,view_yaw\n");
+        fprintf(f, "t,interval_ms,swap_ms,events_ms,net_ms,update_ms,render_ms,ticks,pkt_rx,pkt_tx,since_rx_ms,since_tx_ms,lag_ms,render_t,view_yaw"
+                   ",shadow_ms,world_ms,demo_ghosts_ms,live_ghosts_ms,hud_ms,gui_ms\n");
         for (auto& s : samples)
-            fprintf(f, "%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%.2f,%.5f,%.5f\n", s.t, s.interval, s.swap,
+            fprintf(f, "%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%.2f,%.5f,%.5f"
+                       ",%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", s.t, s.interval, s.swap,
                     s.events, s.net, s.update, s.render, s.ticks, s.pktRx, s.pktTx, s.sinceRx, s.sinceTx, s.lag,
-                    s.renderTime, s.viewYaw);
-        fclose(f);
-        return true;
+                    s.renderTime, s.viewYaw, s.zones[Shadow], s.zones[World], s.zones[DemoGhosts],
+                    s.zones[LiveGhosts], s.zones[Hud], s.zones[Gui]);
+        const bool wrote = !ferror(f);
+        return fclose(f) == 0 && wrote;
     }
 
     size_t sampleCount() const { return samples.size(); }

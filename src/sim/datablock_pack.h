@@ -21,11 +21,13 @@ constexpr uint32_t ObjectIdLast = 2050;
 
 // Resolves a datablock name or id to its object id (0 when not a datablock).
 using Resolver = std::function<uint32_t(const std::string&)>;
+using ShapeChecksum = std::function<uint32_t(const std::string&)>;
 
 class Context {
 public:
-    Context(const ScriptObject* data, TorqueBitWriter& w, Resolver resolver)
-        : data(data), w(w), resolver(std::move(resolver)) {}
+    Context(const ScriptObject* data, TorqueBitWriter& w, Resolver resolver,
+            ShapeChecksum shapeChecksum = {})
+        : data(data), w(w), resolver(std::move(resolver)), shapeChecksum(std::move(shapeChecksum)) {}
     const ScriptObject* data;
     TorqueBitWriter& w;
 
@@ -45,6 +47,11 @@ public:
     // A datablock name or id (from a list-valued field): its id, 0 when none.
     uint32_t resolve(const std::string& name) const { return resolver && !name.empty() ? resolver(name) : 0; }
 
+    // Checksum of the actual mounted shape resource (0 when unavailable).
+    uint32_t resolveShapeChecksum() const {
+        return shapeChecksum ? shapeChecksum(str("shapeFile")) : 0;
+    }
+
     // if (writeFlag(id)) writeRangedU32(id, DataBlockObjectIdFirst, DataBlockObjectIdLast)
     void writeRef(uint32_t id);
     // Stream::write(ColorF) sends a ColorI: four bytes r, g, b, a (U32 LE).
@@ -54,6 +61,7 @@ public:
 
 private:
     Resolver resolver;
+    ShapeChecksum shapeChecksum;
 };
 
 using PackFn = std::function<void(Context&)>;

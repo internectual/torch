@@ -361,6 +361,7 @@ struct Update {
     float headX = 0, headZ = 0; // ghost: [-1, 1] of maxLookAngle; packet: radians
     float rotZ = 0;
     bool falling = false, jetting = false;
+    bool hasMovementFlags = true; // MoveMask carries these; Player::readPacketData does not.
     bool allowWarp = true;
     int maxWarpTicks = MaxWarpTicks;
     bool simulateDuringWarp = false;
@@ -402,8 +403,10 @@ inline void unpackUpdate(State& s, const Data& d, const Update& u, bool initial,
     s.actionState = u.actionState;
     s.headPitch = headInRadians ? u.headX : u.headX * d.maxLookAngle;
     s.headYaw = headInRadians ? u.headZ : u.headZ * d.maxLookAngle;
-    s.falling = u.falling;
-    s.jetting = u.jetting;
+    if (u.hasMovementFlags) {
+        s.falling = u.falling;
+        s.jetting = u.jetting;
+    }
     s.warpTicks = 0;
     if (s.initialized && !initial && u.allowWarp) {
         s.warpOffset = sub(u.position, s.position);

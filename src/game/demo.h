@@ -14,6 +14,7 @@
 #include <vector>
 #include <map>
 #include <functional>
+#include <optional>
 #include <algorithm>
 #include "game/shape_threads.h"
 #include <cstdio>
@@ -21,6 +22,7 @@
 
 #include "core/math.h"
 #include "net/v12_datablocks.h"
+#include "net/observer_demo_recording.h"
 #include "sim/target_name.h"
 
 // ─── Vec3 / Quat helpers ───────────────────────────────────────
@@ -55,8 +57,12 @@ public:
     AffineTransform readAffineTransform(const Vec3& cp = Vec3{});
     int*       readMatrixF(Vec3* outPos = nullptr); // returns elements[16] (internal)
     std::string readString();
+    void traceStrings(std::vector<V12BitStream::StringSpan>* trace) { stringTrace = trace; }
     std::string readRawString();
     std::string unpackNetString();
+    void setLegacy24834(bool enabled) { legacy24834_ = enabled; }
+    bool legacy24834() const { return legacy24834_; }
+    int tagBits() const { return legacy24834_ ? 16 : 10; }
     void setStringBufferEnabled(bool en) { stringBufferEnabled = en; if (!en) stringBuffer.clear(); }
     bool stringBufferOn() const { return stringBufferEnabled; }
     const std::string& stringBufferContents() const { return stringBuffer; }
@@ -95,7 +101,9 @@ private:
     int maxReadBitNum;
     bool error;
     std::string stringBuffer;
+    std::vector<V12BitStream::StringSpan>* stringTrace = nullptr;
     bool stringBufferEnabled = false;
+    bool legacy24834_ = false;
 
     struct HuffNode { int pop, index0, index1; };
     struct HuffLeaf { int pop, symbol, numBits, code; };
@@ -112,6 +120,11 @@ namespace T2Demo {
     constexpr int MaxGhostCount = 1024;
     constexpr int GhostIdBitSize = 10;
     constexpr int NetEventClassBitSize = 6;
+    inline constexpr uint32_t Legacy24834Tag = 0x00300004;
+    inline constexpr uint32_t Retail25034Tag = 0x00330004;
+    inline constexpr bool isPlaybackTag(uint32_t tag, uint32_t targetTag) {
+        return tag == Legacy24834Tag || tag == Retail25034Tag || tag == targetTag;
+    }
     constexpr int NetEventClassFirst = 255;
     constexpr int NetEventClassCount = 26;
     inline static const char* NetEventClassNames[NetEventClassCount] __attribute__((unused)) = {
@@ -160,12 +173,16 @@ namespace T2Demo {
     // Move blocks belong to the tick they follow. ticksBefore[i] is the number
     // of Move blocks preceding block i (size = block count + 1).
     constexpr double TickSeconds = 0.032;
+    inline float playbackTickTime(int tick) { return (float)(tick * TickSeconds); }
     inline int playbackTargetTick(float time) {
         if (!std::isfinite(time) || time <= 0.0f) return 0;
-        // Round away float error so 0.032 * n maps back to tick n.
-        const double tick = std::floor((double)time / TickSeconds + 1e-6);
-        return tick >= (double)std::numeric_limits<int>::max()
-            ? std::numeric_limits<int>::max() : (int)tick;
+        const double floorTick = std::floor((double)time / TickSeconds);
+        if (floorTick >= (double)std::numeric_limits<int>::max())
+            return std::numeric_limits<int>::max();
+        const int tick = (int)floorTick;
+        // A tick timestamp is itself rounded to float. Compare against that
+        // exact boundary rather than accepting times within a fixed epsilon.
+        return time >= playbackTickTime(tick + 1) ? tick + 1 : tick;
     }
     // Blocks to process to reach `time`: through the Move block that
     // completes the target tick, as a tick-stepped playback would.
@@ -178,7 +195,7 @@ namespace T2Demo {
     inline float playbackBlockTime(int blockIndex, const std::vector<int>& ticksBefore) {
         if (ticksBefore.empty()) return 0.0f;
         const int index = std::clamp(blockIndex, 0, (int)ticksBefore.size() - 1);
-        return (float)(ticksBefore[index] * TickSeconds);
+        return playbackTickTime(ticksBefore[index]);
     }
     // Live play: the newest generated move ends at `edge`; `moveClock` is the time since it
     // (0..1 tick). Render at edge + moveClock, never backwards and never more than one tick
@@ -441,11 +458,12 @@ struct DemoTargetState {
     // unchanged), EmptyTag sets it empty, and an id without its NetString
     // yet clears it until that NetStringEvent arrives.
     static constexpr int EmptyTag = 0x400;
+    static constexpr int LegacyEmptyTag = 0x10000;
     static void updateString(const std::map<int, std::string>& netStrings,
-                             std::string& value, int& pending, int tag) {
+                             std::string& value, int& pending, int tag, int emptyTag = EmptyTag) {
         if (tag < 0) return;
         pending = -1;
-        if (tag == EmptyTag) {
+        if (tag == emptyTag) {
             value.clear();
             return;
         }
@@ -534,6 +552,18 @@ struct GameState {
     float controlHeadX{}, controlHeadZ{}, controlRotZ{};
     // The vehicle the control player pilots (Player::readPacketData), or -1.
     int controlPilotedGhostIndex{ -1 };
+    struct VehicleControlUpdate {
+        bool present = false;
+        int classId = -1;
+        Vec3 position{}, linearMomentum{};
+        Vec4 rotation{};
+        float steeringYaw = 0.0f;
+        bool frozen = false;
+    } controlVehicle;
+    struct TurretControlUpdate {
+        bool present = false;
+        float activation = 0.0f, phi = 0.0f, theta = 90.0f;
+    } controlTurret;
     // The rest of Player::readPacketData, for the recorder's simulation.
     PlayerPrediction::Update controlPlayer;
     int controlJumpDelay{}, controlJumpSurfaceLastContact{};
@@ -693,9 +723,13 @@ struct BackpackHudState {
 };
 
 struct InventoryHudState {
-    std::map<int, int> slots; // slot index -> amount
+    std::map<int, int> slots; // item id -> amount
+    std::vector<int> slotOrder; // visible slots retain the client's insertion order
     std::map<int, std::string> bitmaps;
     std::string backgroundBitmap;
+    std::string highlightBitmap;
+    std::string infiniteAmountBitmap;
+    int activeIndex = -1;
 };
 
 struct VehicleHudState {
@@ -722,6 +756,12 @@ struct PathManagerEntry {
 struct DTSShape; // forward decl
 
 struct GhostEntry {
+    uint64_t lifetime = 0; // presentation identity, not the reusable wire slot
+    struct {
+        std::string name;
+        int32_t team = 0;
+        bool hidden = false;
+    } waypoint;
     struct ThreadState {
         int sequence = -1;
         int state = 0;
@@ -916,7 +956,12 @@ struct GhostEntry {
     bool actionHoldAtEnd = false, actionAtEnd = false;
     bool actionFirstPerson = false; // the action animates the spine in first person
     float actionAnimPos = 0.0f;
-    float actionTime = 0.0f; // demo time the action update arrived
+    float actionTime = 0.0f; // replay or live time the action update arrived
+    uint32_t liveActionRevision = 0;
+    uint32_t liveDismountRevision = 0;
+    bool liveHasMove = false;
+    float liveNextContactProbe = 0.0f;
+    float liveLastContact = -1.0f;
     // Player MoveMask state, in Torque world space.
     bool falling = false, jetting = false;
     // Turret CapacitorEnergy (0..1), or -1 before the turret sends it.
@@ -940,6 +985,7 @@ struct GhostEntry {
     ShapeLighting::State shapeLight;
     // Jet flare thread position in [0, 1] (Player::processTick).
     float jetFlarePosition = 0.0f;
+    float liveHeat = 0.0f; // advanced with the live ghost, not by a HUD control
     // Vehicle jets: the networked jetting flag and thrust direction, and the
     // client's back/bottom Activate/Maintain thread state.
     float spawnTime = -1.0f; // demo time this ghost first rendered
@@ -1017,6 +1063,7 @@ public:
     std::vector<int> getAllIndices() const;
 private:
     std::map<int, GhostEntry> ghosts;
+    uint64_t nextLifetime = 1;
 };
 
 // ─── DemoBlock ──────────────────────────────────────────────────
@@ -1033,7 +1080,7 @@ struct DemoPlayerInfo {
     float damage{0};
     int clientId{-1}; // ClientManager id used by score and roster callbacks.
     int targetId{-1}; // GameBase TargetManager slot used by player ghosts.
-    int score{0};
+    std::optional<int> score;
     int ping{0};
     int packetLoss{0};
 };
@@ -1110,6 +1157,28 @@ struct RecordedMoveQueue {
     }
 };
 
+// Read-only commander markers from the recording, not actionable client
+// tasks. Keep their state with the parser so seeking restores their lifetime.
+struct RecordedCommandMarker {
+    static constexpr double OfferLifetime = 2.0; // stock HUD target timeout
+    double receivedAt{};
+    int targetId = -1;
+    bool assigned = false;
+    bool hasPosition = false;
+    Vec3 position{};
+    std::string text;
+
+    bool visibleAt(double seconds) const {
+        return hasPosition && receivedAt <= seconds &&
+            (assigned || seconds <= receivedAt + OfferLifetime);
+    }
+};
+
+struct RecordedCommandHud {
+    std::string pendingDescription;
+    std::vector<RecordedCommandMarker> markers;
+};
+
 struct DemoParserSnapshot {
     size_t blockStreamOffset{};
     int blockCount{-1};
@@ -1132,11 +1201,16 @@ struct DemoParserSnapshot {
     std::string currentMission;
     int nextChangeIdx{};
     std::vector<DemoTimedEvent> eventLog;
+    RecordedCommandHud commandHud;
+    std::optional<double> clockAnchor;
     std::vector<DemoPlayerInfo> playerInfo;
     std::map<std::string, std::string> skinToPlayer;
     std::map<int, DemoTargetState> targets;
     std::array<uint32_t, 16> targetVisible{};
     int clientSensorGroup = 0;
+    bool clientSensorGroupKnown = false;
+    uint32_t defaultSensorColor = 0xff0000ffu;
+    std::map<std::pair<int, uint32_t>, uint32_t> sensorGroupColors;
     WeaponsHudState weaponsHud;
     BackpackHudState backpackHud;
     InventoryHudState inventoryHud;
@@ -1163,12 +1237,25 @@ public:
     const std::map<int, DemoTargetState>& getTargets() const { return targets_; }
     // The client's sensor group (SetSensorGroupEvent).
     int clientSensorGroup() const { return clientSensorGroup_; }
+    // The recorded control Player can identify the group before the demo
+    // has delivered its first explicit sensor-group update.
+    int commanderSensorGroup(int controlGhostIndex) const;
     // TargetManager::getSensorGroupColor(viewer, target) as RGBA bytes:
     // SensorInfo::smDefaultColor (255, 0, 0, 255) until the server sets it.
     uint32_t sensorGroupColor(int viewer, int target) const {
-        if (target < 0 || target >= 32) return 0xff0000ffu;
+        if (target < 0 || target >= 32) return defaultSensorColor_;
         auto it = sensorGroupColors_.find({viewer, uint32_t(1) << target});
-        return it == sensorGroupColors_.end() ? 0xff0000ffu : it->second;
+        return it == sensorGroupColors_.end() ? defaultSensorColor_ : it->second;
+    }
+    // Slot-modulated objectives use the native target manager palette, including
+    // its recorded default for intentionally sparse enemy entries. Legacy
+    // recordings have no opening palette; only an explicit update is proof.
+    std::optional<uint32_t> objectiveSensorGroupColor(int viewer, int target) const {
+        if (viewer < 0 || viewer >= 32 || target < 0 || target >= 32) return std::nullopt;
+        auto it = sensorGroupColors_.find({viewer, uint32_t(1) << target});
+        if (it != sensorGroupColors_.end()) return it->second;
+        if (header.protocolVersion == T2Demo::Legacy24834Tag) return std::nullopt;
+        return defaultSensorColor_;
     }
     // TargetInfo::VisibleToSensor of a client target.
     bool isTargetVisibleToSensor(int targetId) const {
@@ -1180,6 +1267,11 @@ public:
     int getMoveBlockCount() const;
     // Move ticks preceding each block; size getBlockCount() + 1.
     const std::vector<int>& getMoveTicksBefore();
+    // Playback chooses timestamps recorded by 24834 and Move ticks for
+    // 25034/live play. A cursor denotes the number of consumed blocks.
+    float playbackCursorTime(int cursor);
+    float playbackEventTime(int index);
+    int playbackCursorAt(float seconds);
     uint32_t getPacketsParsed() const { return packetsParsed; }
     // First packet parse fault. Once set, later packets are dropped until
     // reset() or restoring a snapshot taken before the fault.
@@ -1198,6 +1290,11 @@ public:
     void beginLiveStream(uint32_t connectSequence = 0);
     void appendLiveBlock(int type, const uint8_t* data, size_t size);
     bool isLiveStream() const { return live_; }
+    V12::ObserverDemoRecording& liveRecorder() { return liveRecorder_; }
+    void setLiveRecordingView(bool firstPerson, float fov) {
+        liveRecordingFirstPerson_ = firstPerson;
+        liveRecordingFov_ = fov;
+    }
     void reset();
     void resetMissionState();
     int processBlocks(int count);
@@ -1215,12 +1312,16 @@ public:
     void setCurrentBlock(int blockIndex);
 
     // Demo event log
+    const RecordedCommandHud& commandHud() const { return commandHud_; }
+    std::optional<double> clockAnchor() const { return clockAnchor_; }
     const std::vector<DemoTimedEvent>& getEventLog() const { return eventLog_; }
     void clearEventLog() { eventLog_.clear(); }
 
     // Scoreboard data (player names, scores)
     using PlayerInfo = DemoPlayerInfo;
     const std::vector<PlayerInfo>& getPlayerInfo() const { return playerInfo_; }
+    // Scope is an independent ghost lifetime, not roster membership.
+    int scopedPlayerGhost(const PlayerInfo& player, int preferredGhost = -1) const;
     const std::string& getPlayerNameForSkin(const std::string& skin) const;
 
     // HUD state (ported from t2-mapper StreamEngine)
@@ -1251,6 +1352,10 @@ private:
     // Decompressed block stream
     uint8_t* decompressed{};
     bool live_ = false;
+    bool liveRecordingFirstPerson_ = true;
+    float liveRecordingFov_ = 90.f;
+    V12::ObserverDemoRecording liveRecorder_{};
+    unsigned liveRecordingNextEvent_ = 0;
     size_t decompressedSize{};
     int blockStreamOffset{};
     int blockCount_{ -1 };
@@ -1270,6 +1375,9 @@ private:
 
     // Demo event log
     std::vector<DemoTimedEvent> eventLog_;
+    RecordedCommandHud commandHud_;
+    std::optional<double> initialClockAnchor_, clockAnchor_;
+    void applyRecordedCommandHud(const PacketData& packet, double seconds);
 
     // Scoreboard data
     std::vector<PlayerInfo> playerInfo_;
@@ -1290,7 +1398,11 @@ private:
     BackpackHudState initialBackpackHud_;
     InventoryHudState initialInventoryHud_;
     AmmoHudState initialAmmoHud_;
-    std::map<std::pair<int, uint32_t>, uint32_t> sensorGroupColors_;
+    std::map<std::pair<int, uint32_t>, uint32_t> sensorGroupColors_, initialSensorGroupColors_;
+    uint32_t defaultSensorColor_ = 0xff0000ffu;
+    uint32_t initialDefaultSensorColor_ = 0xff0000ffu;
+    int initialClientSensorGroup_ = 0;
+    bool initialClientSensorGroupKnown_ = false;
 
     // Packet parser state
     Vec3 compressionPoint;
@@ -1304,12 +1416,16 @@ private:
     // toggle words flip it.
     std::array<uint32_t, 16> targetVisible_{};
     int clientSensorGroup_ = 0;
+    bool clientSensorGroupKnown_ = false;
+    void seedDemoSensorGroup(const GhostEntry* control);
     void applyTarget(GhostEntry& ghost) const;
     // TargetManagerNotify::targetChanged: the target's ghosts and roster
     // entry follow its new info.
     void targetChanged(int targetId);
     void syncTargetPlayer(int targetId);
+    void applyRecordedRosterCommand(const std::vector<std::string>& args);
     std::vector<int> moveTicksBefore_;
+    std::vector<uint32_t> legacyBlockTimesMs_;
     uint32_t packetsParsed{};
     std::string parseFault_;
     uint32_t packetsDroppedAfterFault_{};
@@ -1337,7 +1453,9 @@ private:
     void readEvents(BitStream& bs, std::vector<NetEventInfo>& outEvents, const Vec3& compressionPoint);
     bool readEventPayload(BitStream& bs, NetEventInfo& ev, const Vec3& compressionPoint,
                           bool applyEffects);
-    void readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, int seqNumber, const Vec3* compressionPoint = nullptr);
+    void readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, int seqNumber,
+                    const Vec3* compressionPoint = nullptr,
+                    std::vector<V12::ObserverDemoRecording::GhostRecord>* lifetime = nullptr);
 
     // Apply protocol header
     bool applyProtocolHeader(const DnetHeader& dnet, bool& dispatchData);

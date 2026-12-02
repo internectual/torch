@@ -12,6 +12,7 @@
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/console.h"
+#include "core/engine.h"
 #include <algorithm>
 #include <bitset>
 #include <cmath>
@@ -1099,6 +1100,14 @@ void registerTargetManagerNatives(TorqueScript& ts) {
     });
     ts.registerNative("GameConnection::getSensorGroup", [arg](const Args& args) -> VMValue {
         GameConnection* connection = findConnection(arg(args, 0));
+        const auto* server = ScriptEngine::instance().findObject("ServerConnection");
+        if (connection && !connection->isServer && server && server->engine.get() == connection) {
+            auto& engine = Engine::instance();
+            if (engine.hasGame()) {
+                if (const DemoParser* parser = engine.game().getDemoParser())
+                    return VMValue((int32_t)parser->clientSensorGroup());
+            }
+        }
         return VMValue((int32_t)(connection ? connectionSensorGroup(*connection) : 0));
     });
     ts.registerNative("GameConnection::getReceivedDataBlocks", [arg](const Args& args) -> VMValue {

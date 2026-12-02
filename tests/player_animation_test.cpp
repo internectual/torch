@@ -51,6 +51,13 @@ static void testContactAndActionPosition() {
     assert(!hasRunContact(10.0f, 10.0f, 0.2f, 70.0f)); // too steep
     assert(!hasRunContact(10.0f, -1e9f, 1.0f, 70.0f));
 
+    assert(releasedMountAction(false, 17, 17, "sitting"));
+    assert(releasedMountAction(false, 17, 17, "ScoutRoot"));
+    assert(!releasedMountAction(true, 17, 17, "sitting"));
+    assert(!releasedMountAction(false, 17, 16, "sitting"));
+    assert(!releasedMountAction(false, 17, 17, "death7"));
+    assert(!releasedMountAction(false, 0, 0, "sitting"));
+
     assert(sampleActionPosition(0.25f, false, 1.0f, 2.0f, 4.0f) == 0.5f);
     assert(sampleActionPosition(0.25f, true, 1.0f, 2.0f, 4.0f) == 1.0f);
     assert(sampleActionPosition(0.9f, false, 1.0f, 5.0f, 1.0f) == 1.0f);

@@ -7,10 +7,9 @@
 // missionMarker.cc, stationFX*.cc) in the retail (build 25034) layout that
 // Torch's reader (src/net/v12_datablocks.cpp) consumes.
 //
-// Values the engine computes in preload from the loaded shape (the shape CRC,
-// sequence and node indices, hasFlash) cannot be derived from fields; they
-// are sent as the engine's "not found" value (CRC 0, sequence -1, node -1,
-// hasFlash false).
+// The shape checksum is resolved from the mounted resource. Other values
+// derived in preload (sequence and node indices, hasFlash) are not yet computed
+// by this writer and use the engine's "not found" values.
 #include "sim/datablock_pack.h"
 #include "sim/shape_base.h"
 
@@ -88,10 +87,11 @@ std::array<int, 4> colorI(Context& c, const char* field, std::array<int, 4> fall
     return out;
 }
 
-// SimObject::computeCRC: the shape resource's CRC, which the server takes
-// from the loaded .dts in preload. Not derivable from fields: 0 is sent.
+// SimObject::computeCRC: stock clients validate the actual .dts resource
+// before initializing their model and animation sequences.
 void writeComputeCRC(Context& c) {
-    if (c.w.writeFlag(c.boolean("computeCRC", false))) c.w.writeU32(0);
+    if (c.w.writeFlag(c.boolean("computeCRC", false)))
+        c.w.writeU32(c.resolveShapeChecksum());
 }
 
 // --------------------------------------------------------------------------

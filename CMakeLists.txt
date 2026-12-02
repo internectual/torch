@@ -3,6 +3,10 @@ project(torch VERSION 0.1.0 LANGUAGES CXX)
 
 include(CTest)
 
+# Put the optional UPnP worker next to build-tree binaries, and ship it
+# alongside installed game binaries without requiring a t2launch checkout.
+configure_file(scripts/upnp_igd.py upnp_igd.py COPYONLY)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -131,16 +135,12 @@ set(TORCH_AI_SOURCES
     src/ai/ai_console.cpp
 )
 
-set(TORCH_V12_EVENT_SOURCES
+set(TORCH_V12_GHOST_SOURCES
     src/net/v12_bitstream.cpp
     src/net/v12_protocol.cpp
     src/net/v12_registry.cpp
     src/net/v12_events.cpp
     src/net/v12_datablocks.cpp
-)
-
-set(TORCH_V12_GHOST_SOURCES
-    ${TORCH_V12_EVENT_SOURCES}
     src/net/v12_ghosts.cpp
     src/net/v12_ghost_packet.cpp
 )
@@ -197,6 +197,7 @@ set(TORCH_ENGINE_SOURCES
     src/sim/force_field.cpp
     src/sim/projectile_aim.cpp
     src/sim/net_interface.cpp
+    src/net/upnp_hosting.cpp
     src/sim/game_connection.cpp
     src/sim/path_manager.cpp
     src/sim/net_object.cpp
@@ -298,6 +299,7 @@ add_library(torch_won STATIC
     src/won/won_dbquery.cpp
     src/won/won_irc.cpp
     src/won/won_dbproxy.cpp
+    src/won/credential_store.cpp
     src/won/won_runtime.cpp
     src/won/won_natives.cpp)
 target_include_directories(torch_won PUBLIC src)
@@ -317,7 +319,7 @@ target_link_libraries(torch_wonemu PRIVATE torch_won)
 install(TARGETS torch torch_server torch_wonemu
     RUNTIME DESTINATION bin)
 
-install(FILES README.md LICENSE
+install(FILES README.md LICENSE scripts/upnp_igd.py torque-dso.js
     DESTINATION share/torch)
 install(FILES config/render-modifiers.datablocks.cfg config/render-modifiers.objects.cfg
     DESTINATION share/torch/config)
@@ -397,7 +399,7 @@ target_link_libraries(torch_gsm_codec_test PRIVATE ${GSM_LIBRARY})
 
 torch_add_unit_test(torch_voice_event_test torch_voice_event
     tests/voice_event_test.cpp
-    ${TORCH_V12_EVENT_SOURCES}
+    ${TORCH_V12_GHOST_SOURCES}
 )
 
 torch_add_unit_test(torch_collision_bounds_test torch_collision_bounds
@@ -457,6 +459,11 @@ torch_add_unit_test(torch_launch_args_test torch_launch_args tests/launch_args_t
 
 torch_add_unit_test(torch_script_demo_contract_test torch_script_demo_contract
     tests/script_demo_contract_test.cpp)
+torch_add_unit_test(torch_native_recording_test torch_native_recording
+    tests/native_recording_test.cpp
+    ${TORCH_V12_GHOST_SOURCES}
+)
+target_link_libraries(torch_native_recording_test PRIVATE ZLIB::ZLIB)
 
 torch_add_unit_test(torch_trigger_test torch_trigger
     tests/trigger_test.cpp
@@ -536,17 +543,33 @@ torch_configure_demo_test(torch_demo_snapshot_test)
 add_test(NAME torch_demo_snapshot
     COMMAND torch_demo_snapshot_test
         $ENV{HOME}/.torch/base/recordings/treachery.rec)
+add_test(NAME torch_demo_katabatic_hud_seek
+    COMMAND torch_demo_snapshot_test
+        $ENV{HOME}/.loki/tribes2/base/recordings/demo006.rec)
+set_tests_properties(torch_demo_katabatic_hud_seek PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
 add_test(NAME torch_demo_minotaur
     COMMAND torch_demo_snapshot_test
         $ENV{HOME}/.torch/base/recordings/TWL_Minotaur.rec)
 add_test(NAME torch_demo_damnation
     COMMAND torch_demo_snapshot_test
         $ENV{HOME}/.torch/base/recordings/lonzo_damnation.rec)
+add_test(NAME torch_demo_native_full_roster
+    COMMAND torch_demo_snapshot_test
+        $ENV{HOME}/.loki/tribes2/base/recordings/tribesforever-444.rec)
+set_tests_properties(torch_demo_native_full_roster PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
 add_test(NAME torch_demo_mpb
     COMMAND torch_demo_snapshot_test
         $ENV{HOME}/.torch/base/recordings/T2-25034-MPB-Tank-2004.rec)
-set_tests_properties(torch_demo_snapshot torch_demo_minotaur torch_demo_damnation torch_demo_mpb
+add_test(NAME torch_demo_shrike_commands
+    COMMAND torch_demo_snapshot_test
+        $ENV{HOME}/.torch/base/recordings/T2-25034-Shrike-2004.rec)
+set_tests_properties(torch_demo_snapshot torch_demo_minotaur torch_demo_damnation torch_demo_mpb torch_demo_shrike_commands
     PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
+foreach(recording Katabatic_TWL_SH_vs_OHM SES_Divinity ZProtoSS_Katabatic_2002 Xargon_test)
+    add_test(NAME torch_demo_24834_${recording}
+        COMMAND torch_demo_snapshot_test $ENV{HOME}/.torch/base/recordings/${recording}.rec)
+    set_tests_properties(torch_demo_24834_${recording} PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
+endforeach()
 
 add_executable(torch_torque_bit_writer_test
     tests/torque_bit_writer_test.cpp
@@ -689,6 +712,11 @@ add_test(NAME torch_script_dso_roundtrip
         $<TARGET_FILE:torch>)
 set_tests_properties(torch_script_dso_roundtrip PROPERTIES TIMEOUT 45)
 
+add_test(NAME torch_dso_native_startup
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/dso_native_startup_test.sh
+        $<TARGET_FILE:torch>)
+set_tests_properties(torch_dso_native_startup PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+
 add_executable(torch_dso_opmap_probe tests/dso_opmap_probe.cpp tests/console_stub.cpp
     src/script/dso_reader.cpp src/script/dso_opmap.cpp)
 torch_configure_unit_test(torch_dso_opmap_probe)
@@ -713,7 +741,7 @@ set_tests_properties(torch_script_object_semantics PROPERTIES TIMEOUT 45)
 # The engine holds a single-instance lock: tests that launch it run one at a time.
 set_tests_properties(torch_runtime_lifecycle torch_launch_matrix torch_help_output
     torch_warrior_player_view torch_script_path_precedence torch_script_dependency torch_script_compile_failure
-    torch_script_dso_roundtrip torch_mouse_device torch_script_word_range
+    torch_script_dso_roundtrip torch_dso_native_startup torch_mouse_device torch_script_word_range
     torch_script_object_semantics PROPERTIES RESOURCE_LOCK torch_instance)
 
 torch_add_unit_test(torch_shadow_projection_test torch_shadow_projection
@@ -743,6 +771,23 @@ torch_add_unit_test(torch_remote_command_test torch_remote_command tests/remote_
 
 torch_add_unit_test(torch_eye_candy_test torch_eye_candy tests/eye_candy_test.cpp)
 torch_add_unit_test(torch_render_rules_test torch_render_rules tests/render_rules_test.cpp)
+torch_add_unit_test(torch_object_cull_test torch_object_cull tests/object_cull_test.cpp)
+torch_add_unit_test(torch_spectator_director_test torch_spectator_director tests/spectator_director_test.cpp)
+torch_add_unit_test(torch_camera_tour_test torch_camera_tour tests/camera_tour_test.cpp)
+torch_add_unit_test(torch_credential_store_test torch_credential_store
+    tests/credential_store_test.cpp src/won/credential_store.cpp)
+torch_add_unit_test(torch_spectator_link_test torch_spectator_link tests/spectator_link_test.cpp)
+torch_add_unit_test(torch_upnp_hosting_test torch_upnp_hosting
+    tests/upnp_hosting_test.cpp src/net/upnp_hosting.cpp)
+target_link_libraries(torch_upnp_hosting_test PRIVATE Threads::Threads)
+set_tests_properties(torch_upnp_hosting PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
+find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME torch_upnp_server
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/upnp_server_test.py $<TARGET_FILE:torch_server>)
+    set_tests_properties(torch_upnp_server PROPERTIES TIMEOUT 30)
+endif()
+
 torch_add_unit_test(torch_hook_options_test torch_hook_options tests/hook_options_test.cpp)
 
 torch_add_won_test(torch_mem_patch_test torch_mem_patch

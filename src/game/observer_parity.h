@@ -4,8 +4,22 @@
 #include <string>
 #include <cctype>
 #include <cstdint>
+#include <array>
+#include <cmath>
 
 namespace ObserverParity {
+// Same object-space direction as Turret::getMuzzleVector. Angles are
+// radians; the caller rotates the resulting direction into world space.
+inline std::array<float,3> turretDirection(int primaryAxis,float phi,float theta) {
+    const float len = std::sin(theta), p = std::sin(phi)*len, q = std::cos(phi)*len, t = std::cos(theta);
+    switch (primaryAxis) {
+    case 0: return {-p,t,q};
+    case 1: return {p,-t,-q};
+    case 3: return {-p,q,-t};
+    default: return {p,q,t};
+    }
+}
+
 inline bool shouldCycleReplayTargets(bool demoPlaying, bool liveConnection) {
     return demoPlaying && !liveConnection;
 }

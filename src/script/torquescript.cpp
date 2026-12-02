@@ -1,4 +1,5 @@
 #include "script/torquescript.h"
+#include "script/dso_source_cache.h"
 #include "sim/net_object.h"
 #include "sim/engine_classes.h"
 #include "sim/net_string_table.h"
@@ -8,9 +9,6 @@
 #include "core/engine.h"
 #include "game/game.h"
 #include "fs/path_policy.h"
-#include <sys/stat.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <cmath>
 #include <cstring>
@@ -19,8 +17,6 @@
 #include <fstream>
 #include <set>
 #include <filesystem>
-
-extern char** environ;
 
 static void syncGuiField(const std::string& objName, const std::string& field, const VMValue& val);
 #include <cctype>
@@ -64,23 +60,6 @@ static bool isCompilableExt(const std::string& p) {
 
 static std::string normalizedScriptPath(const std::string& path) {
     return std::filesystem::path(path).lexically_normal().generic_string();
-}
-
-static bool readU32Bounded(const std::vector<uint8_t>& data, size_t& offset, uint32_t& value) {
-    if (offset > data.size() || data.size() - offset < sizeof(uint32_t)) return false;
-    value = (uint32_t)data[offset] | ((uint32_t)data[offset + 1] << 8) |
-            ((uint32_t)data[offset + 2] << 16) | ((uint32_t)data[offset + 3] << 24);
-    offset += sizeof(uint32_t);
-    return true;
-}
-
-static bool readStringBounded(const std::vector<uint8_t>& data, size_t& offset,
-                              std::string& value) {
-    uint32_t length = 0;
-    if (!readU32Bounded(data, offset, length) || length > data.size() - offset) return false;
-    value.assign((const char*)data.data() + offset, length);
-    offset += length;
-    return true;
 }
 
 struct TorqueScript::Impl {
@@ -141,109 +120,6 @@ struct TorqueScript::Impl {
 
     // GUI parent-child tracking (persists across expressions within a file)
     std::vector<ScriptObject*> guiParentStack;
-
-    // Compile .cs to .dso using the turd compiler (Node.js)
-    bool compileToDSO(const std::string& srcContent, const std::string& dsoFullPath) {
-        // Look for the compiler script in the data directory
-        std::string compilerScript = Console::instance().getStringVariable("compilerScript");
-        if (compilerScript.empty()) {
-            // Try default locations relative to CWD
-            for (auto* p : {"./torque-dso.js", "../torque-dso.js", "data/torque-dso.js"}) {
-                struct stat st;
-                if (stat(p, &st) == 0) { compilerScript = p; break; }
-            }
-        }
-        // Node.js path
-        std::string nodeBin = Console::instance().getStringVariable("nodePath");
-        if (nodeBin.empty()) nodeBin = "node";
-        struct stat st;
-        if (compilerScript.empty() || stat(compilerScript.c_str(), &st) != 0) {
-            Console::instance().printf(LogLevel::Debug, "TS: turd compiler not found");
-            return false;
-        }
-        // Create parent directory (and intermediate dirs)
-        auto mkdirP = [](const std::string& p) {
-            size_t pos = 0;
-            while ((pos = p.find('/', pos + 1)) != std::string::npos) {
-                std::string sub = p.substr(0, pos);
-                struct stat st; if (stat(sub.c_str(), &st) != 0) mkdir(sub.c_str(), 0755);
-            }
-            struct stat st; if (stat(p.c_str(), &st) != 0) mkdir(p.c_str(), 0755);
-        };
-        auto sl = dsoFullPath.rfind('/');
-        if (sl != std::string::npos) mkdirP(dsoFullPath.substr(0, sl));
-        // Write source to temp file, compile, clean up
-        std::string tmpPath = dsoFullPath + ".src.tmp";
-        {
-            FILE* f = fopen(tmpPath.c_str(), "w");
-            if (!f) return false;
-            fwrite(srcContent.data(), 1, srcContent.size(), f);
-            fclose(f);
-        }
-        std::vector<char*> argv;
-        argv.push_back(const_cast<char*>(nodeBin.c_str()));
-        argv.push_back(const_cast<char*>(compilerScript.c_str()));
-        argv.push_back(const_cast<char*>(tmpPath.c_str()));
-        argv.push_back(const_cast<char*>(dsoFullPath.c_str()));
-        static std::string target = "Tribes2";
-        argv.push_back(const_cast<char*>(target.c_str()));
-        argv.push_back(nullptr);
-        pid_t pid = 0;
-        const int spawnResult = posix_spawnp(&pid, nodeBin.c_str(), nullptr, nullptr,
-                                             argv.data(), environ);
-        int status = 0;
-        const int waitResult = spawnResult == 0 ? waitpid(pid, &status, 0) : -1;
-        if (spawnResult != 0 || waitResult < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            unlink(tmpPath.c_str());
-            return false;
-        }
-        unlink(tmpPath.c_str());
-        Console::instance().printf(LogLevel::Debug, "TS: compiled DSO: %s", dsoFullPath.c_str());
-        return true;
-    }
-
-    // Write a minimal DSO cache file so subsequent loads find DSO first
-    void writeDSOCache(const std::string& dsoPath, const std::string& srcPath, const std::string& source) {
-        // We need to capture function declarations from the parsed source.
-        // But since we already parsed it, we have all function info in `functions`.
-        // For now, write a minimal DSO that registers function stubs.
-        // The function bodies won't be executable bytecode, but the DSO loader will
-        // register them. The actual callFunction falls back to source for these stubs.
-        //
-        // In the future, an external compiler (like turd) should produce real DSO bytecode.
-        // For now, we write a custom "source DSO" marker that the loader recognizes.
-        const std::string tempPath = dsoPath + ".tmp";
-        FILE* f = fopen(tempPath.c_str(), "wb");
-        if (!f) return;
-        // Write header: version 0x54534F02 ("TSO\1" — Torque Source Object)
-        uint32_t version = 0x54534F02;
-        fwrite(&version, 4, 1, f);
-        // Store function count
-        uint32_t funcCount = 0;
-        for (auto& [name, fn] : functions) {
-            if (!fn.isDSO && fn.filename == srcPath) funcCount++; // count only functions from this file
-        }
-        fwrite(&funcCount, 4, 1, f);
-        // Store each function name and param count
-        for (auto& [name, fn] : functions) {
-            if (fn.isDSO || fn.filename != srcPath) continue;
-            uint32_t nameLen = (uint32_t)name.size();
-            fwrite(&nameLen, 4, 1, f);
-            fwrite(name.c_str(), 1, nameLen, f);
-            uint32_t paramCount = (uint32_t)fn.params.size();
-            fwrite(&paramCount, 4, 1, f);
-            for (auto& p : fn.params) {
-                uint32_t plen = (uint32_t)p.size();
-                fwrite(&plen, 4, 1, f);
-                fwrite(p.c_str(), 1, plen, f);
-            }
-            uint32_t bodyLen = (uint32_t)fn.body.size();
-            fwrite(&bodyLen, 4, 1, f);
-            fwrite(fn.body.c_str(), 1, bodyLen, f);
-        }
-        if (fclose(f) != 0 || rename(tempPath.c_str(), dsoPath.c_str()) != 0)
-            unlink(tempPath.c_str());
-    }
 
     void writeBackVar(VMValue val) {
          if (evaluating && !lastFieldObj.empty() && !lastFieldName.empty()) {
@@ -307,18 +183,6 @@ struct TorqueScript::Impl {
     void skipStatement();
 
     void error(const std::string& msg);
-
-    static bool sourceHasPackage(const std::string& source) {
-        size_t pos = 0;
-        while ((pos = source.find("package", pos)) != std::string::npos) {
-            const bool left = pos == 0 || !std::isalnum((unsigned char)source[pos - 1]);
-            const size_t end = pos + 7;
-            const bool right = end == source.size() || !std::isalnum((unsigned char)source[end]);
-            if (left && right) return true;
-            pos = end;
-        }
-        return false;
-    }
 
     void recordDependency(const std::string& path) {
         if (!loadingStack.empty() && loadingStack.back() != path)
@@ -441,9 +305,18 @@ void TorqueScript::setLocal(const std::string& name, const VMValue& val) {
     impl->locals.set(!name.empty() && name[0] == '%' ? name.substr(1) : name, val);
 }
 
-void TorqueScript::setGlobal(const std::string& name, const VMValue& val) {
+// Console variables retail registers as TypeBool: every assignment is
+// coerced to "0"/"1".  OptionsDlg stores `%temp & 2` in renderMyItems and
+// rebuilds the menu id as `renderMyPlayer | (renderMyItems << 1)`, which only
+// round-trips when the 2 has been flattened to 1.
+static bool isBoolGlobal(const std::string& lower) {
+    return lower == "$pref::player::rendermyplayer" || lower == "$pref::player::rendermyitems";
+}
+
+void TorqueScript::setGlobal(const std::string& name, const VMValue& rawVal) {
     const std::string key = normalizeGlobalKey(name);
     const std::string lower = toLower(key);
+    const VMValue val = isBoolGlobal(lower) ? VMValue(rawVal.toBool() ? "1" : "0") : rawVal;
     auto indexed = impl->globalIndex.find(lower);
     std::string canonicalKey = key;
     if (indexed != impl->globalIndex.end()) {
@@ -1869,6 +1742,7 @@ static void syncGuiField(const std::string& objName, const std::string& field, c
     if (className.find("Gui") != 0 && className.find("Shell") != 0 &&
         className.find("Hud") != 0 && className != "GameTSCtrl" &&
         className != "VirtualScrollCtrl" && className != "VirtualScrollContentCtrl") return;
+    if (!Engine::instance().hasGuiRenderer()) return;
     GuiControl* ctl = Engine::instance().guiRenderer().findControl(objName);
     if (!ctl) return;
     if (field == "command") {
@@ -2112,8 +1986,8 @@ VMValue TorqueScript::Impl::parsePostfix() {
                     val = VMValue(live);
                 } else if (obj) {
                     auto* field = findField(obj, lastFieldName);
-                    const GuiControl* control = field || obj->name.empty() ? nullptr
-                        : Engine::instance().guiRenderer().findControl(obj->name);
+                    const GuiControl* control = field || obj->name.empty() || !Engine::instance().hasGuiRenderer()
+                        ? nullptr : Engine::instance().guiRenderer().findControl(obj->name);
                     if (field) val = *field;
                     else if (control && control->fields.count(lastFieldName))
                         val = VMValue(control->fields.at(lastFieldName));  // renderer state, e.g. an AVI's done
@@ -2608,97 +2482,6 @@ VMValue TorqueScript::executeNested(const std::string& source, const std::string
         impl->resolveParentNext
     };
 
-    // Try loading DSO cache before parsing source (.cs, .gui, .mis)
-    // Only cache .cs/.mis files — .gui files have no functions
-    if (false && isCompilableExt(path) && !isPrefsScript(path) && path.substr(path.size()-3) != ".gui") {
-        std::string modPath = Console::instance().getStringVariable("modPath", "base");
-        std::string outDir = Console::instance().getStringVariable("outputDir", "");
-        if (!outDir.empty()) {
-            std::string dsoPath = outDir + "/" + modPath + "/" + path + ".dso";
-            struct stat st;
-            if (stat(dsoPath.c_str(), &st) == 0) {
-                std::ifstream f(dsoPath, std::ios::binary);
-                if (f) {
-                    std::vector<uint8_t> dsoData((std::istreambuf_iterator<char>(f)), {});
-                    uint32_t version = *(const uint32_t*)dsoData.data();
-                    if (version == 0x54534F02) {
-                        Console::instance().printf(LogLevel::Debug, "TS: loading DSO cache '%s'", path.c_str());
-                        const uint8_t* p = dsoData.data() + 4;
-                        uint32_t funcCount = *(const uint32_t*)p; p += 4;
-                        for (uint32_t fi = 0; fi < funcCount; fi++) {
-                            auto r32 = [&]() -> uint32_t { uint32_t v = *(const uint32_t*)p; p += 4; return v; };
-                            auto rstr = [&]() -> std::string {
-                                uint32_t len = r32();
-                                std::string s((const char*)p, len); p += len;
-                                return s;
-                            };
-                            std::string fnName = rstr();
-                            uint32_t paramCount = r32();
-                            std::vector<std::string> params;
-                            for (uint32_t pi = 0; pi < paramCount; pi++) params.push_back(rstr());
-                            std::string body = rstr();
-                            if (impl->functions.find(fnName) == impl->functions.end()) {
-                                TSFunc fn;
-                                fn.params = params;
-                                fn.body = body;
-                                fn.filename = path;
-                                impl->functions[fnName] = fn;
-                            }
-                        }
-                    } else {
-                        // Try native DSO format (turd compiler output, etc.)
-                        Console::instance().printf(LogLevel::Debug, "TS: loading native DSO '%s'", path.c_str());
-                        auto& engine = ScriptEngine::instance();
-                        if (!engine.vm() || !engine.vm()->loadScript(dsoData.data(), dsoData.size(), dsoPath.c_str())) {
-                            Console::instance().printf(LogLevel::Warn, "TS: failed to load native DSO '%s', falling back to source", path.c_str());
-                            f.close();
-                            // Continue to source execution below
-                        } else {
-                            // Register DSO functions as TS functions
-                            for (auto& dso : engine.vm()->loadedScripts()) {
-                                for (auto& fn : dso->functions) {
-                                    std::string fullName = fn.ns.empty() ? fn.name : fn.ns + "::" + fn.name;
-                                    if (impl->functions.find(fullName) == impl->functions.end()) {
-                                        TSFunc stub;
-                                        // DSO argNames don't include implicit 'this' for namespaced functions
-                                        stub.params = fn.argNames;
-                                        if (!fn.ns.empty() && (stub.params.empty() || stub.params[0] != "this"))
-                                            stub.params.insert(stub.params.begin(), "this");
-                                        stub.filename = fn.filename;
-                                        stub.isDSO = true;
-                                        stub.dsoFunc = &fn;
-                                        impl->functions[fullName] = stub;
-                                    }
-                                }
-                            }
-                            // DSO loaded successfully — skip source execution
-                            f.close();
-                            VMValue dsoResult;
-                            sg.restored = true;
-                            impl->execDepth = sg.savedDepth;
-                            impl->srcLine = sg.savedSrcLine;
-                            impl->currentFile = std::move(sg.savedFile);
-                            impl->tokens = std::move(sg.savedTokens);
-                            impl->tokenPos = sg.savedPos;
-                            impl->running = sg.savedRunning;
-                            impl->returning = false;
-                            impl->breaking = false;
-                            impl->continuing = false;
-                            impl->returnValue = sg.savedReturnValue;
-                            impl->lastVarName = std::move(sg.savedLastVarName);
-                            impl->lastFieldObj = std::move(sg.savedLastFieldObj);
-                            impl->lastFieldName = std::move(sg.savedLastFieldName);
-                            // NOTE: no locals.pop() here — executeNested never
-                            // pushed a locals frame; popping one corrupted the
-                            // shared locals stack for every later call.
-                            return dsoResult;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // Execute inner
     impl->execDepth = sg.savedDepth + 1;
     impl->currentFile = path;
@@ -2716,17 +2499,6 @@ VMValue TorqueScript::executeNested(const std::string& source, const std::string
     if (impl->returning) {
         result = impl->returnValue;
         // Don't propagate returning/breaking/continuing to outer context
-    }
-
-    // Write source-cache DSO for .cs/.mis files only (.gui files have no functions to cache)
-    if (false && isCompilableExt(path) && !isPrefsScript(path) && path.find('/') != std::string::npos && path.substr(path.size()-3) != ".gui") {
-        std::string modPath = Console::instance().getStringVariable("modPath", "base");
-        std::string outDir = Console::instance().getStringVariable("outputDir", "");
-        if (!outDir.empty()) {
-            std::string dsoRelPath = modPath + "/" + path + ".dso";
-            std::string dsoFullPath = outDir + "/" + dsoRelPath;
-            impl->writeDSOCache(dsoFullPath, path, source);
-        }
     }
 
     std::string exitPath = path;  // copy before any potential invalidation
@@ -2792,6 +2564,7 @@ void TorqueScript::Impl::parseArgumentList(std::vector<VMValue>& args) {
 
 bool TorqueScript::executeDsoBytes(const std::vector<uint8_t>& dsoData, const std::string& dsoPath,
                                    const std::string& scriptPath) {
+    if (isLegacyTorchSourceCache(dsoData)) return false;
     auto& engine = ScriptEngine::instance();
     if (!engine.vm() || !engine.vm()->loadScript(dsoData.data(), dsoData.size(), dsoPath.c_str()))
         return false;
@@ -2936,80 +2709,9 @@ VMValue TorqueScript::executeFile(const std::string& path) {
             if (!dsoData.empty() && !impl->readDependencyManifest(configuredDsoPath, cachedDependencies))
                 dsoData.clear();
         }
-        // Torch's source cache (v0x54534F02) holds only function bodies, not
-        // the file's top-level statements; running it for a repeated exec
-        // skipped datablocks and objects. exec runs the whole file, as a
-        // compiled Torque DSO does, so the source is executed instead.
-        if (dsoData.size() >= 4) {
-            size_t versionOffset = 0;
-            uint32_t cacheVersion = 0;
-            if (readU32Bounded(dsoData, versionOffset, cacheVersion) && cacheVersion == 0x54534F02)
-                dsoData.clear();
-        }
-        if (!dsoData.empty()) {
-            // Check for custom source DSO cache (v0x54534F02)
-            bool sourceCache = false;
-            if (dsoData.size() >= 4) {
-                size_t offset = 0;
-                uint32_t version = 0;
-                readU32Bounded(dsoData, offset, version);
-                if (version == 0x54534F02) {
-                    sourceCache = true;
-                    // Source-cache files do not encode package ownership. They
-                    // must be rebuilt from source so package order remains exact.
-                    std::vector<uint8_t> sourceData;
-                    if (Engine::instance().fs().readFile(scriptPath.c_str(), sourceData) &&
-                        Impl::sourceHasPackage(std::string((const char*)sourceData.data(), sourceData.size())))
-                        dsoData.clear();
-                    if (dsoData.empty()) sourceCache = true;
-                    Console::instance().printf(LogLevel::Debug, "TS: loading source DSO cache '%s'", dsoPath.c_str());
-                    uint32_t funcCount = 0;
-                    bool valid = readU32Bounded(dsoData, offset, funcCount) && funcCount <= 100000;
-                    std::vector<std::string> addedFunctions;
-                    for (uint32_t fi = 0; fi < funcCount; fi++) {
-                        std::string fnName;
-                        uint32_t paramCount = 0;
-                        if (!readStringBounded(dsoData, offset, fnName) ||
-                            !readU32Bounded(dsoData, offset, paramCount) || paramCount > 10000) {
-                            valid = false;
-                            break;
-                        }
-                        std::vector<std::string> params;
-                        for (uint32_t pi = 0; pi < paramCount; pi++) {
-                            std::string param;
-                            if (!readStringBounded(dsoData, offset, param)) { valid = false; break; }
-                            params.push_back(std::move(param));
-                        }
-                        std::string body;
-                        if (!valid || !readStringBounded(dsoData, offset, body)) { valid = false; break; }
-                        if (impl->functions.find(fnName) == impl->functions.end()) {
-                            TSFunc fn;
-                            fn.params = params;
-                            fn.body = body;
-                            fn.filename = scriptPath;
-                            impl->functions[fnName] = fn;
-                            addedFunctions.push_back(fnName);
-                        }
-                    }
-                    if (valid && offset == dsoData.size()) {
-                        impl->fileDependencies[scriptPath] = std::move(cachedDependencies);
-                        impl->loadingFiles.erase(scriptPath);
-                        return VMValue(1);
-                    }
-                    for (const auto& name : addedFunctions) impl->functions.erase(name);
-                    Console::instance().printf(LogLevel::Warn,
-                        "TS: rejecting truncated DSO cache '%s'", dsoPath.c_str());
-                }
-            }
-            // A recognized source-cache marker is never a native DSO. If its
-            // payload is malformed, discard it and execute the source.
-            if (!sourceCache) {
-                Console::instance().printf(LogLevel::Debug, "TS: loading DSO '%s' (%zu bytes)", dsoPath.c_str(), dsoData.size());
-                if (executeDsoBytes(dsoData, dsoPath, scriptPath)) {
-                    impl->loadingFiles.erase(scriptPath);
-                    return VMValue(1);
-                }
-            }
+        if (!dsoData.empty() && !isLegacyTorchSourceCache(dsoData) &&
+            executeDsoBytes(dsoData, dsoPath, scriptPath)) {
+            return VMValue(1);
         }
     }
 
@@ -3018,6 +2720,11 @@ VMValue TorqueScript::executeFile(const std::string& path) {
     if (!Engine::instance().fs().readFile(scriptPath.c_str(), data)) {
         // Retail demo installs ship compiled scripts only (no .cs/.gui source).
         std::vector<uint8_t> compiled = Engine::instance().fs().read(dsoPath.c_str());
+        if (isLegacyTorchSourceCache(compiled)) {
+            Console::instance().printf(LogLevel::Debug,
+                "TS: ignoring legacy Torch cache '%s' without source", dsoPath.c_str());
+            return VMValue(0);
+        }
         if (!compiled.empty() && executeDsoBytes(compiled, dsoPath, scriptPath)) {
             impl->loadingFiles.erase(scriptPath);
             return VMValue(1);
@@ -3029,41 +2736,7 @@ VMValue TorqueScript::executeFile(const std::string& path) {
 
     Console::instance().printf(LogLevel::Debug, "TS: executing '%s' (%zu bytes)", scriptPath.c_str(), data.size());
     std::string source((const char*)data.data(), data.size());
-    VMValue result = execute(source, scriptPath);
-
-    if (impl->errorOccurred) {
-        return result;
-    }
-
-    // After successful execution, write DSO cache to outputDir/modPath
-    if (isCompilableExt(scriptPath) && !isPrefsScript(scriptPath) && scriptPath.find('/') != std::string::npos && scriptPath.substr(scriptPath.size()-3) != ".gui") {
-        std::string modPath = Console::instance().getStringVariable("modPath", "base");
-        std::string outDir = Console::instance().getStringVariable("outputDir", "");
-        if (!outDir.empty()) {
-            std::string dsoRelPath = modPath + "/" + scriptPath + ".dso";
-            std::string dsoFullPath;
-            if (!TorchPath::safeOutputPath(outDir.c_str(), dsoRelPath.c_str(), dsoFullPath)) {
-                Console::instance().printf(LogLevel::Warn, "TS: rejected unsafe DSO output path '%s'", dsoRelPath.c_str());
-                impl->loadingFiles.erase(scriptPath);
-                return result;
-            }
-            // Create parent dir
-            std::error_code outputError;
-            std::filesystem::create_directories(std::filesystem::path(dsoFullPath).parent_path(), outputError);
-            if (outputError) {
-                Console::instance().printf(LogLevel::Warn, "TS: cannot create DSO directory for '%s'", dsoFullPath.c_str());
-                impl->loadingFiles.erase(scriptPath);
-                return result;
-            }
-            Console::instance().printf(LogLevel::Debug, "TS: writing DSO cache '%s' (%zu funcs)", dsoFullPath.c_str(), impl->functions.size());
-            if (!Impl::sourceHasPackage(source)) {
-                impl->writeDSOCache(dsoFullPath, scriptPath, source);
-                impl->writeDependencyManifest(dsoFullPath, impl->fileDependencies[scriptPath]);
-            }
-        }
-    }
-
-    return result;
+    return execute(source, scriptPath);
 }
 
 bool TorqueScript::hasFunction(const std::string& name) const {

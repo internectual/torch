@@ -1,6 +1,8 @@
 #include "fs/path_policy.h"
 #include "net/master_query.h"
 #include "net/network.h"
+#include "net/observer_score_hud.h"
+#include "net/observer_replay_control.h"
 #include "game/mission_parser.h"
 
 #include <cstdlib>
@@ -57,6 +59,24 @@ int main() {
     CHECK(isObserverSetupCommand({"WatchOnly", "ImaWatcher"}));
     CHECK(!isObserverSetupCommand({"setPlayerTeam", "1"}));
     CHECK(!isObserverSetupCommand({"WatchOnly", "ImaWatcher", "extra"}));
+    CHECK(ObserverScoreHud::allows(true, "ShowHud", "scoreScreen"));
+    CHECK(ObserverScoreHud::allows(true, "HideHud", "scoreScreen"));
+    CHECK(!ObserverScoreHud::allows(false, "ShowHud", "scoreScreen"));
+    CHECK(!ObserverScoreHud::allows(true, "ShowHud", "inventoryScreen"));
+    CHECK(!ObserverScoreHud::allows(true, "HideHud", "vehicleHud"));
+    CHECK(!ObserverScoreHud::allows(true, "ShowHud", "scoreScreenExtra"));
+    CHECK(!ObserverScoreHud::allows(true, "Vote", "scoreScreen"));
+    CHECK(ObserverReplayControl::allows(true, "MessageSent", "!follow 0"));
+    CHECK(ObserverReplayControl::allows(true, "messageSent", "!follow 107"));
+    CHECK(ObserverReplayControl::allows(true, "MessageSent", "!follow 1023"));
+    CHECK(ObserverReplayControl::allows(true, "MessageSent", "!free"));
+    CHECK(ObserverReplayControl::allows(true, "MessageSent", "!players"));
+    CHECK(!ObserverReplayControl::allows(false, "MessageSent", "!follow 107"));
+    CHECK(!ObserverReplayControl::allows(true, "OtherCommand", "!free"));
+    CHECK(!ObserverReplayControl::allows(true, "MessageSent", "!follow 1024"));
+    CHECK(!ObserverReplayControl::allows(true, "MessageSent", "!follow 7 extra"));
+    CHECK(!ObserverReplayControl::allows(true, "MessageSent", "!follow -1"));
+    CHECK(!ObserverReplayControl::allows(true, "MessageSent", "ordinary chat"));
 
     const auto mission = parseMisFile(
         "new SimGroup(MissionGroup) { new StaticShape(TestShape) { position = \"1 2 3\"; }; };");

@@ -7,6 +7,8 @@
 #include "won/tribesnext.h"
 #include "won/tribesnext_native.h"
 #include "won/tribesnext_scripts.h"
+#include "won/credential_script.h"
+#include "won/credential_store.h"
 #include "won/won_runtime.h"
 
 #include "won/hash.h"
@@ -23,6 +25,26 @@ namespace {
 // The unlocked TribesNext account the client answers T2CSRI challenges with.
 std::mutex g_tnMutex;
 std::optional<AccountCredentials> g_tnCredentials;
+
+// The account of the last ordinary login, held until its result arrives. The stock script saves a
+// password itself (LoginPasswordBox.savePassword(), after a successful login with REMEMBER PASSWORD
+// ticked); this is only for the other half: a successful login with the box unticked drops any
+// password saved earlier, and a failed attempt leaves it alone.
+struct PendingLogin {
+    bool set = false;
+    std::string user;
+};
+PendingLogin g_pendingLogin;
+
+void finishPendingLogin(const std::string& result) {
+    if (!g_pendingLogin.set) return;
+    const bool ok = result.rfind("OK", 0) == 0;
+    if (!ok && result.rfind("Error", 0) != 0) return;  // still waiting
+    PendingLogin login = std::move(g_pendingLogin);
+    g_pendingLogin = PendingLogin{};
+    if (ok && !Console::instance().getBoolVariable("pref::RememberPassword", false))
+        CredentialStore::instance().forget(login.user);
+}
 
 // A TribesNext server does the T2CSRI exchange for players without a WON certificate. The
 // handlers go in once the server scripts have loaded (a dedicated server only: a hosting
@@ -48,11 +70,48 @@ void registerWonNatives(TorqueScript& ts) {
     ts.registerNative("WONLoginResult", [](const auto&) -> VMValue {
         WonRuntime& w = WonRuntime::instance();
         if (!w.enabled()) return VMValue(std::string("OK\t0\t\t"));
-        return VMValue(w.loginResult());
+        std::string result = w.loginResult();
+        finishPendingLogin(result);
+        return VMValue(result);
+    });
+    // WONSavedPassword(name): the password remembered for that account, or "".
+    ts.registerNative("WONSavedPassword", [arg](const auto& a) -> VMValue {
+        const auto saved = CredentialStore::instance().load(arg(a, 0));
+        return VMValue(saved ? *saved : std::string());
+    });
+    // GuiLoginPasswordCtrl::savePassword: the engine's half of REMEMBER PASSWORD. The stock script calls it on
+    // LoginPasswordBox (or EA_NewPassword while editing an account) once a login has succeeded. The control's
+    // bound variable holds the password, and $LoginName is the account.
+    ts.registerNative("GuiLoginPasswordCtrl::savePassword", [&ts, arg](const auto& a) -> VMValue {
+        std::string variable = "$LoginPassword";
+        if (const ScriptObject* control = ScriptEngine::instance().findObject(arg(a, 0).c_str())) {
+            const auto field = control->fields.find("variable");
+            if (field != control->fields.end() && !field->second.toString().empty()) variable = field->second.toString();
+        }
+        const std::string user = ts.getGlobal("$LoginName").toString();
+        const std::string password = ts.getGlobal(variable).toString();
+        std::string where;
+        if (!CredentialStore::validUser(user) || !CredentialStore::validPassword(password)) {
+            Console::instance().printf(LogLevel::Warn, "Login: nothing to remember (no account name or password)");
+        } else if (CredentialStore::instance().save(user, password, &where)) {
+            Console::instance().printf(LogLevel::Info, "Login: password remembered for %s (%s)", user.c_str(), where.c_str());
+        } else {
+            Console::instance().printf(LogLevel::Warn, "Login: could not remember the password");
+        }
+        return VMValue(1);
+    });
+    ts.registerNative("WONForgetSavedPassword", [arg](const auto& a) -> VMValue {
+        CredentialStore::instance().forget(arg(a, 0));
+        return VMValue(1);
     });
     ts.registerNative("WONStartLogin", [arg](const auto& a) -> VMValue {
         WonRuntime& w = WonRuntime::instance();
-        if (w.enabled()) w.startLogin(arg(a, 0), arg(a, 1), false, arg(a, 2) == "1" || arg(a, 2) == "true");
+        const bool editAcct = arg(a, 2) == "1" || arg(a, 2) == "true";
+        if (w.enabled()) w.startLogin(arg(a, 0), arg(a, 1), false, editAcct);
+        // The Edit Account login is not a game login; only a real one may be remembered.
+        g_pendingLogin = PendingLogin{};
+        if (w.enabled() && !editAcct && CredentialStore::validUser(arg(a, 0)) && CredentialStore::validPassword(arg(a, 1)))
+            g_pendingLogin = PendingLogin{true, arg(a, 0)};
         return VMValue(1);
     });
     ts.registerNative("WONServerLogin", [arg](const auto& a) -> VMValue {
@@ -128,11 +187,13 @@ void registerWonNatives(TorqueScript& ts) {
             return VMValue(std::string(""));
         });
     ts.registerNative("hook_option", [arg](const auto& a) -> VMValue {
+        if (arg(a, 0) == "server.public_address")
+            return VMValue(HookOptions::instance().serverPublicAddress(WonRuntime::instance().settings().publicAddress));
         if (HookOptions::instance().known(arg(a, 0))) return VMValue(HookOptions::instance().get(arg(a, 0)));
         // Server-side T2CSRI authentication is opt-in (t2launch's server.tribesnext_auth): it refuses clients that
         // present no TribesNext account, which is every client of a plain local server.
         if (arg(a, 0) == "server.tribesnext_auth") return VMValue(std::string(WonRuntime::instance().settings().tribesnextServerAuth ? "1" : "0"));
-        return VMValue(arg(a, 0) == "server.public_address" ? WonRuntime::instance().settings().publicAddress : std::string());
+        return VMValue(std::string());
     });
     // hook_tn_unlock(name, password): unlock an account from the stores in the mod folders.
     ts.registerNative("hook_tn_unlock", [arg](const auto& a) -> VMValue {
@@ -220,6 +281,7 @@ void registerWonNatives(TorqueScript& ts) {
     });
     if (WonRuntime::instance().enabled() && WonRuntime::instance().settings().tribesnext)
         WonRuntime::instance().runScriptInstaller();
+    if (WonRuntime::instance().enabled()) ts.execute(kCredentialPrefillScript, "credential_prefill");
 
     ts.registerNative("GetIRCServerList", [](const auto&) -> VMValue {
         return VMValue(WonRuntime::instance().ircServerList());

@@ -45,6 +45,8 @@ public:
     std::string readHuffmanString(size_t maxLength = 255);
     std::string readString(size_t maxLength = 255);
     std::string unpackNetString();
+    struct StringSpan { size_t start, end; std::string value; };
+    void setStringTrace(std::vector<StringSpan>* spans) { stringTrace = spans; }
     void setStringBuffer(bool enabled);
     // The string buffer carried across readers of one packet.
     bool stringBufferOn() const { return stringBufferEnabled; }
@@ -66,6 +68,7 @@ private:
     size_t bitSize;
     bool error = false;
     bool stringBufferEnabled = false;
+    std::vector<StringSpan>* stringTrace = nullptr;
     std::string stringBuffer;
     bool require(size_t bits);
 };

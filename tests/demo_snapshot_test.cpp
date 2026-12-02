@@ -1,15 +1,20 @@
 #include "game/demo.h"
 #include "core/console.h"
+#include "net/v12_ghosts.h"
+
+#include <bit>
 
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
+#include <cctype>
 #include <cmath>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +69,83 @@ static bool sameBlocks(const std::vector<DemoBlock>& left,
 
 int main(int argc, char** argv) {
     CHECK(argc == 2);
+
+    {
+        // WayPoint names, team, and hidden state are independent of the
+        // target manager and each has its own sparse update mask.
+        auto writeBase = [](V12BitWriter& writer, bool transform) {
+            writer.writeFlag(false); // GameBase datablock
+            writer.writeFlag(false); // GameBase target
+            writer.writeFlag(false); // ShapeBase fields
+            writer.writeFlag(transform); // MissionMarker transform
+            if (!transform) return;
+            for (float v : {62.7873f, 286.995f, 204.201f, 0.0f, 0.0f, 0.0f})
+                writer.writeUnsigned(std::bit_cast<uint32_t>(v), 32);
+            writer.writeFlag(false); // positive W
+            for (int i = 0; i < 3; ++i)
+                writer.writeUnsigned(std::bit_cast<uint32_t>(1.0f), 32);
+        };
+        auto read = [](const V12BitWriter& writer, V12::PlayerGhostState& out) {
+            V12BitStream stream(writer.data().data(), writer.data().size());
+            return V12::readGhostPayload(stream, 51, false, {1000, 2000, 3000}, &out) &&
+                stream.readUnsigned(5) == 0x1b;
+        };
+        V12BitWriter opening;
+        writeBase(opening, true);
+        opening.writeFlag(true);
+        opening.writeHuffmanString("Remote Tower");
+        opening.writeFlag(true);
+        opening.writeUnsigned(2, 32);
+        opening.writeFlag(true);
+        opening.writeFlag(true);
+        opening.writeUnsigned(0x1b, 5);
+        V12::PlayerGhostState waypoint;
+        CHECK(read(opening, waypoint));
+        CHECK(waypoint.hasPosition && waypoint.position.y == 286.995f);
+        CHECK(waypoint.waypointName == "Remote Tower" && waypoint.waypointTeam == 2);
+        CHECK(waypoint.waypointHidden == true);
+
+        V12BitWriter visibilityOnly;
+        writeBase(visibilityOnly, false);
+        visibilityOnly.writeFlag(false); // no name
+        visibilityOnly.writeFlag(false); // no team
+        visibilityOnly.writeFlag(true);
+        visibilityOnly.writeFlag(false); // explicitly unhide
+        visibilityOnly.writeUnsigned(0x1b, 5);
+        V12::PlayerGhostState delta;
+        CHECK(read(visibilityOnly, delta));
+        CHECK(!delta.hasPosition && !delta.waypointName && !delta.waypointTeam);
+        const auto merged = V12::mergePlayerGhostState(waypoint, delta);
+        CHECK(merged.hasPosition && merged.position.y == waypoint.position.y);
+        CHECK(merged.waypointName == "Remote Tower" && merged.waypointTeam == 2);
+        CHECK(merged.waypointHidden == false);
+    }
+
+    {
+        // A reused wire slot is a different presentation identity. It must
+        // not inherit a persistent jet source or an observer heat value.
+        GhostTracker tracker;
+        tracker.createGhost(107, 25, "Player");
+        auto* first = tracker.getMutableGhost(107);
+        CHECK(first && first->lifetime != 0);
+        const auto lifetime = first->lifetime;
+        first->liveHeat = 0.5f;
+        tracker.deleteGhost(107);
+        tracker.createGhost(107, 25, "Player");
+        CHECK(tracker.getGhost(107)->lifetime != lifetime);
+        CHECK(tracker.getGhost(107)->liveHeat == 0.0f);
+        const auto second = tracker.getGhost(107)->lifetime;
+        tracker.clear();
+        tracker.createGhost(107, 25, "Player");
+        CHECK(tracker.getGhost(107)->lifetime != second);
+        CHECK(tracker.getGhost(107)->energy == 100.0f);
+        tracker.createGhost(66, 10, "FlyingVehicle");
+        CHECK(tracker.getGhost(66)->energy == 0.0f);
+        tracker.getMutableGhost(66)->energy = 50.0f;
+        tracker.deleteGhost(66);
+        tracker.createGhost(66, 10, "FlyingVehicle");
+        CHECK(tracker.getGhost(66)->energy == 0.0f);
+    }
 
     {
         // collectMove admits at most MaxMoveQueueSize + 1 unacknowledged
@@ -186,6 +268,13 @@ int main(int argc, char** argv) {
     CHECK(T2Demo::playbackBlockTime(99, ticks) == 0.096f);
     CHECK(T2Demo::playbackBlockTime(-1, ticks) == 0.0f);
     CHECK(T2Demo::playbackBlockTime(5, {}) == 0.0f);
+    for (int tick : {565, 1056, 6555, 54000, 5400000}) {
+        const float timestamp = T2Demo::playbackTickTime(tick);
+        CHECK(T2Demo::playbackTargetTick(timestamp) == tick);
+        CHECK(T2Demo::playbackTargetTick(std::nextafter(timestamp, 0.0f)) == tick - 1);
+    }
+    CHECK(T2Demo::playbackTargetTick(18.080f) == 565);
+    CHECK(T2Demo::playbackTargetTick(33.792f) == 1056);
     CHECK(T2Demo::playbackProgress(-1.0f, 10.0f) == 0.0f);
     CHECK(T2Demo::playbackProgress(15.0f, 10.0f) == 1.0f);
     CHECK(T2Demo::playbackProgress(1.0f, 0.0f) == 0.0f);
@@ -229,8 +318,277 @@ int main(int argc, char** argv) {
 
     DemoParser parser;
     CHECK(parser.loadFile(argv[1]));
+    // Recorder-start target assets and sensor state are also the Command
+    // Circuit's starting state; seek must not leave later colors behind.
+    const auto openingTargets = parser.captureSnapshot();
+    for (const auto& entry : parser.getInitialBlock().targetEntries) {
+        const auto target = parser.getTargets().find(entry.targetId);
+        CHECK(target != parser.getTargets().end());
+        CHECK(target->second.dataBlockId == std::max(0, entry.dataBlockRef));
+    }
+    const auto* control = parser.getGhostTracker().getGhost(parser.getInitialBlock().controlObjectGhostIndex);
+    if (control && control->className == "Player") {
+        const auto target = parser.getTargets().find(control->targetId);
+        if (target != parser.getTargets().end() && target->second.isClient() && target->second.sensorGroup >= 0)
+            CHECK(parser.clientSensorGroup() == target->second.sensorGroup);
+    }
+    auto otherColors = openingTargets;
+    constexpr uint32_t color = 0xffa1b2c3u;
+    otherColors.sensorGroupColors[{1, 1u << 2}] = color;
+    CHECK(parser.restoreSnapshot(otherColors));
+    CHECK(parser.sensorGroupColor(1, 2) == color);
+    parser.reset();
+    CHECK(parser.captureSnapshot().sensorGroupColors == openingTargets.sensorGroupColors);
+    CHECK(parser.clientSensorGroup() == openingTargets.clientSensorGroup);
     const int blockCount = parser.getBlockCount();
     CHECK(blockCount > 8);
+    const std::string recordingName = argv[1];
+    if (recordingName.ends_with("SES_Divinity.rec") || recordingName.ends_with("tribesforever-444.rec")) {
+        const bool legacy = recordingName.ends_with("SES_Divinity.rec");
+        const auto initialRoster = parser.getPlayerInfo();
+        CHECK(initialRoster.size() == (legacy ? 33u : 23u));
+        std::set<int> ids;
+        for (const auto& row : initialRoster) {
+            CHECK(row.clientId > 0 && ids.insert(row.clientId).second);
+            CHECK(!row.name.empty());
+        }
+        CHECK(parser.seekToBlock(parser.playbackCursorAt(legacy ? 14.0f : 40.0f)));
+        size_t scoped = 0, outOfScope = 0;
+        for (const auto& row : parser.getPlayerInfo()) {
+            if (parser.scopedPlayerGhost(row) >= 0) ++scoped;
+            else if (row.teamId > 0) ++outOfScope;
+        }
+        std::cout << "Roster at " << (legacy ? 14 : 40) << " sec: "
+                  << scoped << " in scope, " << outOfScope << " out of scope\n";
+        CHECK(scoped == 21);
+        CHECK(outOfScope == (legacy ? 11u : 2u));
+        if (legacy) {
+            auto byId = [&](int id) -> const DemoPlayerInfo* {
+                const auto& rows = parser.getPlayerInfo();
+                const auto it = std::find_if(rows.begin(), rows.end(),
+                    [&](const auto& row) { return row.clientId == id; });
+                return it == rows.end() ? nullptr : &*it;
+            };
+            CHECK(byId(44170) && byId(44170)->teamId == 0 &&
+                  parser.scopedPlayerGhost(*byId(44170)) < 0);
+            const auto at14 = parser.captureSnapshot();
+            CHECK(parser.seekToBlock(parser.playbackCursorAt(55.0f)));
+            const auto& later = parser.getPlayerInfo();
+            CHECK(std::any_of(later.begin(), later.end(), [](const auto& row) {
+                return row.name == "=V= Wonderdog" && row.clientId > 0;
+            }));
+            CHECK(parser.restoreSnapshot(at14));
+            CHECK(parser.getPlayerInfo().size() == initialRoster.size());
+        }
+        CHECK(parser.seekToBlock(0));
+        CHECK(parser.getPlayerInfo().size() == initialRoster.size());
+    }
+    if (recordingName.ends_with("demo006.rec")) {
+        // Native Katabatic: validate real recorded count/active/pack changes,
+        // then compare uninterrupted, cold seek and cached forward rebuild.
+        std::optional<DemoParserSnapshot> checkpoint;
+        std::optional<int> recordedAmmo, recordedWeapon;
+        std::optional<bool> recordedPack;
+        int cursor = 0;
+        while (std::unique_ptr<DemoBlock> block{parser.nextBlock()}) {
+            cursor = parser.getBlockCursor();
+            if (block->type == T2Demo::BlockTypeSendPacket) parser.onSendPacketTrigger();
+            if (block->type != T2Demo::BlockTypePacket) continue;
+            const auto packet = parser.parsePacket(block->data.data(), block->data.size(), block->index);
+            if (!checkpoint && cursor >= 500) checkpoint = parser.captureSnapshot();
+            for (const auto& event : packet.events) {
+                if (event.arguments.empty()) continue;
+                std::string name = event.arguments[0];
+                for (auto& c : name) c = (char)std::tolower((unsigned char)c);
+                if (name == "setammohudcount" && event.arguments.size() >= 2)
+                    recordedAmmo = std::stoi(event.arguments[1]);
+                if (name == "setweaponshudactive" && event.arguments.size() >= 2)
+                    recordedWeapon = std::stoi(event.arguments[1]);
+                if (name == "setbackpackhuditem" && event.arguments.size() >= 3)
+                    recordedPack = std::stoi(event.arguments[2]) != 0;
+            }
+            if (checkpoint && cursor > checkpoint->blockCursor &&
+                recordedAmmo && *recordedAmmo >= 0 && recordedWeapon && *recordedWeapon >= 0 &&
+                recordedPack && (checkpoint->ammoHud.count != *recordedAmmo ||
+                                 checkpoint->weaponsHud.activeIndex != *recordedWeapon)) break;
+        }
+        CHECK(checkpoint && recordedAmmo && recordedWeapon && recordedPack);
+        CHECK(*recordedAmmo >= 0 && *recordedWeapon >= 0);
+        CHECK(checkpoint->ammoHud.count != *recordedAmmo ||
+              checkpoint->weaponsHud.activeIndex != *recordedWeapon);
+        CHECK(parser.getParseFault().empty());
+        CHECK(parser.getAmmoHud().count == *recordedAmmo);
+        CHECK(parser.getWeaponsHud().activeIndex == *recordedWeapon);
+        CHECK(parser.getBackpackHud().active == *recordedPack);
+        CHECK(!parser.getBackpackHud().bitmap.empty());
+        const auto expected = parser.captureSnapshot();
+        CHECK(expected.inventoryHud.slotOrder == std::vector<int>({0, 1, 3, 2}));
+        auto checkSeekState = [&]() -> int {
+            const auto rebuilt = parser.captureSnapshot();
+            if (rebuilt.ammoHud.count != expected.ammoHud.count)
+                std::cerr << "Katabatic HUD at " << cursor << " (snapshot "
+                          << checkpoint->blockCursor << "): expected ammo "
+                          << expected.ammoHud.count << ", got " << rebuilt.ammoHud.count
+                          << ", parser fault: " << parser.getParseFault() << "\n";
+            CHECK(rebuilt.ammoHud.count == expected.ammoHud.count);
+            CHECK(rebuilt.weaponsHud.activeIndex == expected.weaponsHud.activeIndex);
+            CHECK(rebuilt.weaponsHud.slots == expected.weaponsHud.slots);
+            CHECK(rebuilt.inventoryHud.slots == expected.inventoryHud.slots);
+            CHECK(rebuilt.inventoryHud.slotOrder == expected.inventoryHud.slotOrder);
+            CHECK(rebuilt.backpackHud.packIndex == expected.backpackHud.packIndex);
+            CHECK(rebuilt.backpackHud.active == expected.backpackHud.active);
+            CHECK(rebuilt.backpackHud.text == expected.backpackHud.text);
+            CHECK(rebuilt.backpackHud.bitmap == expected.backpackHud.bitmap);
+            return 0;
+        };
+        parser.reset();
+        CHECK(parser.seekToBlock(cursor));
+        CHECK(checkSeekState() == 0);
+        CHECK(parser.restoreSnapshot(*checkpoint));
+        CHECK(parser.seekToBlock(cursor));
+        CHECK(checkSeekState() == 0);
+        std::cout << "Katabatic HUD seek: block " << cursor << ", ammo " << *recordedAmmo
+                  << ", weapon " << *recordedWeapon << ", pack " << *recordedPack
+                  << " (" << expected.backpackHud.bitmap << ")\n";
+        return 0;
+    }
+    if (recordingName.ends_with("treachery.rec")) {
+        // Native Starfallen has an explicit allied green entry and only the
+        // default red for the enemy carrier, both from the recorder's group.
+        CHECK(parser.seekToBlock(parser.playbackCursorAt(9.0f)));
+        CHECK(parser.clientSensorGroup() == 2);
+        CHECK(parser.objectiveSensorGroupColor(2, 1) == 0xff0000ffu);
+        CHECK(parser.objectiveSensorGroupColor(2, 2) == 0xff00ff00u);
+        CHECK(!parser.objectiveSensorGroupColor(2, -1));
+        CHECK(parser.seekToBlock(0));
+    }
+
+    const bool nativeOrders = recordingName.ends_with("T2-25034-Shrike-2004.rec");
+    const bool legacyOrders = recordingName.ends_with("ZProtoSS_Katabatic_2002.rec");
+    if (nativeOrders || legacyOrders) {
+        // Earlier offer, real assignment, and restart in recordings rather
+        // than manually inserting a HUD marker. The target ID is not a ghost ID.
+        const double offerAt = nativeOrders ? 36.096 : 10.325;
+        const double assignmentAt = nativeOrders ? 259.104 : 59.216;
+        const int offerTarget = nativeOrders ? 92 : 41;
+        const int assignedTarget = nativeOrders ? 151 : 108;
+        auto seek = [&parser](double t) { return parser.seekToBlock(parser.playbackCursorAt((float)t)); };
+        auto find = [&parser](int target, bool assigned, double t) {
+            const auto& markers = parser.commandHud().markers;
+            return std::any_of(markers.begin(), markers.end(), [=](const auto& m) {
+                return m.assigned == assigned && m.targetId == target && m.visibleAt(t);
+            });
+        };
+        CHECK(seek(offerAt + 0.5));
+        CHECK(find(offerTarget, false, offerAt + 0.5));
+        if (nativeOrders)
+            CHECK(std::any_of(parser.commandHud().markers.begin(), parser.commandHud().markers.end(),
+                [](const auto& m) { return m.targetId == 92 && m.text.starts_with("Escort player "); }));
+        const auto offered = parser.captureSnapshot();
+        CHECK(seek(offerAt + 3));
+        CHECK(!find(offerTarget, false, offerAt + 3));
+        CHECK(parser.restoreSnapshot(offered));
+        CHECK(find(offerTarget, false, offerAt + 0.5));
+        CHECK(seek(assignmentAt + 0.25));
+        CHECK(find(assignedTarget, true, assignmentAt + 0.25));
+        CHECK(!find(assignedTarget, false, assignmentAt + 0.25));
+        CHECK(seek(assignmentAt + 4));
+        CHECK(find(assignedTarget, true, assignmentAt + 4));
+        CHECK(seek(0));
+        CHECK(parser.commandHud().markers.empty());
+    }
+    if (parser.getHeader().protocolVersion == T2Demo::Legacy24834Tag) {
+        const int duration = parser.getHeader().demoLengthMs;
+        CHECK(std::abs(parser.playbackCursorTime(blockCount) * 1000.0 - duration) < 1.0);
+        CHECK(parser.playbackCursorAt(parser.playbackCursorTime(blockCount)) == blockCount);
+        const float middle = parser.playbackCursorTime(blockCount / 2);
+        const int through = parser.playbackCursorAt(middle);
+        CHECK(through >= blockCount / 2 && through < blockCount);
+        CHECK(parser.playbackEventTime(through - 1) == middle);
+        CHECK(parser.playbackEventTime(through) > middle);
+    }
+    if (std::string(argv[1]).find("ZProtoSS_Katabatic_2002.rec") != std::string::npos) {
+        // The opening legacy Command Circuit has a recorded Camera
+        // orbiting the player it will hand control to, even before a
+        // connection-level group is known.
+        int orbitTarget = -1;
+        int orbitCamera = -1;
+        const int opening = parser.playbackCursorAt(10.8f);
+        while (parser.getBlockCursor() < opening) {
+            std::unique_ptr<DemoBlock> block(parser.nextBlock());
+            CHECK(block != nullptr);
+            if (block->type != T2Demo::BlockTypePacket) continue;
+            const auto& state = parser.parsePacket(block->data.data(), block->data.size(), block->index).gameState;
+            if (state.hasCameraTransform && state.cameraMode == T2Demo::CameraOrbitObject) {
+                orbitCamera = state.controlObjectGhostIndex;
+                orbitTarget = state.orbitObjectGhostIndex;
+            }
+        }
+        CHECK(!parser.captureSnapshot().clientSensorGroupKnown);
+        CHECK(orbitTarget == 107 && orbitCamera == 0);
+        CHECK(parser.commanderSensorGroup(orbitTarget) == 1);
+        CHECK(parser.commanderSensorGroup(orbitCamera) == parser.clientSensorGroup());
+        parser.reset();
+        // This is the recorder's own Shrike, not a remote vehicle with an
+        // ordinary PositionMask. Its control snapshots must update the ghost
+        // pass the player camera reads when mounted.
+        int anchors = 0;
+        bool clockUpdateSeen = false;
+        bool mountedCompressionSeen = false;
+        const auto initialClock = parser.clockAnchor();
+        CHECK(initialClock.has_value());
+        Vec3 first{};
+        float maxDistance = 0.0f;
+        while (std::unique_ptr<DemoBlock> block{parser.nextBlock()}) {
+            const float time = parser.playbackEventTime(block->index);
+            if (time >= 42.0f) break;
+            if (block->type != T2Demo::BlockTypePacket) continue;
+            const auto packet = parser.parsePacket(block->data.data(), block->data.size(), block->index);
+            for (const auto& event : packet.events) {
+                if (event.arguments.size() < 5 || event.arguments[0] != "ServerMessage" ||
+                    event.arguments[1] != "MsgSystemClock") continue;
+                const double recordedRemaining = std::stod(event.arguments[4]) / 1000.0;
+                const auto updatedClock = parser.clockAnchor();
+                CHECK(updatedClock && std::abs(*updatedClock - time - recordedRemaining) < 0.001);
+                if (!clockUpdateSeen) {
+                    const auto after = parser.captureSnapshot();
+                    parser.reset();
+                    CHECK(parser.clockAnchor() == initialClock);
+                    CHECK(parser.restoreSnapshot(after));
+                    CHECK(parser.clockAnchor() == updatedClock);
+                }
+                clockUpdateSeen = true;
+            }
+            const auto& update = packet.gameState.controlVehicle;
+            if (time >= 31.65f && time <= 31.68f && !packet.gameState.controlObjectDirty &&
+                packet.gameState.compressionPointUpdated) {
+                // At this seek checkpoint the last full vehicle pose is
+                // about 25 m behind the current pilot mount. Skipping partial
+                // positions until a frame has rendered leaves the cockpit
+                // behind even though the packets describe its movement.
+                const auto* vehicle = parser.getGhostTracker().getGhost(66);
+                const auto* player = parser.getGhostTracker().getGhost(107);
+                const auto& pilot = packet.gameState.compressionPoint;
+                CHECK(vehicle && player && player->mountObject == 66 && player->mountNode == 0);
+                CHECK(std::abs(pilot.y - (-205.23f)) < 0.05f);
+                CHECK(std::abs(vehicle->position.y - (-230.12f)) < 0.05f);
+                mountedCompressionSeen = true;
+            }
+            if (!update.present || time < 29.0f) continue;
+            const auto* vehicle = parser.getGhostTracker().getGhost(packet.gameState.controlPilotedGhostIndex);
+            CHECK(vehicle && vehicle->className == "FlyingVehicle");
+            CHECK(vehicle->hasPosition && vehicle->hasRotation && vehicle->hasLinearMomentum);
+            CHECK(vehicle->position.x == update.position.x && vehicle->position.y == update.position.y &&
+                  vehicle->position.z == update.position.z);
+            CHECK(vehicle->rotation.w == update.rotation.w && vehicle->linearMomentum.y == update.linearMomentum.y);
+            if (anchors++ == 0) first = vehicle->position;
+            maxDistance = std::max(maxDistance, std::hypot(vehicle->position.x - first.x, vehicle->position.y - first.y));
+        }
+        CHECK(anchors > 8 && maxDistance > 500.0f && clockUpdateSeen && mountedCompressionSeen);
+        CHECK(!openingTargets.clientSensorGroupKnown);
+        CHECK(parser.captureSnapshot().clientSensorGroupKnown && parser.clientSensorGroup() == 1);
+        parser.reset();
+    }
     // Parse the complete supported recording before exercising seek/snapshot
     // state. This covers packet, ghost, mission, and effect event paths.
     CHECK(parser.seekToBlock(blockCount));
@@ -429,9 +787,38 @@ int main(int argc, char** argv) {
     CHECK(parser.getInventoryHud().slots.find(4) == parser.getInventoryHud().slots.end());
     CHECK(parser.getInventoryHud().bitmaps.at(4) == "gui/pack");
     parser.handleHudRemoteCommand("setBackpackHudItem", {"setBackpackHudItem", "2", "1"});
+    CHECK(parser.getBackpackHud().bitmap == "gui/hud_new_packenergy");
+    parser.handleHudRemoteCommand("setBackpackHudItem", {"setBackpackHudItem", "3", "1"});
     parser.handleHudRemoteCommand("updatePackText", {"updatePackText", "5"});
+    parser.handleHudRemoteCommand("setRepairPackIconOn", {"setRepairPackIconOn"});
+    CHECK(parser.getBackpackHud().bitmap == "gui/hud_new_packrepair_armed");
+    parser.handleHudRemoteCommand("setRepairPackIconOff", {"setRepairPackIconOff"});
+    CHECK(parser.getBackpackHud().bitmap == "gui/hud_new_packrepair");
+    CHECK(parser.getBackpackHud().active);
+    CHECK(parser.getBackpackHud().text == "5");
     parser.handleHudRemoteCommand("setInventoryHudClearAll", {"setInventoryHudClearAll"});
     CHECK(!parser.getBackpackHud().active);
+    CHECK(parser.getInventoryHud().slotOrder.empty());
+    // Matched native HudInventory: insertion order, duplicate adds ignored,
+    // and a removed/re-added item appears at the end.
+    auto inventoryItem = [&](const char* id, const char* count, bool add = true) {
+        parser.handleHudRemoteCommand("setInventoryHudItem",
+            {"setInventoryHudItem", id, count, add ? "1" : "0"});
+    };
+    inventoryItem("3", "31");
+    inventoryItem("1", "11");
+    inventoryItem("0", "1");
+    inventoryItem("2", "21");
+    CHECK(parser.getInventoryHud().slotOrder == std::vector<int>({3, 1, 0, 2}));
+    inventoryItem("1", "12");
+    CHECK(parser.getInventoryHud().slots.at(1) == 11);
+    parser.handleHudRemoteCommand("setInventoryHudAmount", {"setInventoryHudAmount", "1", "12"});
+    CHECK(parser.getInventoryHud().slots.at(1) == 12);
+    inventoryItem("1", "0", false);
+    CHECK(parser.getInventoryHud().slotOrder == std::vector<int>({3, 0, 2}));
+    inventoryItem("1", "13");
+    CHECK(parser.getInventoryHud().slotOrder == std::vector<int>({3, 0, 2, 1}));
+    CHECK(parser.getInventoryHud().slots.at(1) == 13);
     parser.handleHudRemoteCommand("setVWeaponsHudActive", {"setVWeaponsHudActive", "2", "Bomber"});
     CHECK(parser.getVehicleHud().activeWeapon == 2);
     CHECK(parser.getVehicleHud().vehicleType == "Bomber");

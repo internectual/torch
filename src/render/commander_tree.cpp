@@ -29,6 +29,12 @@ DemoParser* connection() {
     return parser && (g.isLiveClient() || g.isDemoPlaying()) ? parser : nullptr;
 }
 
+int viewSensorGroup(const DemoParser& parser) {
+    const auto& game = Engine::instance().game();
+    const int orbit = game.getObservedGhostIndex();
+    return parser.commanderSensorGroup(orbit >= 0 ? orbit : game.getControlGhostIndex());
+}
+
 uint32_t tagOf(const std::string& text) {
     return text.empty() ? 0 : NetStrings::tagId(NetStrings::literal(text));
 }
@@ -290,7 +296,7 @@ public:
         if (!isHud) {
             const DemoTargetState* ti = clientTarget(id);
             const V12::DecodedDataBlock* sbd = ti ? dataBlock(ti->dataBlockId) : nullptr;
-            if (sbd && !sbd->cmdMiniIconName.empty()) {
+            if (sbd && !sbd->cmdCategory.empty()) {
                 registerEntryType(sbd->cmdCategory, typeTag, false, std::string(), nullptr);
                 cat = findCategory(sbd->cmdCategory);
                 if (cat && cat->open)
@@ -337,17 +343,15 @@ public:
                 }
                 continue;
             }
-            if (!seen[i]) {
+            if (!seen[i] || seenChanges[i] != it->second.changes) {
                 seen[i] = true;
                 seenChanges[i] = it->second.changes;
-                addTarget(i, tagOf(it->second.type), false);
-            } else if (seenChanges[i] != it->second.changes) {
-                seenChanges[i] = it->second.changes;
-                if (entries[i]) {
-                    removeEntry(i);
-                    addTarget(i, tagOf(it->second.type), false);
-                }
+                removeEntry(i);
             }
+            // The target can arrive before its datablock or the script's
+            // category registration. Retry until it has a row.
+            if (!entries[i] && !it->second.type.empty())
+                addTarget(i, tagOf(it->second.type), false);
         }
     }
 
@@ -376,7 +380,7 @@ public:
         if (!parser) return false;
         syncTargets();
         CommanderMap* m = map();
-        const int myGroup = parser->clientSensorGroup();
+        const int myGroup = viewSensorGroup(*parser);
         for (Category* c : categories) {
             c->numVisible = 0;
             for (Entry* e = c->head; e; e = e->next) {
@@ -438,6 +442,12 @@ public:
         return out;
     }
 
+    float scrollOffset() const {
+        for (const GuiControl* p = ctl ? ctl->parent : nullptr; p; p = p->parent)
+            if (p->className == "GuiScrollCtrl") return p->scrollY;
+        return 0.0f;
+    }
+
     bool onWake(GuiControl& c) override {
         ctl = &c;
         if (!connection()) return false;
@@ -456,7 +466,12 @@ public:
         const auto rects = GuiShared::createBitmapArray(objectControl, 2, 1);
         if (rects.size() < 2) return false;
         controlSrc[0] = rects[0], controlSrc[1] = rects[1];
-        for (Category* cat : categories) cat->setOpen(cat->open);
+        // Retail's recorded ScopeCommanderMap opens all categories before
+        // activating the GUI. A sleeping map may not have its behaviors
+        // bound yet when that replay command runs; finish after wake, when
+        // the tree can also enable those types on the map itself.
+        const bool demo = Engine::instance().game().isDemoPlaying();
+        for (Category* cat : categories) cat->setOpen(demo || cat->open);
         return backdrop || header || headerFont || entryFont || clientNoneFont;
     }
 
@@ -473,7 +488,7 @@ public:
         const uint32_t now = virtualMs();
         const int dt = (int)(now - lastTime);
         lastTime = now;
-        const int mpY = lastEvent.y;
+        const int mpY = lastEvent.y + (int)scrollOffset();
         const int hh = headerHeight(), eh = entryHeight(), openTime = std::max(1, categoryOpenTime());
         int y = 0;
         for (Category* cat : categories) {
@@ -521,6 +536,7 @@ public:
         ctl = &c;
         if (!connected || !CommanderMap::find()) return;
         // The update rect: the control clipped by its parents.
+        y -= scrollOffset();
         float ux0 = x, uy0 = y, ux1 = x + c.extentX, uy1 = y + c.extentY;
         for (GuiControl* p = c.parent; p && p->className != "GuiCanvas"; p = p->parent) {
             float px = 0, py = 0;
@@ -558,16 +574,27 @@ public:
         if (!scissorOn) glDisable(GL_SCISSOR_TEST);
     }
 
+    Cell* cellAt(const GuiEvent& localEvent) const {
+        const int y = localEvent.y + (int)scrollOffset();
+        const int hh = headerHeight(), eh = entryHeight();
+        for (Category* cat : categories) {
+            if (y >= cat->y && y < cat->y+hh) return cat;
+            if (y >= cat->y+hh && y < cat->y+hh+cat->visibleHeight)
+                for (Entry* e = cat->head; e; e = e->next)
+                    if ((e->flags & CountedFlag) && y >= e->y && y < e->y+eh) return e;
+        }
+        return nullptr;
+    }
     void onMouseMove(GuiControl&, const GuiEvent& ev) override { lastEvent = local(ev); }
     void onMouseDown(GuiControl&, const GuiEvent& ev) override {
         lastEvent = local(ev);
-        if (hilightCell) hilightCell->onMouseDown(*this, lastEvent);
+        if (Cell* cell = cellAt(lastEvent)) cell->onMouseDown(*this,lastEvent);
     }
     void onMouseUp(GuiControl&, const GuiEvent& ev) override { lastEvent = local(ev); }
     void onRightMouseDown(GuiControl&, const GuiEvent& ev) override { lastEvent = local(ev); }
     void onRightMouseUp(GuiControl&, const GuiEvent& ev) override {
         lastEvent = local(ev);
-        if (hilightCell) hilightCell->onRightMouseUp(*this, lastEvent);
+        if (Cell* cell = cellAt(lastEvent)) cell->onRightMouseUp(*this,lastEvent);
     }
     void onMouseEnter(GuiControl&, const GuiEvent& ev) override {
         mouseInside = true;
@@ -686,14 +713,17 @@ void TargetEntry::onMouseLeave(CommanderTree& t, const GuiEvent&) {
 void TargetEntry::onMouseDown(CommanderTree& t, const GuiEvent& ev) {
     CommanderMap* m = t.map();
     if (!m) return;
-    if (hilight && (flags & ControllableFlag) && !(flags & ControlledFlag)) {
+    if ((flags & ControllableFlag) && !(flags & ControlledFlag) && Engine::instance().game().isLiveClient()) {
         int rx = 128, ry = 2, rw = 16, rh = 16;
         const std::string v = t.field("objectControlRect", "128 2 16 16");
         std::sscanf(v.c_str(), "%d %d %d %d", &rx, &ry, &rw, &rh);
-        const int px = ev.x, py = ev.y - y;
+        const int px = ev.x, py = ev.y + (int)t.scrollOffset() - y;
         if (px >= rx && px < rx + rw && py >= ry && py < ry + rh) {
-            if (auto* ts = ScriptEngine::instance().ts())
-                ts->callObjectMethod(t.ctl->name, "controlObject", {VMValue(std::to_string(targetId))});
+            const auto* info = clientTarget(targetId);
+            const auto* parser = connection();
+            if (info && parser && info->sensorGroup == viewSensorGroup(*parser))
+                if (auto* ts = ScriptEngine::instance().ts())
+                    ts->callObjectMethod(t.ctl->name, "controlObject", {VMValue(std::to_string(targetId))});
             return;
         }
     }
@@ -748,7 +778,8 @@ void TargetEntry::render(CommanderTree& t, float x, float y, float w, float h) {
     if (!(flags & HudFlag)) {
         const DemoTargetState* ti = clientTarget(targetId);
         if (ti) {
-            const uint32_t packed = parser->sensorGroupColor(parser->clientSensorGroup(), ti->sensorGroup);
+            const int group = viewSensorGroup(*parser);
+            const uint32_t packed = parser->sensorGroupColor(group, ti->sensorGroup);
             col = bytes(packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff, (packed >> 24) & 0xff);
             if (const V12::DecodedDataBlock* sbd = dataBlock(ti->dataBlockId); sbd && !sbd->cmdMiniIconName.empty())
                 icon = GuiShared::bitmap(sbd->cmdMiniIconName);

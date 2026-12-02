@@ -53,8 +53,14 @@ bool Renderer::init(void* window) {
     }
 
     glewExperimental = GL_TRUE;
-    GLenum err = glewInit();
-    if (err != GLEW_OK) {
+    const GLenum err = glewInit();
+    // Linux GLEW can finish loading the core GL entry points under SDL's
+    // offscreen EGL driver, then fail only its optional GLX initialization.
+    const char* videoDriver = SDL_GetCurrentVideoDriver();
+    const bool usableOffscreenGL = err == GLEW_ERROR_NO_GLX_DISPLAY && videoDriver &&
+        std::strcmp(videoDriver, "offscreen") == 0 && GLEW_VERSION_3_3 &&
+        glGetString(GL_VERSION) != nullptr;
+    if (err != GLEW_OK && !usableOffscreenGL) {
         Console::instance().printf(LogLevel::Error, "GLEW init failed: %s", glewGetErrorString(err));
         return false;
     }

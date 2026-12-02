@@ -7,6 +7,7 @@
 #include "game/hud_parity.h"
 #include "game/observer_parity.h"
 #include "game/menu_parity.h"
+#include <climits>
 #include <GL/glew.h>
 #include <algorithm>
 #include <cmath>
@@ -213,16 +214,16 @@ void HUD::render(Game* game) {
             for (char& c : needle) c = (char)std::tolower((unsigned char)c);
             return label.find(needle) != std::string::npos;
         };
-        auto addGhosts = [&](const std::vector<int>& indices, auto getter) {
+        auto addGhosts = [&](const std::vector<int>& indices, auto getter, bool omitPlayers = false) {
             for (int index : indices) {
                 const GhostEntry* ghost = getter(index);
                 // Stock observer target search includes live vehicles as well
                 // as players; keep it aligned with observer cycling.
                  if (!ghost || !ObserverParity::isReadySpectatableTarget(
                      ghost->className, ghost->damageState, ghost->hasPosition)) continue;
+                if (omitPlayers && ObserverParity::isPlayerClass(ghost->className)) continue;
                 if (game->isConnected() && game->activeConnection()) {
-                    const auto observer = game->activeConnection()->observerSnapshot();
-                    if (!game->isSensorGroupTargetVisible(observer.playerSensorGroup,
+                    if (!game->isSensorGroupTargetVisible(game->activeConnection()->observerSensorGroup(),
                                                           ghost->sensorGroup)) continue;
                 }
                 const std::string name = ghost->playerName.empty()
@@ -231,8 +232,31 @@ void HUD::render(Game* game) {
             }
         };
         if (game->isDemoPlaying() && game->getDemoParser()) {
-            const auto& tracker = game->getDemoParser()->getGhostTracker();
-            addGhosts(tracker.getAllIndices(), [&](int index) { return tracker.getGhost(index); });
+            const auto& demo = *game->getDemoParser();
+            const auto& tracker = demo.getGhostTracker();
+            const auto& roster = demo.getPlayerInfo();
+            const bool showRoster = !game->isLiveClient() && !roster.empty();
+            const int recorderGhost = game->getControlGhostIndex();
+            if (showRoster) {
+                std::vector<const DemoPlayerInfo*> sorted;
+                for (const auto& player : roster) if (matches(player.name)) sorted.push_back(&player);
+                std::stable_sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) {
+                    return HudParity::scoreboardPlayerBefore(a->teamId, a->score.value_or(INT_MIN), a->clientId, a->name,
+                                                            b->teamId, b->score.value_or(INT_MIN), b->clientId, b->name);
+                });
+                for (const auto* player : sorted) {
+                    const int ghost = demo.scopedPlayerGhost(*player, recorderGhost);
+                    std::string label = player->name;
+                    if (player->teamId == 0) label += " [Recorded observer]";
+                    else if (ghost < 0) label += " [Out of scope]";
+                    if ((ghost >= 0 && ghost == recorderGhost) ||
+                        (player->clientId > 0 && player->clientId == demo.getInitialBlock().recorderClientId))
+                        label += " [Recorder]";
+                    if (player->score) label += "  " + std::to_string(*player->score);
+                    entries.push_back({ghost, std::move(label), ghost >= 0});
+                }
+            }
+            addGhosts(tracker.getAllIndices(), [&](int index) { return tracker.getGhost(index); }, showRoster);
         } else if (game->isConnected()) {
             addGhosts(game->getLiveGhostIndices(), [&](int index) { return game->getLiveGhost(index); });
             for (const auto& [teamId, team] : game->getLiveTeamScores()) {
@@ -253,14 +277,18 @@ void HUD::render(Game* game) {
         } else {
             impl->targetSelection = 0;
         }
-        const float x = (float)w * 0.5f - 260.0f, y = 90.0f;
-        r.drawBox({{x, y, 0}, {x + 520.0f, y + 500.0f, 0}}, {0.02f, 0.03f, 0.06f, 0.96f});
-        font->render("TARGET FINDER", x + 24, y + 24, {1, 1, 0.3f, 1}, 2.0f);
+        const float x = (float)w * 0.5f - 260.0f, y = 45.0f;
+        const bool recording = game->isDemoPlaying() && !game->isLiveClient();
+        const int visibleRows = std::clamp((h - 205) / 28, 3, 13);
+        const float footer = y + 107.0f + visibleRows * 28.0f;
+        r.setModel(id);
+        r.drawRectFill({x, y, 0}, {x + 520.0f, footer + 31.0f, 0}, {0.02f, 0.03f, 0.06f, 0.96f});
+        const std::string heading = recording ? "RECORDED TARGETS (" + std::to_string(count) + ")" : "TARGET FINDER";
+        font->render(heading.c_str(), x + 24, y + 24, {1, 1, 0.3f, 1}, 2.0f);
         char search[256];
         snprintf(search, sizeof(search), "Search: %s", impl->targetSearch.c_str());
         font->render(search, x + 24, y + 58, {0.7f, 0.9f, 1, 1}, 1.5f);
         int row = 0;
-        constexpr int visibleRows = 13;
         const int windowStart = HudParity::targetFinderWindowStart(
             impl->targetSelection, count, visibleRows);
         for (int entryIndex = windowStart;
@@ -274,7 +302,9 @@ void HUD::render(Game* game) {
                          entryIndex == impl->targetSelection ? ColorF{1, 1, 0, 1} : ColorF{0.85f, 0.85f, 0.85f, 1}, 1.5f);
         }
         if (entries.empty()) font->render("No matching players or flags", x + 24, y + 100, {0.6f, 0.6f, 0.6f, 1}, 1.5f);
-        font->render("UP/DOWN select  ENTER follow  ESC/F3 close", x + 24, y + 466, {0.6f, 0.7f, 0.75f, 1}, 1.2f);
+        font->render(recording ? "UP/DOWN select  ENTER follow  ESC/F3 close"
+                               : "UP/DOWN select  ENTER follow  ESC close",
+                     x + 24, footer, {0.6f, 0.7f, 0.75f, 1}, 1.2f);
     }
 
 }

@@ -47,6 +47,24 @@ int main() {
     assert(std::fabs(s.velocity.x) < 0.01f);
     assert(s.position.z >= -0.001f && s.position.z < 0.05f);
 
+    // The recorder's full control packet corrects the transform but contains
+    // no jet/fall bits. Only a MoveMask is allowed to replace those states.
+    {
+        State recorder;
+        recorder.initialized = true;
+        recorder.jetting = true;
+        recorder.falling = true;
+        Update control;
+        control.hasPosition = true;
+        control.headInRadians = true;
+        control.hasMovementFlags = false;
+        unpackUpdate(recorder, d, control, false, true);
+        assert(recorder.jetting && recorder.falling);
+        control.hasMovementFlags = true;
+        unpackUpdate(recorder, d, control, false, false);
+        assert(!recorder.jetting && !recorder.falling);
+    }
+
     // A small correction warps over at most three ticks, then stops.
     const Point3F before = s.position;
     Update warp;

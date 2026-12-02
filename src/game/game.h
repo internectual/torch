@@ -513,7 +513,7 @@ public:
                              const std::map<uint32_t, ParsedDataBlock>* dataBlocks);
     void endProjectileTrailSync();
     // Keep a ParticleEmitterData emitting at a moving node this frame.
-    void syncNodeEmitter(int64_t key, uint32_t emitterRef, const Point3F& pos,
+    bool syncNodeEmitter(int64_t key, uint32_t emitterRef, const Point3F& pos,
                          const Point3F& velocity, const Point3F& axis,
                          const std::map<uint32_t, ParsedDataBlock>& dataBlocks,
                          float emitScale = 1.0f);
@@ -938,6 +938,10 @@ public:
     void generateLiveMoves();
     bool liveTrigger[2] = {false, false}; // the latest move's fire / alt-fire, for the own weapon images
     bool isLiveClient() const { return demoLive; }
+    bool canStartNativeRecording() const;
+    bool startNativeRecording(const std::string& path);
+    std::string stopNativeRecording();
+    bool isNativeRecording() const;
     // Ghost count and the most common classes, for the network trace.
     std::string ghostSummary() const;
     void syncInterpolationVariables();
@@ -962,13 +966,8 @@ public:
     void setFreeCamPos(const Point3F& p) { freeCamPos = p; }
     void setFreeCamTarget(const Point3F& t) {
         freeCamTarget = t;
-        const Point3F d{t.x - freeCamPos.x, t.y - freeCamPos.y, t.z - freeCamPos.z};
-        const float horizontal = std::sqrt(d.x * d.x + d.z * d.z);
-        const float distance = std::sqrt(horizontal * horizontal + d.y * d.y);
-        if (distance > 0.0001f) {
-            freeCamRot.z = std::atan2(d.x, d.z);
-            freeCamRot.x = std::asin(Math::clamp(d.y / distance, -1.0f, 1.0f));
-        }
+        freeCameraAngles(t.x - freeCamPos.x, t.y - freeCamPos.y, t.z - freeCamPos.z,
+                         demoPlaying, freeCamRot.z, freeCamRot.x);
     }
     Point3F getFreeCamPos() const { return freeCamPos; }
     Point3F getFreeCamTarget() const { return freeCamTarget; }
@@ -1023,6 +1022,8 @@ public:
     void clearProjectileAudio();
 
     bool isDemoPlaying() const { return demoPlaying; }
+    bool hasReplayViewControls() const { return demoPlaying && !demoLive; }
+    void toggleReplayFirstPerson();
     float telemetryViewYaw() const { return renderViewYaw(); }
     bool isDemoPaused() const { return demoPaused; }
     bool isDemoFastForward() const { return demoFastForward || demoJetHeld; }
@@ -1041,11 +1042,7 @@ public:
     // or -1: the player whose health and energy the HUD bars follow.
     // Only while the control object is still that Camera: the mode and
     // orbit are kept from its last packet after a respawn.
-    int getObservedGhostIndex() const {
-        if (demoCameraMode != 3 || demoOrbitGhost < 0 || !demoParser) return -1;
-        const GhostEntry* control = demoParser->getGhostTracker().getGhost(getControlGhostIndex());
-        return control && control->className == "Camera" ? demoOrbitGhost : -1;
-    }
+    int getObservedGhostIndex() const;
     // The world-box centre (Torque space) of the ghost that owns a target.
     bool targetBoxCenter(int targetId, float out[3]) const;
     // The world-box centre (Torque space) of a live ghost as last drawn.
@@ -1130,7 +1127,7 @@ public:
     // TSShapeConstructor: import each "file.dsq alias" entry from shapes/
     // and build the shape's player action table.
     // Client-side player animation state, advanced once per 32 ms tick.
-    void updateDemoPlayerAnimation(float tickTime);
+    void updateDemoPlayerAnimation(float tickTime, bool silent = false);
     void importShapeSequences(DTSShape& shape, const std::string& shapePath,
                               const std::vector<std::string>& sequences);
     DTSShape* getOrLoadDemoShape(const std::string& className, const std::string& skinName = "",
@@ -1140,6 +1137,11 @@ public:
     bool isConnected() const { return activeConn && activeConn->isConnected(); }
     std::vector<int> getLiveGhostIndices() const { return liveGhosts.getAllIndices(); }
     const GhostEntry* getLiveGhost(int idx) const { return liveGhosts.getGhost(idx); }
+    // A live datablock's decoded fields, or null.
+    const V12::DecodedDataBlock* liveDatablock(uint32_t id) const {
+        auto it = nativeDatablocks.find(id);
+        return it == nativeDatablocks.end() ? nullptr : &it->second.decoded;
+    }
     struct LiveTeamScore {
         int teamId = 0;
         std::string name;
@@ -1243,6 +1245,23 @@ private:
     struct ShieldImpactRenderState { uint32_t revision=0; float startTime=0.0f; };
     std::unordered_map<int,ShieldImpactRenderState> shieldImpactRenderStates;
     std::unordered_map<int, SoundSource*> demoJetSoundSources; // ghost -> looping jetSound
+    struct LivePlayerJet {
+        SoundSource* source = nullptr;
+        int slot = -1;
+        uint32_t soundProfile = 0;
+        bool seen = false;
+        unsigned frames = 0;
+    };
+    std::unordered_map<uint64_t, LivePlayerJet> livePlayerJets; // ghost lifetime -> current pulse
+    void finishLivePlayerJets(bool clearAll = false);
+    struct LiveVehicleJet {
+        SoundSource* source = nullptr;
+        uint32_t soundProfile = 0;
+        int slot = -1, thrust = -1, nozzles = 0, trails = 0;
+        bool seen = false, boost = false;
+    };
+    std::unordered_map<uint64_t, LiveVehicleJet> liveVehicleJets;
+    void finishLiveVehicleJets(bool clearAll = false);
     std::unordered_map<int, SoundSource*> demoVehicleWakeSoundSources; // ghost -> looping water wake
     std::unordered_map<uint16_t, SoundSource*> projectileSoundSources;
     std::unordered_map<uint64_t, std::unique_ptr<VoicePlayback>> voicePlaybacks;
@@ -1271,6 +1290,14 @@ private:
     // Demo playback
     DemoParser* demoParser{};
     std::map<int, DemoParserSnapshot> demoSnapshots;
+    // The view (and a Camera control object's position) as it was before the latest move was
+    // applied, and that move's tick time: rendering interpolates between the two ticks like
+    // Torque's interpolateTick instead of turning in 32 ms steps.
+    struct ViewTick {
+        float yaw = 0.0f, pitch = 0.0f, headZ = 0.0f;
+        Point3F cameraPos{0, 5, 0};
+        bool valid = false;
+    };
     // The recorder's view at each snapshot, so a seek resumes it.
     struct DemoViewSnapshot {
         int controlGhostIndex = -1;
@@ -1284,15 +1311,24 @@ private:
         bool piloting = false;
         float orbitMinDist = 0.0f, orbitMaxDist = 0.0f;
         Point3F orbitPoint{};
+        ViewTick previousTick{};
+        float lastViewTick = 0.0f, lastPlayerTick = 0.0f;
+        float gravity = -20.0f;
     };
     std::map<int, DemoViewSnapshot> demoViewSnapshots;
     DemoViewSnapshot captureDemoView() const;
     void restoreDemoView(const DemoViewSnapshot& view);
+    void applyDemoMotionBlock(const DemoBlock& block, int cursor, bool silent = false);
+    DTSShape* resolveDemoGhostShape(GhostEntry& ghost, int index);
+    Vec3 demoGhostRenderPosition(GhostEntry& ghost, int index);
+    MatrixF demoGhostModel(const GhostEntry& ghost, int index, const DTSShape& shape,
+                           const Vec3& pos, bool projectile) const;
     void applyDemoMoveView(const DemoBlock& block);
     void applyDemoPacketView(const PacketData& pd);
     T2Demo::MissionReplacementState demoMissionState;
     bool demoPlaying = false;
     bool demoLive = false;
+    int sensorHudPinged = -1, sensorHudJammed = -1; // last values sent to GameConnection::sensorPing/Jammed
     bool liveControlSet = false; // GameConnection::initialControlSet done for this mission
     class GameConnection* liveConnection{};
     std::string liveMissionName;
@@ -1300,8 +1336,11 @@ private:
     Point3F liveLookDelta{};
     int livePrevTriggerCount[6]{};
     ClientMoveIn nextLiveMove();
+    void clearLiveMoveInput();
+    void beginLiveMissionRotation();
     void pumpLiveClient();
     bool startLiveWorld();
+    void dispatchLiveLoadingPacket(const PacketData& pd);
     void forwardLiveEvents(const PacketData& pd);
     void answerCrcChallenge(uint32_t seed, uint32_t sequence, bool textures);
     bool gamePaused = false;
@@ -1330,14 +1369,7 @@ private:
     bool demoHasOrientation = false;
     float demoViewYaw = 0.0f;
     float demoViewPitch = 0.0f;
-    // The view (and a Camera control object's position) as it was before the latest move was
-    // applied, and that move's tick time: rendering interpolates between the two ticks like
-    // Torque's interpolateTick instead of turning in 32 ms steps.
-    struct ViewTick {
-        float yaw = 0.0f, pitch = 0.0f, headZ = 0.0f;
-        Point3F cameraPos{0, 5, 0};
-        bool valid = false;
-    } demoViewPrevTick;
+    ViewTick demoViewPrevTick;
     float demoLastViewTick = 0.0f;
     float viewBackDelta() const;
     float renderViewYaw() const;
@@ -1373,7 +1405,8 @@ private:
     Point3F demoOrbitPoint{};
     // Each demo ghost's world-box centre as last drawn (Y-up): the orbit
     // centre of Camera::interpolateTick (getRenderWorldBox().getCenter()).
-    std::unordered_map<int, Point3F> demoBoxCenters;
+    struct DemoBoxCenter { uint64_t lifetime; Point3F center; };
+    std::unordered_map<int, DemoBoxCenter> demoBoxCenters;
     std::vector<DemoTimedEvent> demoEventLog;
     bool demoShowEvents = false;
     // Orbit camera for demo spectator mode
@@ -1399,6 +1432,9 @@ private:
     // Live spectator
     bool liveSpectateInit = false;
     bool liveSpectateRespawned = false;
+    // Authoritative observer orbit, not the local right-click target cycle.
+    // Dirty Camera packets set/clear it; compression-only packets do not.
+    std::optional<V12::ObserverCameraOrbit> liveCameraOrbit;
     int liveFollowGhostIndex = -1;
     Point3F liveFollowCenter{};
      bool liveFollowCenterInit = false;

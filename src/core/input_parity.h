@@ -5,6 +5,36 @@
 #include <limits>
 #include <string_view>
 
+// Retail getBinding emits the device plus a tab plus the event name. The
+// client maps only the primary mouse/joystick; accept both stock spellings.
+constexpr char lowerInputAscii(char ch) {
+    return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
+
+constexpr bool equalInputName(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (lowerInputAscii(a[i]) != lowerInputAscii(b[i])) return false;
+    return true;
+}
+
+constexpr int actionMapDeviceIndex(std::string_view name) {
+    if (name == "0" || equalInputName(name,"keyboard") || equalInputName(name,"keyboard0")) return 0;
+    if (name == "1" || equalInputName(name,"mouse") || equalInputName(name,"mouse0")) return 1;
+    if (name == "2" || equalInputName(name,"joystick") || equalInputName(name,"joystick0")) return 2;
+    return -1;
+}
+
+constexpr const char* actionMapDeviceName(int index) {
+    return index == 0 ? "keyboard" : index == 1 ? "mouse0" : index == 2 ? "joystick0" : "";
+}
+
+// As in retail ActionMap::processAction, relative mouse motion honors scale
+// and inversion but ignores the joystick-style dead zone.
+constexpr float applyMouseAxisBinding(float value, bool inverted, float scale) {
+    return (inverted ? -value : value) * scale;
+}
+
 // SDL mouse button values are 1-based.  Keep these separate from array
 // bounds so gameplay code does not accidentally treat slot zero as left click.
 constexpr int mouseLeftButton = 1;
@@ -126,6 +156,34 @@ constexpr float clampCameraPitch(float pitch) {
 // Free-camera yaw: mouse right turns toward screen right (fwd x up).
 constexpr float freeCameraYaw(float yaw, float mouseDelta) {
     return yaw - mouseDelta;
+}
+
+// Free-camera directions. The camera lives in Y-up world space, except during
+// demo playback where it is in Torque space (zUp). Torque space swaps the Y and
+// Z axes, which mirrors the sense of yaw: turning right raises it there.
+struct FreeCamBasis {
+    float forward[3];
+    float right[3];
+    float up[3];
+};
+
+inline FreeCamBasis freeCameraBasis(float yaw, float pitch, bool zUp) {
+    const float level = std::cos(pitch), rise = std::sin(pitch);
+    const float s = std::sin(yaw), c = std::cos(yaw);
+    if (zUp) return {{s * level, c * level, rise}, {c, -s, 0.0f}, {0.0f, 0.0f, 1.0f}};
+    return {{s * level, rise, c * level}, {-c, 0.0f, s}, {0.0f, 1.0f, 0.0f}};
+}
+
+// Yaw and pitch that look along (x, y, z), the inverse of freeCameraBasis.
+// Returns false for a zero-length direction.
+inline bool freeCameraAngles(float x, float y, float z, bool zUp, float& yaw, float& pitch) {
+    const float side = zUp ? y : z, rise = zUp ? z : y;
+    const float length = std::sqrt(x * x + y * y + z * z);
+    if (!(length > 0.0001f)) return false;
+    yaw = std::atan2(x, side);
+    const float ratio = rise / length;
+    pitch = std::asin(ratio < -1.0f ? -1.0f : ratio > 1.0f ? 1.0f : ratio);
+    return true;
 }
 
 // Free-camera input is a digital 3D direction. Normalize simultaneous

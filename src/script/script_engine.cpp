@@ -1,5 +1,6 @@
 #include "script/script_engine.h"
 #include "script/dso_opmap.h"
+#include "script/dso_source_cache.h"
 #include "sim/client_targets.h"
 #include "render/commander_map.h"
 #include "sim/game_connection.h"
@@ -18,7 +19,9 @@
 #include "sim/shape_base.h"
 #include "sim/player.h"
 #include "game/material_property_map.h"
+#include "game/hud_clock.h"
 #include <limits>
+#include <SDL3/SDL_filesystem.h>
 #include "script/conversion_parity.h"
 #include "script/torquescript.h"
 #include "script/mem_patch.h"
@@ -30,6 +33,7 @@
 #include "core/config.h"
 #include "core/engine.h"
 #include "core/gui_geometry.h"
+#include "core/input_parity.h"
 #include "core/string_table.h"
 #include "fs/path_policy.h"
 #include "game/damage_parity.h"
@@ -2151,6 +2155,9 @@ bool ScriptEngine::init() {
     if (vmInstance || tsInstance || !objects.empty()) shutdown();
     vmInstance = new VirtualMachine(this);
     tsInstance = new TorqueScript;
+    // Retail initializes this engine-backed global before any scripts run.
+    // An unset value coerces to false and sends a new live client into chase view.
+    tsInstance->setGlobal("$firstPerson", VMValue(1));
     // Audio::AudioTypes: the channel ids alxSetChannelVolume takes. Without
     // these the options volume sliders all land on the default channel.
     // Retail Linux: OptionsDlg/clientDefaults list GSM only for voice.
@@ -4521,7 +4528,11 @@ bool ScriptEngine::init() {
             if (pattern.size() < 4 || pattern.compare(pattern.size() - 4, 4, ".dso") != 0) {
                 std::vector<std::string> compiled;
                 Engine::instance().fs().listFiles((pattern + ".dso").c_str(), compiled);
-                for (auto& f : compiled) s_fileList.push_back(f.substr(0, f.size() - 4));
+                for (const auto& f : compiled) {
+                    // Do not promote a Torch function-body cache into a script.
+                    if (!isLegacyTorchSourceCache(Engine::instance().fs().read(f.c_str())))
+                        s_fileList.push_back(f.substr(0, f.size() - 4));
+                }
             }
             const std::string outDir = Console::instance().getStringVariable("outputDir", "");
             const std::string modPath = Console::instance().getStringVariable("modPath", "base");
@@ -4650,6 +4661,17 @@ bool ScriptEngine::init() {
         }
         if (!data.empty()) {
             std::string src((const char*)data.data(), data.size());
+            if (strcasecmp(logicalPath.c_str(), "scripts/recordings.cs") == 0 ||
+                strcasecmp(logicalPath.c_str(), "base/scripts/recordings.cs") == 0 ||
+                strcasecmp(logicalPath.c_str(), "recordings.cs") == 0) {
+                // The stock dialog styles versions other than the current
+                // writer's as incompatible. Keep getDemoVersionLength's
+                // actual file tag, but style both playable formats correctly.
+                constexpr char singleTagCheck[] = "(%version == %demoVersion)";
+                const size_t pos = src.find(singleTagCheck);
+                if (pos != std::string::npos)
+                    src.replace(pos, sizeof(singleTagCheck) - 1, "isDemoPlaybackVersion(%version)");
+            }
             auto* ts = Engine::instance().script().ts();
             if (ts) { ts->executeNested(src, execPath); }
         } else if (auto* tsDso = Engine::instance().script().ts();
@@ -4927,6 +4949,12 @@ bool ScriptEngine::init() {
         std::string path = args[0].toString();
         std::string ext = path.size() > 3 ? path.substr(path.size() - 3) : "";
         if (ext != ".cs" && ext != ".gui") return VMValue(0);
+        const char* target = T2Version::dsoCompilerTarget();
+        if (!target) {
+            Console::instance().printf(LogLevel::Error, "No native DSO compiler target for build %u",
+                (unsigned)T2Version::build());
+            return VMValue(0);
+        }
         auto data = Engine::instance().fs().read(path.c_str());
         if (data.empty()) return VMValue(0);
         std::string src((const char*)data.data(), data.size());
@@ -4948,14 +4976,35 @@ bool ScriptEngine::init() {
         std::string compilerScript = Console::instance().getStringVariable("compilerScript");
         if (compilerScript.empty())
             compilerScript = Console::instance().getStringVariable("$compilerScript");
-        if (compilerScript.empty()) compilerScript = "torque-dso.js";
+        if (compilerScript.empty()) {
+            namespace fs = std::filesystem;
+            std::vector<fs::path> candidates;
+            if (const char* base = SDL_GetBasePath()) {
+                const fs::path bin(base);
+                candidates.push_back(bin / "torque-dso.js");
+                candidates.push_back(bin / ".." / "share" / "torch" / "torque-dso.js");
+                candidates.push_back(bin / ".." / "torque-dso.js");
+            }
+            candidates.emplace_back("torque-dso.js");
+            for (const auto& candidate : candidates) {
+                std::error_code ec;
+                if (fs::is_regular_file(candidate, ec)) {
+                    compilerScript = candidate.string();
+                    break;
+                }
+            }
+            if (compilerScript.empty()) {
+                Console::instance().printf(LogLevel::Error, "Cannot find torque-dso.js for native compilation");
+                unlink(tmpPath.c_str());
+                return VMValue(0);
+            }
+        }
         std::vector<char*> compilerArgv;
         compilerArgv.push_back(const_cast<char*>(cmd.c_str()));
         compilerArgv.push_back(const_cast<char*>(compilerScript.c_str()));
         compilerArgv.push_back(const_cast<char*>(tmpPath.c_str()));
         compilerArgv.push_back(const_cast<char*>(dsoPath.c_str()));
-        static std::string target = "Tribes2";
-        compilerArgv.push_back(const_cast<char*>(target.c_str()));
+        compilerArgv.push_back(const_cast<char*>(target));
         compilerArgv.push_back(nullptr);
         pid_t pid = 0;
         const int spawnResult = posix_spawnp(&pid, cmd.c_str(), nullptr, nullptr,
@@ -10718,15 +10767,14 @@ bool ScriptEngine::init() {
         }
         return VMValue(1);
     });
-    // HudClock::setTime(minutes): the clock counts down from it;
-    // getTime returns the minutes left.
+    // A signed setTime moves the reference relative to simulation time;
+    // getTime returns the unsigned distance to that reference.
     tsInstance->registerNative("setTime", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
-            auto* ctl = getListCtrl(args[0].toString());
-            if (ctl) {
-                const double minutes = args[1].toDouble();
-                const double endSeconds = Engine::instance().timer().now() + minutes * 60.0;
-                ctl->fields["clockEndSeconds"] = std::to_string(endSeconds);
+            if (auto* ctl = getListCtrl(args[0].toString())) {
+                double minutes = args[1].toDouble();
+                if (!std::isfinite(minutes)) minutes = 0.0;
+                ctl->fields["clockAnchorSeconds"] = std::to_string(HudClock::anchor(SimState::simTime(), minutes));
             }
         }
         return VMValue(1);
@@ -10734,10 +10782,19 @@ bool ScriptEngine::init() {
     tsInstance->registerNative("getTime", [getListCtrl](const auto& args) -> VMValue {
         auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString());
         if (!ctl) return VMValue(0);
-        auto end = ctl->fields.find("clockEndSeconds");
-        if (end == ctl->fields.end()) return VMValue(0);
-        const double left = std::atof(end->second.c_str()) - Engine::instance().timer().now();
-        return VMValue((float)std::max(0.0, left / 60.0));
+        auto& engine = Engine::instance();
+        // The script clock is also available in the shell and headless tests
+        // before a Game exists. Only the actual demo HUD uses replay time.
+        if (strcasecmp(ctl->name.c_str(), "clockHud") == 0 && engine.hasGame()) {
+            const auto& game = engine.game();
+            if (game.isDemoPlaying() && !game.isLiveClient())
+                if (const auto* parser = game.getDemoParser())
+                    if (const auto recorded = parser->clockAnchor())
+                        return VMValue(HudClock::minutes(game.getDemoTime(), *recorded));
+        }
+        const auto anchor = ctl->fields.find("clockAnchorSeconds");
+        return VMValue(HudClock::minutes(SimState::simTime(),
+            anchor == ctl->fields.end() ? 0 : std::atof(anchor->second.c_str())));
     });
     tsInstance->registerNative("setSeparators", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) {
@@ -12054,8 +12111,13 @@ bool ScriptEngine::init() {
     // Recordings screen queries. .rec header layout (see demo.cpp):
     //   U8 strlen + "Tribes2 Recording" + U32 protocol + U32 lengthMs + U32 ibSize
     tsInstance->registerNative("getDemoVersion", [](const auto&) -> VMValue {
-        // Protocol version this engine records/plays (matches .rec writer + DemoParser).
-        return VMValue((int32_t)T2Version::demoTag());
+        // What startRecord can actually emit, not the selected playback/DSO metadata.
+        return VMValue(V12::supportsNativeRecordingTarget()
+            ? static_cast<int32_t>(V12::NativeRecordingTag) : -1);
+    });
+    tsInstance->registerNative("isDemoPlaybackVersion", [](const auto& args) -> VMValue {
+        return VMValue(!args.empty() && T2Demo::isPlaybackTag(
+            static_cast<uint32_t>(args[0].toInt()), T2Version::demoTag()));
     });
     tsInstance->registerNative("getDemoVersionLength", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue("-1\t-1");
@@ -12830,16 +12892,7 @@ bool ScriptEngine::init() {
     // Storage lives in the shared actionBindingStore() (see script_engine.h).
     auto& s_actionBinds = actionBindingStore();
 
-    auto parseDevice = [](const std::string& s) -> int {
-        if (s == "keyboard" || s == "0") return 0;
-        if (s == "mouse" || s == "1") return 1;
-        if (s == "joystick" || s == "2") return 2;
-        // Try as number
-        char* end;
-        long n = strtol(s.c_str(), &end, 10);
-        if (*end == 0) return (int)n;
-        return -1;
-    };
+    auto parseDevice = actionMapDeviceIndex;
 
     tsInstance->registerNative("bind", [&s_actionBinds, parseDevice](const auto& args) -> VMValue {
         // Method call: args[0] = objectName, rest = T2 bind args
@@ -12925,7 +12978,7 @@ bool ScriptEngine::init() {
             const auto& [bindMap, bindDevice, bindName] = key;
             if (bindDevice != device || strcasecmp(bindName.c_str(), action.c_str()) != 0) continue;
             ScriptObject* bindObject = ScriptEngine::instance().findObject(bindMap.c_str());
-            if (bindObject == mapObject || strcasecmp(bindMap.c_str(), map.c_str()) == 0) return &bind;
+            if ((mapObject && bindObject == mapObject) || equalInputName(bindMap,map)) return &bind;
         }
         Console::instance().printf(LogLevel::Error, "The input event specified by %s %s is not in this action map!",
                                    args[1].toString().c_str(), action.c_str());
@@ -13020,9 +13073,7 @@ bool ScriptEngine::init() {
     // ActionMap::save(fileName, isAppend) — serialize this map's binds into a
     // reloadable .cs (exec-able). Header line must be exactly
     // "// Tribes 2 Input Map File" for isMapFile() validation.
-    auto deviceName = [](int d) -> const char* {
-        switch (d) { case 0: return "keyboard"; case 1: return "mouse"; case 2: return "joystick"; default: return "keyboard"; }
-    };
+    auto deviceName = actionMapDeviceName;
     auto actionMapWrite = [&s_actionBinds, deviceName](const std::string& objName, const std::string& path, bool append) -> int {
         std::string outDir = Console::instance().getStringVariable("outputDir", "");
         if (outDir.empty()) return 0;
@@ -13102,8 +13153,8 @@ bool ScriptEngine::init() {
         return VMValue(result);
     });
 
-    // ActionMap::getBinding(action) — return "flags key" for the bound action
-    // (see saveMapFile: getField(%bind, 1) yields the key name)
+    // ActionMap::getBinding(command) returns device<TAB>event. Retail cockpit
+    // setup copies the binding using both fields, including mouse axes/buttons.
     auto sameRemappableCommand = [](const std::string& left, const std::string& right) {
         return left == right ||
             (left == "jet" && right == "mouseJet") ||
@@ -13111,12 +13162,15 @@ bool ScriptEngine::init() {
     };
     tsInstance->registerNative("actionmap::getbinding", [&s_actionBinds, sameRemappableCommand](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue("");
-        std::string objName = args[0].toString();
-        std::string action = args[1].toString();
-        for (auto& [k, be] : s_actionBinds) {
+        const std::string objName = args[0].toString();
+        const std::string action = args[1].toString();
+        auto& engine = ScriptEngine::instance();
+        const auto* mapObject = engine.findObject(objName.c_str());
+        for (const auto& [k, be] : s_actionBinds) {
             const auto& [obj, dev, key] = k;
-            if (obj == objName && sameRemappableCommand(be.cmdOn, action))
-                return VMValue(std::string("keyboard\t") + key);
+            if (!be.isCmd && sameRemappableCommand(be.cmdOn, action) &&
+                (equalInputName(obj,objName) || (mapObject && engine.findObject(obj.c_str()) == mapObject)))
+                return VMValue(std::string(actionMapDeviceName(dev)) + "\t" + key);
         }
         return VMValue("");
     });

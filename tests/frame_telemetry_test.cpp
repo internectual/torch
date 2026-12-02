@@ -2,6 +2,8 @@
 
 #include <cassert>
 #include <cmath>
+#include <fstream>
+#include <unistd.h>
 
 int main() {
     // Percentiles of 1..100: index = round(p * 99)
@@ -31,6 +33,14 @@ int main() {
     t.clientPacketReceived(10.110);
     t.packetSent(false, 10.005);
     t.stage(FrameTelemetry::Render, 3.5);
+    t.view(7.125, 0.5f);
+    t.zone(FrameTelemetry::Shadow, 0.125);
+    t.zone(FrameTelemetry::World, 0.25);
+    t.zone(FrameTelemetry::World, 0.25);
+    t.zone(FrameTelemetry::DemoGhosts, 0.75);
+    t.zone(FrameTelemetry::LiveGhosts, 1.0);
+    t.zone(FrameTelemetry::Hud, 0.25);
+    t.zone(FrameTelemetry::Gui, 0.625);
     t.frameEnd(10.0165, 1.25);
     t.frameEnd(10.033, 1.0);
     assert(t.sampleCount() == 2);
@@ -39,5 +49,30 @@ int main() {
     assert(text.find("frames with 0 ticks=1") != std::string::npos);
     assert(text.find("with >=2 ticks=1") != std::string::npos);
     assert(text.find("rx gap") != std::string::npos);
+
+    char path[] = "/tmp/torch-frame-telemetry.XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0);
+    close(fd);
+    const bool wrote = t.writeCsv(path);
+    std::ifstream csv(path);
+    unlink(path);
+    assert(wrote && csv);
+    std::string header, active, next;
+    std::getline(csv, header);
+    std::getline(csv, active);
+    std::getline(csv, next);
+    const auto suffixAfterLag = [](const std::string& row) {
+        size_t pos = 0;
+        for (int column = 0; column < 13; ++column) {
+            const auto comma = row.find(',', pos);
+            assert(comma != std::string::npos);
+            pos = comma + 1;
+        }
+        return row.substr(pos);
+    };
+    assert(suffixAfterLag(header) == "render_t,view_yaw,shadow_ms,world_ms,demo_ghosts_ms,live_ghosts_ms,hud_ms,gui_ms");
+    assert(suffixAfterLag(active) == "7.12500,0.50000,0.125,0.500,0.750,1.000,0.250,0.625");
+    assert(suffixAfterLag(next) == "-1.00000,0.00000,0.000,0.000,0.000,0.000,0.000,0.000");
     return 0;
 }

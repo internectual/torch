@@ -319,6 +319,13 @@ int main() {
         const auto leftLook = LiveMovePolicy::makeMove({.yaw = -1.0f});
         assert(LiveMovePolicy::angleRadians(leftLook.yaw) < 0.0f);
         assert(LiveMovePolicy::yawDeltaFromMouseX(10.0f) > 0.0f);
+        // (liveClient, mapperMode, connected)
+        static_assert(LiveMovePolicy::shouldAllowCameraCommand(false, false, false));
+        static_assert(LiveMovePolicy::shouldAllowCameraCommand(false, true, false));
+        static_assert(LiveMovePolicy::shouldAllowCameraCommand(false, true, true));
+        static_assert(!LiveMovePolicy::shouldAllowCameraCommand(false, false, true));
+        static_assert(!LiveMovePolicy::shouldAllowCameraCommand(true, false, true));
+        static_assert(!LiveMovePolicy::shouldAllowCameraCommand(true, true, false));
         assert(LiveMovePolicy::yawDeltaFromMouseX(-10.0f) < 0.0f);
         const auto invalidAngles = LiveMovePolicy::makeMove({
             .yaw = std::numeric_limits<float>::infinity(),
@@ -2464,6 +2471,16 @@ int main() {
         const float hudClockMinutes=invoke("HudClockParityProbe","getTime").toFloat();
         assert(hudClockMinutes>1.49f&&hudClockMinutes<=1.5f);
         assert(providerEngine.deleteScriptObject(hudClockObject->name));
+        // Exercise the real playback HUD name before a Game exists. Its
+        // script clock still uses simulation time, not a demo playhead.
+        assert(!Engine::instance().hasGame());
+        utilityScript->execute("new HudClock(clockHud) {};");
+        auto* stockClock=providerEngine.findObject("clockHud");
+        assert(stockClock&&gui.soToGui(stockClock->name,nullptr));
+        invoke("clockHud","setTime",{VMValue(-2.0)});
+        const float stockClockMinutes=invoke("clockHud","getTime").toFloat();
+        assert(stockClockMinutes>=2.0f&&stockClockMinutes<2.01f);
+        assert(providerEngine.deleteScriptObject(stockClock->name));
         utilityScript->execute("new ShellTabFrame(ShellTabFrameParityProbe) {};");
         auto* tabFrameObject=providerEngine.findObject("ShellTabFrameParityProbe");
         auto* tabFrameControl=tabFrameObject?gui.soToGui(tabFrameObject->name,nullptr):nullptr;
@@ -3425,13 +3442,11 @@ int main() {
         GuiRenderer commanderGui;
         GuiRenderer* previousGui=Engine::instance().gui;
         Engine::instance().gui=&commanderGui;
-        utilityScript->execute("new GuiControl(CommanderMapModeProbe) {};");
+        utilityScript->execute("new GuiCommanderMap(CommanderMapModeProbe) {};");
         auto* mapObject=providerEngine.findObject("CommanderMapModeProbe");
         assert(mapObject);
         auto* mapControl=commanderGui.soToGui("CommanderMapModeProbe",nullptr);
-        assert(mapControl);
-        mapControl->className="GuiCommanderMap";
-        mapObject->className="GuiCommanderMap";
+        assert(mapControl&&mapControl->className=="GuiCommanderMap");
         auto setMode=[&](const std::string& mode) {
             assert(utilityScript->callObjectMethod(mapObject->name,"setMouseMode",{VMValue(mode)}));
         };
@@ -3513,13 +3528,11 @@ int main() {
         GuiRenderer commanderTreeGui;
         GuiRenderer* previousGui=Engine::instance().gui;
         Engine::instance().gui=&commanderTreeGui;
-        utilityScript->execute("new GuiControl(CommanderTreeCategoryProbe) {};");
+        utilityScript->execute("new GuiCommanderTree(CommanderTreeCategoryProbe) {};");
         auto* treeObject=providerEngine.findObject("CommanderTreeCategoryProbe");
         assert(treeObject);
         auto* treeControl=commanderTreeGui.soToGui(treeObject->name,nullptr);
-        assert(treeControl);
-        treeControl->className="GuiCommanderTree";
-        treeObject->className="GuiCommanderTree";
+        assert(treeControl&&treeControl->className=="GuiCommanderTree");
         utilityScript->execute("function CommanderTreeCategoryProbe::onCategoryOpen(%this, %category, %open) { $commanderTreeCategoryOpen = %category @ \":\" @ %open; }");
         VMValue categoryResult;
         assert(utilityScript->callObjectMethod(treeObject->name,"addCategory",
@@ -4632,6 +4645,9 @@ int main() {
     seeded.cameraFov = 92;
     seeded.controlGhost = 12;
     seeded.controlAssigned = true;
+    seeded.playerSensorGroup = 3;
+    seeded.sensorGroupColors[{3, 1u << 5}] = 0xff00ff00u;
+    seeded.sensorGroupColors[{3, 1u << 6}] = 0u; // valid color, not missing
     seeded.ghostClasses.emplace_back(12, 25);
     seeded.ghostClasses.emplace_back(44, 20);
     seeded.players.emplace_back(12, V12::PlayerGhostState{});
@@ -4645,6 +4661,11 @@ int main() {
     seeded.datablocks.emplace(77, audioData);
     assert(snapshotClient.seedObserverSnapshot(seeded));
     assert(targetAssigned && assignedTarget == 12);
+    assert(snapshotClient.observerSensorGroup() == 3 && snapshotClient.observerControlGhost() == 12);
+    assert(snapshotClient.observerSensorColor(3, 1u << 5) == 0xff00ff00u);
+    assert(snapshotClient.observerSensorColor(3, 1u << 6) == 0u);
+    assert(!snapshotClient.observerSensorColor(3, 1u << 7));
+    assert(!snapshotClient.observerSensorColor(5, 1u << 5));
     const auto restored = snapshotClient.observerSnapshot();
     assert(restored.missionCrc == 0x12345678 && restored.hasCameraFov && restored.cameraFov == 92);
     assert(restored.controlAssigned && restored.controlGhost == 12);
@@ -6129,6 +6150,79 @@ int main() {
         assert(actionState.hasActionAnim && actionState.actionAnim == 8 && actionState.actionHoldAtEnd);
         assert(!actionState.actionFirstPerson && actionState.hasArmAction && actionState.armAction == 2);
         assert(actionState.hasInvincible && actionState.invincibleTime == 5.0f && actionState.invincibleSpeed == 2.0f);
+        const auto priorMotion = hot->state;
+        hot->state.velocity = {3.0f, -4.0f, 12.0f};
+        hot->state.yaw = 1.25f;
+        hot->state.falling = true;
+        hot->state.jetting = true;
+        auto packMotion = [&](uint32_t mask) {
+            TorqueBitWriter writer;
+            hot->packUpdate(actionConnection, mask, writer);
+            V12BitStream stream(writer.data().data(), writer.data().size());
+            V12::PlayerGhostState result;
+            assert(V12::readPlayerGhostPayload(stream, false, {}, &result));
+            return result;
+        };
+        auto readFlight = [&](bool hasEnergy, float energy, bool hasPosition = false) {
+            TorqueBitWriter writer;
+            writer.writeFlag(false); // GameBase datablock
+            writer.writeFlag(false); // ShapeBase target
+            writer.writeFlag(false); // ShapeBase masks
+            writer.writeFlag(true); // Vehicle jetting
+            writer.writeFlag(false); // non-control ghost
+            writer.writeFloat(0.25f, 9);
+            writer.writeFloat(0.75f, 9);
+            for (int i = 0; i < 3; ++i) writer.writeFlag(false); // absent yaw/pitch/roll deltas
+            for (int i = 0; i < 3; ++i) writer.writeInt(16, 6); // centered move axes
+            for (int i = 0; i < 7; ++i) writer.writeFlag(false); // freeLook and triggers
+            writer.writeFlag(false); // frozen
+            if (writer.writeFlag(hasPosition)) {
+                writer.writeInt(3, 2); // absolute PositionMask, then unit quaternion
+                for (float v : {5.0f, 7.0f, -9.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+                                28.0f, -64.0f, 16.0f, 1.0f, 2.0f, 3.0f})
+                    writer.writeF32(v);
+            }
+            if (writer.writeFlag(hasEnergy)) writer.writeFloat(energy, 8);
+            writer.writeFlag(false); // FlyingVehicle control shortcut
+            writer.writeFlag(false); // create height
+            writer.writeInt(hasPosition ? 2 : 0, 3); // bottom or forward thrust
+            writer.writeInt(0x1a, 5);
+            V12BitStream stream(writer.data().data(), writer.data().size());
+            V12::PlayerGhostState decoded;
+            assert(V12::readGhostPayload(stream, 10, false, {}, &decoded));
+            assert(stream.readUnsigned(5) == 0x1a);
+            return decoded;
+        };
+        const auto charged = readFlight(true, 0.6f, true);
+        assert(charged.hasLinearMomentum && charged.linearMomentum.x == 28.0f &&
+               charged.linearMomentum.y == -64.0f && charged.linearMomentum.z == 16.0f);
+        assert(charged.hasThrustDirection && charged.thrustDirection == 2);
+        assert(charged.hasPosition && charged.position.z == -9.0f);
+        assert(charged.hasSteering && charged.steeringYaw < 0.0f);
+        assert(charged.hasVehicleState && charged.hasJetting && charged.jetting);
+        assert(charged.hasEnergy && std::abs(charged.energy - 60.0f) < 0.5f);
+        const auto steering = readFlight(false, 0.0f);
+        assert(!steering.hasEnergy && steering.steeringYaw == charged.steeringYaw);
+        const auto coast = V12::mergePlayerGhostState(charged, steering);
+        assert(coast.energy == charged.energy && coast.linearMomentum.y == -64.0f);
+        assert(!steering.hasLinearMomentum && coast.hasThrustDirection && coast.thrustDirection == 0);
+        assert(V12::mergePlayerGhostState(charged, readFlight(true, 0.0f)).energy == 0.0f);
+        const auto inMotion = packMotion(PlayerObject::MoveMask);
+        assert(inMotion.hasMovement && inMotion.hasVelocity && inMotion.hasJetting);
+        assert(inMotion.falling && inMotion.jetting);
+        assert(std::fabs(inMotion.velocity.x - 3.0f) < 0.06f);
+        assert(std::fabs(inMotion.velocity.y + 4.0f) < 0.06f);
+        assert(std::fabs(inMotion.velocity.z - 12.0f) < 0.06f);
+        assert(std::fabs(inMotion.bodyYaw - 1.25f) < 0.05f);
+        assert(!actionState.hasMovement && !actionState.hasVelocity && !actionState.hasJetting);
+        const auto sparse = V12::mergePlayerGhostState(inMotion, actionState);
+        assert(sparse.falling && sparse.jetting && sparse.velocity.z == inMotion.velocity.z);
+        hot->state.velocity = {};
+        hot->state.falling = hot->state.jetting = false;
+        const auto stopped = V12::mergePlayerGhostState(sparse, packMotion(PlayerObject::MoveMask));
+        assert(stopped.hasVelocity && stopped.velocity.x == 0.0f && stopped.velocity.y == 0.0f &&
+               stopped.velocity.z == 0.0f && !stopped.falling && !stopped.jetting);
+        hot->state = priorMotion;
         hot->action = -1;
         hot->actionHold = false;
         hot->actionFirstPerson = true;

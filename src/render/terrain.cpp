@@ -1,3 +1,4 @@
+#include "render/terrain_clip.h"
 #include "core/hook_options.h"
 #include "render/renderer.h"
 #include "render/shader.h"
@@ -69,6 +70,7 @@ void TerrainBlock::reset() {
     if (hasGLContext)
         for (auto& mesh : meshes) mesh.destroy();
     meshes.clear();
+    renderTiles.clear();
     if (hasGLContext) {
         for (auto& texture : detailTextures) texture.destroy();
         for (auto& texture : normalTextures) texture.destroy();
@@ -88,6 +90,7 @@ void TerrainBlock::reset() {
     heightScale = 1.0f;
     squareSize = 8.0f;
     worldOffset = {-1024, 0, 1024};
+    repeatBlocks = {};
     std::fill(std::begin(detailTilings), std::end(detailTilings), 0.0f);
     lightDir = {0.5f, 0.8f, 0.6f};
     loaded = false;
@@ -189,24 +192,41 @@ void TerrainBlock::generateMesh() {
         }
     }
 
-    for (int32_t z = 0; z < size; z++) {
-        for (int32_t x = 0; x < size; x++) {
-            // Torque-style alternating diagonals to avoid diagonal-cracks.
-            // Quad corners (row z, col x): a=idx, b=idx+1, c=idx+gridRes, d=idx+gridRes+1
-            int a = z * gridRes + x;
-            int b = a + 1;
-            int c = a + gridRes;
-            int d = c + 1;
-            if (!emptySquares.empty() && emptySquares[(size_t)z * size + x]) continue;
-            if (((x ^ z) & 1) == 0) {
-                // Split45: diagonal a->d, triangles (a,c,d) and (a,d,b)
-                idxs.push_back(a); idxs.push_back(c); idxs.push_back(d);
-                idxs.push_back(a); idxs.push_back(d); idxs.push_back(b);
-            } else {
-                // Split135: diagonal b->c, triangles (a,c,b) and (b,c,d)
-                idxs.push_back(a); idxs.push_back(c); idxs.push_back(b);
-                idxs.push_back(b); idxs.push_back(c); idxs.push_back(d);
+    // One indexed vertex buffer as before. Group its triangles into
+    // draw ranges so the colour pass can omit only fully off-camera tiles.
+    // The light's shadow pass still submits the entire mesh.
+    constexpr int32_t TileSquares = 32;
+    const int32_t tilesPerAxis = (size + TileSquares - 1) / TileSquares;
+    renderTiles.clear();
+    renderTiles.reserve(tilesPerAxis * tilesPerAxis);
+    idxs.reserve((size_t)size * size * 6);
+    for (int32_t z0 = 0; z0 < size; z0 += TileSquares) {
+        for (int32_t x0 = 0; x0 < size; x0 += TileSquares) {
+            const int32_t x1 = std::min(size, x0 + TileSquares);
+            const int32_t z1 = std::min(size, z0 + TileSquares);
+            RenderTile tile;
+            tile.firstIndex = (uint32_t)idxs.size();
+            for (int32_t z = z0; z < z1; ++z) {
+                for (int32_t x = x0; x < x1; ++x) {
+                    if (!emptySquares.empty() && emptySquares[(size_t)z * size + x]) continue;
+                    const uint32_t a = (uint32_t)(z * gridRes + x);
+                    const uint32_t b = a + 1, c = a + gridRes, d = c + 1;
+                    // Original Torque alternating diagonal, global parity.
+                    if (((x ^ z) & 1) == 0)
+                        idxs.insert(idxs.end(), {a, c, d, a, d, b});
+                    else
+                        idxs.insert(idxs.end(), {a, c, b, b, c, d});
+                }
             }
+            tile.indexCount = (uint32_t)idxs.size() - tile.firstIndex;
+            if (!tile.indexCount) continue;
+            tile.lo = tile.hi = verts[idxs[tile.firstIndex]].pos;
+            for (size_t i = tile.firstIndex + 1; i < idxs.size(); ++i) {
+                const auto& p = verts[idxs[i]].pos;
+                tile.lo = {std::min(tile.lo.x, p.x), std::min(tile.lo.y, p.y), std::min(tile.lo.z, p.z)};
+                tile.hi = {std::max(tile.hi.x, p.x), std::max(tile.hi.y, p.y), std::max(tile.hi.z, p.z)};
+            }
+            renderTiles.push_back(tile);
         }
     }
 
@@ -220,22 +240,29 @@ void TerrainBlock::generateMesh() {
 void TerrainBlock::appendTrianglesInRect(float minX, float minZ, float maxX, float maxZ,
                                          std::vector<Point3F>& out) const {
     if (heights.empty() || size < 1 || squareSize <= 0.0f) return;
-    // Grid column x runs along world +X, row z along world -Z.
-    const int x0 = std::max(0, (int)std::floor((minX - worldOffset.x) / squareSize));
-    const int x1 = std::min(size - 1, (int)std::floor((maxX - worldOffset.x) / squareSize));
-    const int z0 = std::max(0, (int)std::floor((worldOffset.z - maxZ) / squareSize));
-    const int z1 = std::min(size - 1, (int)std::floor((worldOffset.z - minZ) / squareSize));
-    auto vertex = [&](int x, int z) {
-        const float wx = (float)x * squareSize + worldOffset.x;
-        const float wz = worldOffset.z - (float)z * squareSize;
-        return Point3F{wx, sampleHeight(wx, wz), wz};
-    };
-    for (int z = z0; z <= z1; ++z) {
-        for (int x = x0; x <= x1; ++x) {
-            if (!emptySquares.empty() && emptySquares[(size_t)z * size + x]) continue;
-            const Point3F a = vertex(x, z), b = vertex(x + 1, z), c = vertex(x, z + 1), d = vertex(x + 1, z + 1);
-            if (((x ^ z) & 1) == 0) out.insert(out.end(), {a, c, d, a, d, b});
-            else out.insert(out.end(), {a, c, b, b, c, d});
+    const float span = size * squareSize;
+    for (int blockZ = repeatBlocks[2]; blockZ <= repeatBlocks[3]; ++blockZ)
+    for (int blockX = repeatBlocks[0]; blockX <= repeatBlocks[1]; ++blockX) {
+        const float originX = worldOffset.x + blockX * span;
+        const float originZ = worldOffset.z + blockZ * span;
+        if (minX > originX + span || maxX < originX || minZ > originZ || maxZ < originZ - span) continue;
+        // Grid column x runs along world +X, row z along world -Z.
+        const int x0 = std::max(0, (int)std::floor((minX - originX) / squareSize));
+        const int x1 = std::min(size - 1, (int)std::floor((maxX - originX) / squareSize));
+        const int z0 = std::max(0, (int)std::floor((originZ - maxZ) / squareSize));
+        const int z1 = std::min(size - 1, (int)std::floor((originZ - minZ) / squareSize));
+        auto vertex = [&](int x, int z) {
+            const float wx = (float)x * squareSize + originX;
+            const float wz = originZ - (float)z * squareSize;
+            return Point3F{wx, sampleHeight(wx, wz), wz};
+        };
+        for (int z = z0; z <= z1; ++z) {
+            for (int x = x0; x <= x1; ++x) {
+                if (!emptySquares.empty() && emptySquares[(size_t)z * size + x]) continue;
+                const Point3F a = vertex(x, z), b = vertex(x + 1, z), c = vertex(x, z + 1), d = vertex(x + 1, z + 1);
+                if (((x ^ z) & 1) == 0) out.insert(out.end(), {a, c, d, a, d, b});
+                else out.insert(out.end(), {a, c, b, b, c, d});
+            }
         }
     }
 }
@@ -777,15 +804,83 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
     // the sampler disabled when the current frame has no valid shadow map.
     shader->setUniform("uShadowStrength", renderer.shadowsActive ? 0.6f : 0.0f);
     shader->setUniform("uFogEnabled", (int32_t)(fogEnabled ? 1 : 0));
+    const float effectiveFogStart = fogStart >= 0.0f ? fogStart : (fogDensity > 0.0f ? 1.0f / fogDensity : -1.0f);
+    const float effectiveFogEnd = fogEnd > 0.0f ? fogEnd : renderer.config().farPlane;
     if (fogEnabled) {
         shader->setUniform("uFogColor", Point3F{fogColor.r, fogColor.g, fogColor.b});
         shader->setUniform("uFogDensity", fogDensity);
-        shader->setUniform("uFogStart", fogStart >= 0.0f ? fogStart : (fogDensity > 0.0f ? 1.0f / fogDensity : -1.0f));
-        shader->setUniform("uFogEnd", fogEnd > 0.0f ? fogEnd : renderer.config().farPlane);
+        shader->setUniform("uFogStart", effectiveFogStart);
+        shader->setUniform("uFogEnd", effectiveFogEnd);
     }
 
-    for (auto& mesh : meshes)
-        mesh.render();
+    if (meshes.size() != 1 || renderTiles.empty()) {
+        for (auto& mesh : meshes) mesh.render();
+        return;
+    }
+
+    const MatrixF clip = renderer.projection * renderer.view;
+    const TerrainClip::Frustum frustum(clip.m);
+    // Adjacent visible ranges share a submission in index order. A view
+    // which sees everything takes the original single-draw route.
+    std::vector<GLsizei> counts;
+    std::vector<const GLvoid*> offsets;
+    counts.reserve(renderTiles.size());
+    offsets.reserve(renderTiles.size());
+    // Disable only for A/B diagnostics. The shaders and scene settings remain
+    // identical on either side of the comparison.
+    static const bool useFogTileCull = std::getenv("TORCH_NO_FOG_TILE_CULL") == nullptr;
+    static const bool traceTileCull = std::getenv("TORCH_TRACE_TERRAIN_TILES") != nullptr;
+    const double fogRadiusSq = TerrainClip::fogCullRadiusSquared(
+        fogEnabled, effectiveFogStart, effectiveFogEnd);
+    const float span = size * squareSize;
+    for (int blockZ = repeatBlocks[2]; blockZ <= repeatBlocks[3]; ++blockZ)
+    for (int blockX = repeatBlocks[0]; blockX <= repeatBlocks[1]; ++blockX) {
+        const Point3F shift{blockX * span, 0, blockZ * span};
+        model.m[0][3] = shift.x;
+        model.m[2][3] = shift.z;
+        shader->setUniform("uModel", model);
+        counts.clear();
+        offsets.clear();
+        uint32_t previousEnd = 0;
+        uint32_t indicesDrawn = 0;
+        size_t visibleTiles = 0, fogTiles = 0;
+        for (const auto& tile : renderTiles) {
+            const Point3F lo{tile.lo.x + shift.x, tile.lo.y, tile.lo.z + shift.z};
+            const Point3F hi{tile.hi.x + shift.x, tile.hi.y, tile.hi.z + shift.z};
+            if (frustum.outside(lo, hi)) continue;
+            ++visibleTiles;
+            if ((useFogTileCull || traceTileCull) &&
+                TerrainClip::outsideFog(cameraPos, lo, hi, fogRadiusSq)) {
+                ++fogTiles;
+                if (useFogTileCull) continue;
+            }
+            if (!counts.empty() && tile.firstIndex == previousEnd) {
+                counts.back() += (GLsizei)tile.indexCount;
+            } else {
+                counts.push_back((GLsizei)tile.indexCount);
+                offsets.push_back(reinterpret_cast<const GLvoid*>(
+                    static_cast<uintptr_t>(tile.firstIndex) * sizeof(uint32_t)));
+            }
+            previousEnd = tile.firstIndex + tile.indexCount;
+            indicesDrawn += tile.indexCount;
+        }
+        if (traceTileCull)
+            Console::instance().printf(LogLevel::Info,
+                "Terrain tiles at %.3fs: visible %zu, beyond fog %zu, fog %d (%.1f to %.1f), submitted %u indices",
+                Engine::instance().game().getDemoTime(), visibleTiles, fogTiles,
+                (int)fogEnabled, effectiveFogStart, effectiveFogEnd, indicesDrawn);
+        if (counts.empty()) continue;
+        auto& mesh = meshes.front();
+        if (indicesDrawn == mesh.indices.size() || !glMultiDrawElements) {
+            mesh.render();
+            continue;
+        }
+        if (!mesh.uploaded) mesh.upload();
+        glBindVertexArray(mesh.vao);
+        glMultiDrawElements(GL_TRIANGLES, counts.data(), GL_UNSIGNED_INT, offsets.data(), (GLsizei)counts.size());
+        ++meshDrawStats().draws;
+    }
+
 }
 
 // Font
@@ -1230,8 +1325,12 @@ void Sky::updateRealFog() {
 }
 
 void Sky::load(const std::vector<std::string>& faces) {
-    glGenTextures(1, &cubemap);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemap);
+    // Prepare the replacement before retiring the currently displayed sky.
+    // Live material changes must not leave stale GPU textures or geometry.
+    GLuint replacement = 0;
+    glGenTextures(1, &replacement);
+    if (!replacement) return;
+    glBindTexture(GL_TEXTURE_CUBE_MAP, replacement);
 
     // Tribes 2 .dml sky lists are ordered F, R, B, L, T, D (front/right/back/
     // left/top/down).  This assignment matches the authoritative t2-mapper
@@ -1299,9 +1398,7 @@ void Sky::load(const std::vector<std::string>& faces) {
             Console::instance().printf(LogLevel::Error,
                 "Sky: required native sky face failed to load: %s",
                 i < (int)faces.size() ? faces[i].c_str() : "(missing DML face)");
-            loaded = false;
-            glDeleteTextures(1, &cubemap);
-            cubemap = 0;
+            glDeleteTextures(1, &replacement);
             return;
         }
         // Upscale small faces (e.g. the 4x4 down face) to cubemap-complete size.
@@ -1332,7 +1429,10 @@ void Sky::load(const std::vector<std::string>& faces) {
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
 
+    if (cubemap) glDeleteTextures(1, &cubemap);
+    cubemap = replacement;
     loaded = true;
+    if (vao && vbo) return;
 
     // Skybox fullscreen triangle: covers the whole screen in NDC regardless of
     // FOV/aspect (the old unit cube only covered ~90 degrees of view and left
@@ -1343,14 +1443,13 @@ void Sky::load(const std::vector<std::string>& faces) {
         -1.0f,  3.0f, 0.0f,
     };
 
-    glGenVertexArrays(1, &vao);
-    glGenBuffers(1, &vbo);
+    if (!vao) glGenVertexArrays(1, &vao);
+    if (!vbo) glGenBuffers(1, &vbo);
     glBindVertexArray(vao);
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(skyVerts), skyVerts, GL_STATIC_DRAW);
     glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), 0);
     glEnableVertexAttribArray(0);
-    loaded = true;
 }
 
 void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
@@ -1448,12 +1547,17 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
     shader->setUniform("uFogBands", ColorF{h0, h1, a0, a1});
     shader->setUniform("uSkyRadius", radius);
     {
+        // The "Rotate the sky" checkbox gates everything. When on, $pref::skyRotationSpeed has
+        // authority (0 means no rotation); the hook speed only applies when the pref is undefined.
         float speed = 0.0f;
-        if (auto* ts = Engine::instance().script().ts())
-            speed = EyeCandy::skyRotationSpeed(ts->getGlobal("$pref::skyRotationSpeed").toString());
-        // The hook option render.sky_rotation_speed wins over the pref when set.
-        if (const float option = HookOptions::instance().getFloat("render.sky_rotation_speed"); option != 0.0f)
-            speed = option;
+        auto& hook = HookOptions::instance();
+        if (hook.getBool("render.sky_rotation")) {
+            std::string pref;
+            if (auto* ts = Engine::instance().script().ts())
+                pref = ts->getGlobal("$pref::skyRotationSpeed").toString();
+            speed = pref.empty() ? hook.getFloat("render.sky_rotation_speed")
+                                 : EyeCandy::skyRotationSpeed(pref);
+        }
         rotation.advance(speed, Engine::instance().timer().now());
         shader->setUniform("uSkyRotation", Point2F{std::cos(rotation.angle), std::sin(rotation.angle)});
     }
@@ -2522,14 +2626,6 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
                                     int32_t detailLevel) {
     if (!loaded) return;
 
-    // An object can be hidden in one sample and visible in the next. Reset all
-    // mutable mesh state before sampling so skipped meshes cannot retain a
-    // prior frame or material-frame UV set.
-    for (size_t mi = 0; mi < meshes.size(); ++mi) {
-        meshes[mi].setFrame(0);
-        if (mi < meshTVerts.size()) meshes[mi].remapUVs(0, meshTVerts[mi]);
-    }
-
     if (animationIndex < 0 || animationIndex >= (int)animations.size()) {
         render(detailLevel, overrides, numOverrides);
         return;
@@ -2815,6 +2911,15 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
     }
     animatedNodeWorld = nodeWorld;
     if (cullDraw) return;
+
+    // Off-screen samples still publish a pose for mount points and effects,
+    // but don't write shared mesh buffers. Reset every mesh before a visible
+    // draw so hidden meshes cannot retain a prior vertex or UV frame.
+    // The static fallback resets its own buffers in render().
+    for (size_t mi = 0; mi < meshes.size(); ++mi) {
+        meshes[mi].setFrame(0);
+        if (mi < meshTVerts.size()) meshes[mi].remapUVs(0, meshTVerts[mi]);
+    }
 
     // ── Step 4: Handle object-level vis/frame/matFrame animation ──
     // TSShapeInstance::MeshObjectInstance::render: an object draws when its

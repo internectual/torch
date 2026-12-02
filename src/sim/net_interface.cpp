@@ -6,11 +6,13 @@
 #include "sim/net_interface.h"
 #include "sim/game_connection.h"
 #include "sim/sim_state.h"
+#include "net/upnp_hosting.h"
 #include "net/v12_bitstream.h"
 #include "net/v12_protocol.h"
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "core/console.h"
+#include "core/hook_options.h"
 #include "core/t2_version.h"
 #include "core/timer.h"
 #include "won/tribesnext_native.h"
@@ -192,9 +194,31 @@ bool stringToAddress(std::string text, Address& out) {
 
 int gPortSocket = -1;
 int gClientSocket = -1;
+std::string global(const char* name);
+net::UpnpGameBinding gHostingBinding;
+
+net::UpnpHosting& upnpHosting() {
+    static net::UpnpHosting hosting;
+    return hosting;
+}
+
+void stopUpnpHosting() {
+    upnpHosting().stop();
+    HookOptions::instance().setMappedWanAddress({});
+}
+
+void updateUpnpHosting(double now) {
+    auto& opts = HookOptions::instance();
+    const bool hosting = gHostingBinding.port && opts.getBool("server.upnp") &&
+                         SimState::server().allowConnections &&
+                         strcasecmp(global("$HostGameType").c_str(), "SinglePlayer") != 0;
+    auto& upnp = upnpHosting();
+    upnp.update(hosting ? gHostingBinding : net::UpnpGameBinding{}, now);
+    opts.setMappedWanAddress(upnp.address());
+}
 
 int openUdpSocket(int port) {
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     sockaddr_in local{};
     local.sin_family = AF_INET;
@@ -1059,8 +1083,17 @@ void sweepRemovedConnections() {
 
 } // namespace
 
-void netInterfaceProcess(double) {
+void netInterfaceShutdown() {
+    stopUpnpHosting();
+    gHostingBinding = {};
+    if (gPortSocket >= 0) close(gPortSocket);
+    if (gClientSocket >= 0) close(gClientSocket);
+    gPortSocket = gClientSocket = -1;
+}
+
+void netInterfaceProcess(double now) {
     if (!ScriptEngine::exists()) return;
+    updateUpnpHosting(now);
     sweepRemovedConnections();
     receiveAll(gPortSocket, true);
     receiveAll(gClientSocket, false);
@@ -1110,13 +1143,22 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
     // the new one on every interface.
     ts.registerNative("setNetPort", [](const Args& args) -> VMValue {
         const int port = args.empty() ? 0 : args[0].toInt();
+        stopUpnpHosting();
+        gHostingBinding = {};
         if (gPortSocket >= 0) {
             close(gPortSocket);
             gPortSocket = -1;
         }
         gPortSocket = openUdpSocket(port);
-        if (gPortSocket >= 0) Console::instance().printf(LogLevel::Info, "UDP initialized on port %d", port);
-        else Console::instance().printf(LogLevel::Info, "Unable to initialize UDP -- error %d", errno);
+        if (gPortSocket >= 0) {
+            // Retail also calls setNetPort(0) when only browsing/joining. Never
+            // expose that socket, or an invalid value wrapped to uint16_t.
+            if (port > 0 && port <= UINT16_MAX)
+                gHostingBinding = net::UpnpGameBinding::fromSocket(gPortSocket);
+            Console::instance().printf(LogLevel::Info, "UDP initialized on port %d", port);
+        } else {
+            Console::instance().printf(LogLevel::Info, "Unable to initialize UDP -- error %d", errno);
+        }
         return VMValue("");
     });
     // cConnect(addr, password, args...).
