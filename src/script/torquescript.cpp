@@ -831,6 +831,8 @@ VMValue TorqueScript::registerNewDatablock(ScriptObject* object) {
         const bool reuse = !redeclared;
         if (reuse) {
             for (auto& [field, value] : object->fields) existing->fields[field] = value;
+            // Its datablock fields now name datablocks that exist at this point.
+            existing->internals["__dbRedeclaredAt"] = VMValue(engine.lastDatablockId());
             engine.dataBlockModified(existing);
         }
         delete object;

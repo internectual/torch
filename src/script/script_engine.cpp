@@ -1,6 +1,7 @@
 #include "script/script_engine.h"
 #include "script/retail_commands.h"
 #include "script/remote_debug.h"
+#include "won/blowfish.h"
 #include "script/console_extras.h"
 #include "script/dso_opmap.h"
 #include "script/dso_source_cache.h"
@@ -7565,18 +7566,56 @@ bool ScriptEngine::init() {
         }
         return VMValue("");
     });
-    auto performHttp=[](const auto& args,bool post) -> VMValue {
+    auto performHttp=[](const auto& args,bool post,bool secure=false) -> VMValue {
         const size_t needed=post?5:3;
         if (args.size()<needed) return VMValue("");
         const std::string object=args[0].toString(),address=args[1].toString();
         std::string url=address.find("://")==std::string::npos?"http://"+address:address;
-        if (!args[2].toString().empty()) {
-            if (url.back()!='/'&&args[2].toString().front()!='/') url+='/';
-            url+=args[2].toString();
-        }
         const std::string query=post?args[3].toString():(args.size()>3?args[3].toString():std::string());
-        if (!query.empty()) url+=(url.find('?')==std::string::npos?"?":"&")+query;
         std::string body=post?args[4].toString():std::string();
+        if (secure) {
+            // SecureHTTPObject::onConnected: the request path is escaped as
+            // HTTPObject's is; a GET's query carries the account id
+            // ("?action=<id>\n<query>"), and a POST body starts with the id
+            // and either "0" or, once setAuthenticated, "1 " and a token
+            // encrypted with the login's session key.
+            const won::LoginOutcome login=won::WonRuntime::instance().lastLogin();
+            std::string path=args[2].toString();
+            if (!post&&!query.empty()) path+="?action="+std::to_string(login.userId)+"\n"+query;
+            else if (post&&!query.empty()) path+="?"+query;
+            std::string escaped;
+            static const char digits[]="0123456789ABCDEF";
+            for (unsigned char c:path) {
+                const bool escape=c<=0x20||c>=0x7F||c=='"'||c=='#'||c=='$'||c=='%'||c=='&'||c=='\''||
+                                  c=='+'||c=='-'||c=='_'||c=='~';
+                if (escape) { escaped+='%'; escaped+=digits[c>>4]; escaped+=digits[c&15]; }
+                else escaped+=(char)c;
+            }
+            if (!escaped.empty()) {
+                if (url.back()!='/'&&escaped.front()!='/') url+='/';
+                url+=escaped;
+            }
+            if (post) {
+                std::string prefix=std::to_string(login.userId)+"\r\n";
+                ScriptObject* self=ScriptEngine::instance().findObject(object.c_str());
+                const bool authenticated=self&&self->internals["__authenticated"].toInt()!=0;
+                static won::Bytes counterKey;
+                static uint32_t counter=0;
+                if (login.sessionKey!=counterKey) { counterKey=login.sessionKey; counter=0; }
+                if (authenticated&&login.sessionKey.size()>=4) {
+                    const won::Bytes key(login.sessionKey.begin(),
+                                         login.sessionKey.begin()+std::min<size_t>(8,login.sessionKey.size()));
+                    prefix+="1 "+won::t2SecureHttpToken(key,++counter)+"\r\n";
+                } else prefix+="0\r\n";
+                body=prefix+body;
+            }
+        } else {
+            if (!args[2].toString().empty()) {
+                if (url.back()!='/'&&args[2].toString().front()!='/') url+='/';
+                url+=args[2].toString();
+            }
+            if (!query.empty()) url+=(url.find('?')==std::string::npos?"?":"&")+query;
+        }
         ScriptHttpRequestState state;
         state.object=object;
         state.response=std::async(std::launch::async,[url,body,post]() mutable {
@@ -7630,6 +7669,8 @@ bool ScriptEngine::init() {
     };
     tsInstance->registerNative("HTTPObject::get", [performHttp](const auto& args) { return performHttp(args,false); });
     tsInstance->registerNative("HTTPObject::post", [performHttp](const auto& args) { return performHttp(args,true); });
+    tsInstance->registerNative("SecureHTTPObject::get", [performHttp](const auto& args) { return performHttp(args,false,true); });
+    tsInstance->registerNative("SecureHTTPObject::post", [performHttp](const auto& args) { return performHttp(args,true,true); });
     tsInstance->registerNative("Terraformer::generateSeed", [](const auto&) -> VMValue {
         return VMValue((int32_t)Nav::RandomLCG::generateSeed());
     });

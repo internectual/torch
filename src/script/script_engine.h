@@ -443,6 +443,8 @@ public:
     int objectId(ScriptObject* object);
     // Datablocks take ids from their own range (3..2050).
     void assignDatablockId(ScriptObject* object);
+    // The newest datablock id handed out (datablocks are numbered in creation order).
+    int lastDatablockId() const { return nextDatablockObjectId_ - 1; }
     // SimDataBlock::assignId/onAdd: a datablock id, the next modified key,
     // and membership of DataBlockGroup (creation order).
     void registerDataBlock(ScriptObject* object);

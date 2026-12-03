@@ -54,7 +54,7 @@ public:
     // A datablock-typed field: the referenced datablock's id, 0 when unset.
     uint32_t ref(const char* field) const;
     // A datablock name or id (from a list-valued field): its id, 0 when none.
-    uint32_t resolve(const std::string& name) const { return resolver && !name.empty() ? resolver(name) : 0; }
+    uint32_t resolve(const std::string& name) const;
 
     // Checksum of the actual mounted shape resource (0 when unavailable).
     uint32_t resolveShapeChecksum() const {

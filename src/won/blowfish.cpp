@@ -4,7 +4,9 @@
 
 namespace won {
 
-Blowfish::Blowfish(const Bytes& key) {
+Blowfish::Blowfish(const Bytes& key) : Blowfish(key, false) {}
+
+Blowfish::Blowfish(const Bytes& key, bool signExtendKeyBytes) {
     if (key.size() < 4 || key.size() > 56) throw WonError("Invalid WON Blowfish key length");
     for (int i = 0; i < 18; ++i) P[i] = kBlowfishInit[i];
     for (int i = 0; i < 4; ++i)
@@ -13,7 +15,7 @@ Blowfish::Blowfish(const Bytes& key) {
     for (int i = 0; i < 18; ++i) {
         uint32_t w = 0;
         for (int j = 0; j < 4; ++j) {
-            w = (w << 8) | key[k];
+            w = (w << 8) | (signExtendKeyBytes ? (uint32_t)(int32_t)(int8_t)key[k] : (uint32_t)key[k]);
             k = (k + 1) % key.size();
         }
         P[i] ^= w;
@@ -88,6 +90,30 @@ Bytes blowfishCbc(const Bytes& key, const Bytes& data, const Bytes& iv, bool enc
         wr(&out[off + 4], r);
     }
     return out;
+}
+
+std::string t2SecureHttpToken(const Bytes& key, uint32_t counter) {
+    uint8_t block[16] = {(uint8_t)counter, (uint8_t)(counter >> 8), (uint8_t)(counter >> 16), (uint8_t)(counter >> 24),
+                         'T', 'r', 'I', 'b', 'E', 's', '2', 'R', '0', '0', 'L', 'Z'};
+    Blowfish bf(key, true);
+    auto rd = [](const uint8_t* p) {
+        return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    };
+    uint32_t cl = 0xFFFFFFFFu, cr = 0xFFFFFFFFu;
+    std::string hex;
+    static const char digits[] = "0123456789ABCDEF";
+    for (int off = 0; off < 16; off += 8) {
+        uint32_t l = rd(block + off) ^ cl, r = rd(block + off + 4) ^ cr;
+        bf.encryptBlock(l, r);
+        cl = l; cr = r;
+        for (uint32_t word : {l, r})
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t byte = (uint8_t)(word >> (8 * b));
+                hex += digits[byte >> 4];
+                hex += digits[byte & 15];
+            }
+    }
+    return hex;
 }
 
 Bytes rc4Drop2048(const Bytes& key, const Bytes& data) {

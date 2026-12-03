@@ -97,11 +97,27 @@ int Context::enumValue(const char* name, std::initializer_list<const char*> name
     return fallback;
 }
 
+// A datablock field is resolved when the datablock is declared
+// (TypeGameBaseDataPtr and friends): a name declared only later is unknown
+// then, and the field stays empty. Datablock ids follow creation order, so a
+// reference past the newest id at the declaration was such a forward name.
+static uint32_t declaredRef(const ScriptObject* data, uint32_t id) {
+    if (!data || !id || data->id <= 0) return id;
+    int newest = data->id - 1;
+    if (auto it = data->internals.find("__dbRedeclaredAt"); it != data->internals.end())
+        newest = std::max(newest, it->second.toInt());
+    return (int)id > newest && (int)id != data->id ? 0 : id;
+}
+
 uint32_t Context::ref(const char* name) const {
     const VMValue* v = field(data, name);
     if (!v || !resolver) return 0;
     const std::string text = v->toString();
-    return text.empty() ? 0 : resolver(text);
+    return text.empty() ? 0 : declaredRef(data, resolver(text));
+}
+
+uint32_t Context::resolve(const std::string& name) const {
+    return resolver && !name.empty() ? declaredRef(data, resolver(name)) : 0;
 }
 
 void Context::writeRef(uint32_t id) {
