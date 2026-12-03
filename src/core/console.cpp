@@ -17,7 +17,13 @@ struct Console::Impl {
     FILE* logFile = nullptr;
     size_t maxLogLines = 500;
     LogLevel minLevel = LogLevel::Info; // Default: suppress Debug unless -debug flag
+    std::vector<LineListener> listeners;
+    bool inListener = false;
 };
+
+void Console::addLineListener(LineListener listener) {
+    if (listener) impl->listeners.push_back(listener);
+}
 
 Console::Console() : impl(new Impl) {}
 Console::~Console() {
@@ -60,6 +66,11 @@ void Console::printf(LogLevel level, const char* fmt, ...) {
         fprintf(impl->logFile, "%s\n", msg.c_str());
         fflush(impl->logFile);
     }
+    if (level != LogLevel::Debug && !impl->inListener && !impl->listeners.empty()) {
+        impl->inListener = true;
+        for (LineListener listener : impl->listeners) listener(buf);
+        impl->inListener = false;
+    }
 }
 
 void Console::println(const char* str) {
@@ -83,6 +94,11 @@ void Console::setVariable(const char* name, float value) {
     char buf[64];
     snprintf(buf, sizeof(buf), "%g", value);
     setVariable(name, buf);
+}
+
+void Console::removeVariable(const char* name) {
+    auto it = impl->items.find(name ? name : "");
+    if (it != impl->items.end() && it->second.type == ConsoleItem::Variable) impl->items.erase(it);
 }
 
 void Console::addCommand(const char* name, ConsoleCommand cmd, const char* usage) {

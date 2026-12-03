@@ -24,8 +24,12 @@
 #include "script/torquescript.h"
 #include "core/console.h"
 #include "core/timer.h"
+#include "render/dts_loader.h"
 #include <algorithm>
 #include <cctype>
+#include <memory>
+#include <strings.h>
+#include <unordered_map>
 #include <cstdlib>
 
 static NetObject* netObjectFor(const std::string& key);
@@ -318,6 +322,47 @@ static int modifiedKey(const ScriptObject* data) {
     return it == data->internals.end() ? 0 : it->second.toInt();
 }
 
+// The names a datablock's preload resolves against: the shape's sequences
+// (with the matching TSShapeConstructor's DSQs appended in order) and nodes.
+static const DataBlockPack::ShapeNames* serverShapeNames(const std::string& shapeFile) {
+    static std::unordered_map<std::string, std::unique_ptr<DataBlockPack::ShapeNames>> cache;
+    if (shapeFile.empty() || !Engine::instance().filesys) return nullptr;
+    std::string key = shapeFile;
+    for (char& c : key) c = (char)std::tolower((unsigned char)c);
+    auto found = cache.find(key);
+    if (found != cache.end()) return found->second.get();
+    std::unique_ptr<DataBlockPack::ShapeNames> names;
+    const auto bytes = Engine::instance().fs().read(("shapes/" + shapeFile).c_str());
+    if (!bytes.empty()) {
+        DTSLoadResult shape = loadDTS(bytes.data(), bytes.size(), shapeFile.c_str());
+        if (shape.loaded) {
+            names = std::make_unique<DataBlockPack::ShapeNames>();
+            std::vector<DTSShape::Animation> animations = shape.animations;
+            for (auto& [objectName, object] : ScriptEngine::instance().objects) {
+                if (!object || strcasecmp(object->className.c_str(), "TSShapeConstructor") != 0 ||
+                    strcasecmp(Fields::string(object, "baseShape").c_str(), shapeFile.c_str()) != 0) continue;
+                for (int i = 0; i < 127; ++i) {
+                    const std::string entry = Fields::string(object, ("sequence" + std::to_string(i)).c_str());
+                    if (entry.empty()) continue;
+                    const size_t split = entry.find_first_of(" \t");
+                    std::string alias;
+                    if (split != std::string::npos) {
+                        const size_t start = entry.find_first_not_of(" \t", split);
+                        if (start != std::string::npos) alias = entry.substr(start);
+                        while (!alias.empty() && std::isspace((unsigned char)alias.back())) alias.pop_back();
+                    }
+                    const auto dsq = Engine::instance().fs().read(("shapes/" + entry.substr(0, split)).c_str());
+                    if (!dsq.empty()) importDSQ(dsq.data(), dsq.size(), shape.nodes, alias, animations);
+                }
+                break;
+            }
+            for (const auto& animation : animations) names->sequences.push_back(animation.name);
+            for (const auto& node : shape.nodes) names->nodes.push_back(node.name);
+        }
+    }
+    return cache.emplace(key, std::move(names)).first->second.get();
+}
+
 static uint32_t dataBlockIdOf(const std::string& handle) {
     ScriptObject* object = ScriptEngine::instance().findObject(handle.c_str());
     if (!object || !object->internals.count("__datablockKey")) return 0;
@@ -371,7 +416,7 @@ void GameConnection::postDataBlock(const std::string& object, uint32_t index, ui
             const auto path = "shapes/" + asset;
             if (!Engine::instance().fs().readFile(path.c_str(), bytes)) return uint32_t{0};
             return EngineCrc::calculate(bytes.data(), bytes.size());
-        });
+        }, serverShapeNames);
         (*pack)(context);
     };
     event->notify = [this, index, sequence](bool delivered) {
@@ -660,6 +705,10 @@ void GameConnection::writeEvents(TorqueBitWriter& w, std::vector<std::shared_ptr
 
 void GameConnection::checkPacketSend(double now) {
     if (!deliver) return;
+    while (!simulatedQueue.empty() && simulatedQueue.front().first <= Timer::now()) {
+        deliver(simulatedQueue.front().second);
+        simulatedQueue.pop_front();
+    }
     const uint32_t delay = isServer ? curRate.updateDelay : gPacketUpdateDelayToServer;
     if (lastUpdate >= 0.0 && now < lastUpdate + delay / 1000.0) return;
     if (protocol.windowFull()) {
@@ -669,7 +718,7 @@ void GameConnection::checkPacketSend(double now) {
         // ACK-only datagram instead of deadlocking until timeout recovery.
         lastUpdate = now;
         const auto acknowledgement = protocol.buildPacket(V12::PacketType::Ack);
-        deliver(acknowledgement);
+        transmit(acknowledgement);
         return;
     }
     // Keep the send schedule instead of restarting it from `now`: the loop
@@ -694,7 +743,19 @@ void GameConnection::checkPacketSend(double now) {
     inFlight[protocol.lastSent()] = std::move(sent);
     ghostsInFlight[protocol.lastSent()] = std::move(refs);
     sendTimeInFlight[protocol.lastSent()] = Timer::now() * 1000.0;
-    deliver(w.data());
+    transmit(w.data());
+}
+
+void GameConnection::transmit(const std::vector<uint8_t>& packet) {
+    if (!deliver) return;
+    if (simulatedPacketLoss > 0.0f && (float)std::rand() / (float)RAND_MAX < simulatedPacketLoss) return;
+    const double now = Timer::now();
+    if (simulatedDelayMs <= 0 && simulatedQueue.empty()) { deliver(packet); return; }
+    simulatedQueue.emplace_back(now + simulatedDelayMs / 1000.0, packet);
+    while (!simulatedQueue.empty() && simulatedQueue.front().first <= now) {
+        deliver(simulatedQueue.front().second);
+        simulatedQueue.pop_front();
+    }
 }
 
 void GameConnection::receivePacket(const uint8_t* data, size_t size) {
@@ -742,7 +803,7 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
     }
     if (!result.accepted) return;
     if (header.packetType == V12::PacketType::Ping) {
-        if (deliver) deliver(protocol.buildPacket(V12::PacketType::Ack));
+        if (deliver) transmit(protocol.buildPacket(V12::PacketType::Ack));
         return;
     }
     if (!result.dispatchData || header.packetType != V12::PacketType::Data) return;
@@ -985,6 +1046,17 @@ void GameConnection::objectLocalScopeAlways(const std::string& object) {
     objectInScope(object);
     for (auto& ghost : ghosts)
         if (ghost.index >= 0 && ghost.object == object) { ghost.flags |= GhostInfo::ScopeLocalAlways; return; }
+}
+
+void GameConnection::objectLocalClearAlways(const std::string& object) {
+    for (auto& ghost : ghosts)
+        if (ghost.index >= 0 && ghost.object == object) { ghost.flags &= ~GhostInfo::ScopeLocalAlways; return; }
+}
+
+void GameConnection::objectScopeAlways(const std::string& object) {
+    objectInScope(object);
+    for (auto& ghost : ghosts)
+        if (ghost.index >= 0 && ghost.object == object) { ghost.flags |= GhostInfo::ScopeAlways; return; }
 }
 
 // NetConnection::ghostWritePacket scoping: every ghost not scoped always
@@ -1274,6 +1346,41 @@ void registerGameConnectionNatives(TorqueScript& ts) {
             return VMValue("");
         }
         if (object) c->objectLocalScopeAlways(ScriptEngine::instance().objectKey(object));
+        return VMValue("");
+    });
+    // NetObject::clearScopeToClient(client): scopeToClient's hold ends
+    // (NetConnection::objectLocalClearAlways); the next scoping decides.
+    ts.registerNative("NetObject::clearScopeToClient", [](const Args& args) -> VMValue {
+        if (args.size() < 2) return VMValue("");
+        auto* c = EngineObjects::get<GameConnection>(args[1].toString());
+        ScriptObject* object = ScriptEngine::instance().findObject(args[0].toString().c_str());
+        if (!c) {
+            Console::instance().printf(LogLevel::Error,
+                "NetObject::clearScopeToClient: Couldn't find connection %s", args[1].toString().c_str());
+            return VMValue("");
+        }
+        if (object) c->objectLocalClearAlways(ScriptEngine::instance().objectKey(object));
+        return VMValue("");
+    });
+    // NetObject::setScopeAlways: ghosted to every client from now on,
+    // starting with the connections already ghosting.
+    ts.registerNative("NetObject::setScopeAlways", [](const Args& args) -> VMValue {
+        ScriptObject* object = args.empty() ? nullptr : ScriptEngine::instance().findObject(args[0].toString().c_str());
+        auto* net = object ? dynamic_cast<NetObject*>(object->engine.get()) : nullptr;
+        if (!net) return VMValue("");
+        net->scopeAlways = true;
+        const std::string key = ScriptEngine::instance().objectKey(object);
+        for (auto& [name, candidate] : ScriptEngine::instance().objects) {
+            auto* connection = candidate ? dynamic_cast<GameConnection*>(candidate->engine.get()) : nullptr;
+            if (connection && connection->isGhosting()) connection->objectScopeAlways(key);
+        }
+        return VMValue("");
+    });
+    ts.registerNative("NetConnection::setSimulatedNetParams", [](const Args& args) -> VMValue {
+        auto* connection = args.empty() ? nullptr : EngineObjects::get<GameConnection>(args[0].toString());
+        if (!connection) return VMValue("");
+        connection->simulatedPacketLoss = args.size() > 1 ? args[1].toFloat() : 0.0f;
+        connection->simulatedDelayMs = args.size() > 2 ? args[2].toInt() : 0;
         return VMValue("");
     });
     ts.registerNative("NetConnection::getAddress", [](const Args& args) -> VMValue {

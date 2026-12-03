@@ -172,6 +172,9 @@ set(TORCH_ENGINE_SOURCES
     src/script/dso_reader.cpp
     src/script/dso_opmap.cpp
     src/script/script_engine.cpp
+    src/script/console_extras.cpp
+    src/script/remote_debug.cpp
+    src/game/show_tool.cpp
     src/script/render_modifiers.cpp
     src/postfx/postfx_runtime.cpp
     src/script/mem_patch.cpp
@@ -222,6 +225,9 @@ set(TORCH_ENGINE_SOURCES
     src/render/gui_renderer.cpp
     src/render/commander_map.cpp
     src/render/commander_tree.cpp
+    src/render/gui_menu_bar.cpp
+    src/render/object_tree.cpp
+    src/render/gui_inspector.cpp
     src/audio/audio_system.cpp
     src/audio/mp3_decoder.cpp
     src/audio/gsm_codec.cpp

@@ -681,6 +681,30 @@ void AudioSystem::setUnderwater(bool underwater) {
     }
 }
 
+Point3F AudioSystem::listenerPosition() const {
+    if (!initialized) return {};
+    float v[3] = {};
+    alGetListener3f(AL_POSITION, &v[0], &v[1], &v[2]);
+    return {v[0], v[1], v[2]};
+}
+
+Point3F AudioSystem::listenerVelocity() const {
+    if (!initialized) return {};
+    float v[3] = {};
+    alGetListener3f(AL_VELOCITY, &v[0], &v[1], &v[2]);
+    return {v[0], v[1], v[2]};
+}
+
+std::string AudioSystem::driverInfo() const {
+    if (!initialized) return {};
+    auto text = [](ALenum name) {
+        const ALchar* value = alGetString(name);
+        return std::string(value ? value : "");
+    };
+    return text(AL_VENDOR) + "\t" + text(AL_VERSION) + "\t" + text(AL_RENDERER) + "\t" +
+           text(AL_EXTENSIONS) + "\t" + cfg.outputDevice;
+}
+
 void AudioSystem::setListenerGain(float gain) {
     listenerGain_ = std::clamp(std::isfinite(gain) ? gain : 1.0f, 0.0f, 1.0f);
     applyListenerGain();

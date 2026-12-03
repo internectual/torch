@@ -10,6 +10,7 @@
 #include <functional>
 #include <initializer_list>
 #include <string>
+#include <vector>
 
 struct ScriptObject;
 
@@ -22,12 +23,20 @@ constexpr uint32_t ObjectIdLast = 2050;
 // Resolves a datablock name or id to its object id (0 when not a datablock).
 using Resolver = std::function<uint32_t(const std::string&)>;
 using ShapeChecksum = std::function<uint32_t(const std::string&)>;
+// The sequence and node names of a mounted shape, as the engine's preload
+// sees them (TSShapeConstructor sequences appended), for findSequence and
+// findNode. Null when the shape cannot be read.
+struct ShapeNames {
+    std::vector<std::string> sequences, nodes;
+};
+using ShapeNamesLookup = std::function<const ShapeNames*(const std::string&)>;
 
 class Context {
 public:
     Context(const ScriptObject* data, TorqueBitWriter& w, Resolver resolver,
-            ShapeChecksum shapeChecksum = {})
-        : data(data), w(w), resolver(std::move(resolver)), shapeChecksum(std::move(shapeChecksum)) {}
+            ShapeChecksum shapeChecksum = {}, ShapeNamesLookup shapeNames = {})
+        : data(data), w(w), resolver(std::move(resolver)), shapeChecksum(std::move(shapeChecksum)),
+          shapeNames(std::move(shapeNames)) {}
     const ScriptObject* data;
     TorqueBitWriter& w;
 
@@ -52,6 +61,11 @@ public:
         return shapeChecksum ? shapeChecksum(str("shapeFile")) : 0;
     }
 
+    // TSShape::findSequence / findNode on this datablock's shapeFile
+    // (case-insensitive, -1 when absent or the shape is unavailable).
+    int findSequence(const std::string& name) const;
+    int findNode(const std::string& name) const;
+
     // if (writeFlag(id)) writeRangedU32(id, DataBlockObjectIdFirst, DataBlockObjectIdLast)
     void writeRef(uint32_t id);
     // Stream::write(ColorF) sends a ColorI: four bytes r, g, b, a (U32 LE).
@@ -62,6 +76,7 @@ public:
 private:
     Resolver resolver;
     ShapeChecksum shapeChecksum;
+    ShapeNamesLookup shapeNames;
 };
 
 using PackFn = std::function<void(Context&)>;

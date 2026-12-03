@@ -386,6 +386,24 @@ void ProtocolState::reset(uint32_t newConnectSequence) {
     connectionEstablished = false;
 }
 
+void (*gDNetLog)(const char* line) = nullptr;
+
+static const char* dnetPacketTypeName(PacketType type) {
+    switch (type) {
+        case PacketType::Data: return "DataPacket";
+        case PacketType::Ping: return "PingPacket";
+        case PacketType::Ack: return "AckPacket";
+        default: return "InvalidPacket";
+    }
+}
+
+template <class... T> static void dnetLog(const char* format, T... values) {
+    if (!gDNetLog) return;
+    char line[128];
+    std::snprintf(line, sizeof(line), format, values...);
+    gDNetLog(line);
+}
+
 void ProtocolState::writePacketHeader(V12BitWriter& writer, PacketType packetType) {
     if (packetType == PacketType::Data)
         noteSentDataPacket();
@@ -409,11 +427,14 @@ void ProtocolState::writePacketHeader(V12BitWriter& writer, PacketType packetTyp
     header.ackMask = mask;
 
     writeDnetHeader(writer, header);
+    dnetLog("build hdr %d %d", (int)lastSentSequence, (int)packetType);
 }
 
 std::vector<uint8_t> ProtocolState::buildPacket(PacketType packetType) {
     V12BitWriter writer;
     writePacketHeader(writer, packetType);
+    if (packetType == PacketType::Ping) dnetLog("send ping %d", (int)lastSentSequence);
+    else if (packetType == PacketType::Ack) dnetLog("send ack %d", (int)lastSentSequence);
     return writer.data();
 }
 
@@ -648,6 +669,10 @@ ProtocolResult ProtocolState::processReceived(const DnetHeader& header) {
     if (ack < highestAcked) ack += MaxPacketSequence;
     if (ack > lastSentSequence) return {};
 
+    if (gDNetLog && sequenceDelta > 0) {
+        for (uint32_t missed = lastSeqReceived + 1; missed < sequence; ++missed) dnetLog("Not recv %d", (int)missed);
+        dnetLog("Recv %d %s", (int)sequence, dnetPacketTypeName(header.packetType));
+    }
     if (sequenceDelta > 0) {
         receiveMask = sequenceDelta >= 32 ? 0 : receiveMask << sequenceDelta;
         if (header.packetType == PacketType::Data && sequenceDelta <= 32)
@@ -663,6 +688,7 @@ ProtocolResult ProtocolState::processReceived(const DnetHeader& header) {
         const bool acknowledged = distance == 0 ||
             (distance <= 32 && (header.ackMask & (1u << (distance - 1))) != 0);
         result.acknowledgements.push_back({sent, acknowledged});
+        dnetLog("Ack %d %d", (int)sent, acknowledged ? 1 : 0);
         if (acknowledged)
             connectionEstablished = true;
     }

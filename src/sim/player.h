@@ -1,4 +1,7 @@
 #pragma once
+#include <map>
+#include <string>
+#include <vector>
 // Player (game/player.cc), server side: Player::processTick through the
 // PlayerPrediction port, the ghost update and the control object's packet
 // data in the layout the Tribes 2 client reads.
@@ -48,6 +51,15 @@ public:
     void onRemove() override;
     std::string controlObject;
     bool pilot = false;
+    // Player::mInMissionArea starts true, so the first tick outside the area
+    // calls onLeaveMissionArea (Player::checkMissionArea, server only).
+    bool inMissionArea = true;
+    void checkMissionArea();
+    // Seconds left in a script action's sequence (-1 none), and its end.
+    float actionTimeLeft = -1.0f;
+    void updateActionThread();
+    float actionDuration(int index);
+    static std::map<std::string, std::vector<float>>& actionDurationCache();
 
     bool canJump() const;
     bool haveContact() const { return !state.contactTimer; }
@@ -88,3 +100,6 @@ struct ServerCollision {
 ServerCollision& serverCollision();
 
 void registerPlayerNatives(class TorqueScript& ts);
+// SceneObject::setTransform (position and axis-angle, radians) on an engine
+// scene object.
+void applySceneTransform(class SceneObject* object, const std::string& transform);

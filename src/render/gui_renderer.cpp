@@ -1,9 +1,12 @@
+#include "game/show_tool.h"
 #include "core/hook_options.h"
 #include "sim/static_shapes.h"
 #include "sim/target_name.h"
 #include "sim/client_targets.h"
 #include <strings.h>
 #include "render/gui_renderer.h"
+#include "render/gui_menu_bar.h"
+#include "render/object_tree.h"
 #include "render/commander_map.h"
 #include "game/observer_parity.h"
 #include "game/live_move.h"
@@ -173,7 +176,8 @@ static std::vector<std::string> guiChildren(ScriptObject* parent) {
         if (!child) return;
         const auto& cls = child->className;
         if (cls.find("Gui") != 0 && cls.find("Shell") != 0 && cls.find("Hud") != 0 &&
-            cls != "GameTSCtrl" && cls != "VirtualScrollCtrl" && cls != "VirtualScrollContentCtrl")
+            cls != "GameTSCtrl" && cls != "VirtualScrollCtrl" && cls != "VirtualScrollContentCtrl" &&
+            !EngineClasses::isA(cls, "GuiControl"))
             return;
         // By id: two controls can share a name (a dialog the script rebuilt), and the id says which.
         names.push_back(std::to_string(engine.objectId(child)));
@@ -253,6 +257,8 @@ static std::unordered_map<std::string, DTSShape> s_playerViewWeapons;
 // Open popup dropdowns collected during the dialog pass; drawn last so they
 // render on top of sibling/overlay controls (T2 popups are topmost layers).
 static std::vector<GuiControl*> s_openPopups;
+// GuiShared::deferOverlay: drawn after every control.
+static std::vector<std::function<void()>> s_deferredOverlays;
 static void drawLaunchPopupList(Renderer& r, GuiControl* ctl, float x, float y);
 static void drawPopupDropdownList(Renderer& r, GuiControl* ctl, float x, float y);
 
@@ -754,7 +760,8 @@ void GuiRenderer::init() {
     for (const auto& [objKey, obj] : orderedObjects) {
         const std::string name = obj->name.empty() ? objKey : obj->name;
         if (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 || obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
-            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl") {
+            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl" ||
+            EngineClasses::isA(obj->className, "GuiControl")) {
             GuiControl*& slot = createdControls()[ScriptEngine::instance().objectKey(obj)];
             GuiControl* ctl = slot;
             if (ctl) {
@@ -803,7 +810,8 @@ void GuiRenderer::init() {
     for (const auto& [objKey, obj] : orderedObjects) {
         const std::string name = obj->name.empty() ? objKey : obj->name;
         if (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 || obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
-            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl") {
+            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl" ||
+            EngineClasses::isA(obj->className, "GuiControl")) {
             auto ctl = controlMap.find(name);
             if (ctl == controlMap.end()) continue;
             auto pit = obj->internals.find("parent");
@@ -837,7 +845,8 @@ void GuiRenderer::refresh() {
     for (const auto& [objKey, obj] : orderedObjects) {
         const std::string name = obj->name.empty() ? objKey : obj->name;
             if (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 || obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
-            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl") {
+            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl" ||
+            EngineClasses::isA(obj->className, "GuiControl")) {
             if (createdControls().count(ScriptEngine::instance().objectKey(obj))) continue;
             GuiControl*& slot = createdControls()[ScriptEngine::instance().objectKey(obj)];
             GuiControl* ctl = slot;
@@ -863,7 +872,8 @@ void GuiRenderer::refresh() {
     for (const auto& [objKey, obj] : orderedObjects) {
         const std::string name = obj->name.empty() ? objKey : obj->name;
         if (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 || obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
-            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl") {
+            obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl" ||
+            EngineClasses::isA(obj->className, "GuiControl")) {
             GuiControl* ctl = findControl(name);
             if (!ctl || ctl->parent) continue;
             auto pit = obj->internals.find("parent");
@@ -971,6 +981,14 @@ void GuiRenderer::render() {
             else drawLaunchPopupList(r, pc, px, py);
         }
         s_openPopups.clear();
+    }
+
+    if (!s_deferredOverlays.empty()) {
+        r.flushSpriteBatch();
+        auto overlays = std::move(s_deferredOverlays);
+        s_deferredOverlays.clear();
+        for (auto& draw : overlays) draw();
+        r.flushSpriteBatch();
     }
 
     // GuiCanvas::renderFrame: the mouse cursor last, the GuiCursor's bitmap
@@ -1757,6 +1775,7 @@ void GuiShared::updateAvi(GuiControl& control) {
 }
 
 void GuiShared::mouseLock(GuiControl* ctl) { s_mouseCaptured = ctl; }
+void GuiShared::deferOverlay(std::function<void()> draw) { s_deferredOverlays.push_back(std::move(draw)); }
 void GuiShared::mouseUnlock(GuiControl* ctl) {
     if (s_mouseCaptured == ctl) s_mouseCaptured = nullptr;
 }
@@ -2732,7 +2751,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
 
     // GameTSCtrl / PlayGui: transparent 3D viewport, render children only
     if (cn == "GameTSCtrl" ||
-        (cn != "GuiPlayerView" && EngineClasses::isA(cn, "GuiTSCtrl"))) {
+        (cn != "GuiPlayerView" && cn != "ShowTSCtrl" && EngineClasses::isA(cn, "GuiTSCtrl"))) {
         if (r.hasSceneCamera&&!ctl->editPrimitives.empty()) {
             auto drawWorldLine=[&](const Point3F& a,const Point3F& b,float width,const ColorF& color) {
                 struct ClipPoint { float x,y,z,w; };
@@ -3573,9 +3592,31 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         // center / right cap; states as columns). Caps natural size, center
         // stretched — same recipe as the original ShellTextEditCtrl.
         Texture* fieldTex2 = nullptr;
-        const std::vector<T2Cell>* farr = t2SkinArray(r, "shll_entryfield.png", fieldTex2);
+        // GuiTextEditCtrl::onRender with an opaque, bitmapless profile (the
+        // editor's GuiInspectorTextEditProfile): the fill colour and, with a
+        // border, the border colour; the shell's entry field skin otherwise.
+        bool plainField = false;
+        if (prof && bmp.empty()) {
+            auto oi = prof->fields.find("opaque");
+            const std::string opaque = oi == prof->fields.end() ? std::string() : oi->second.toString();
+            plainField = opaque == "1" || strcasecmp(opaque.c_str(), "true") == 0;
+        }
+        const std::vector<T2Cell>* farr = plainField ? nullptr : t2SkinArray(r, "shll_entryfield.png", fieldTex2);
         float textOffX = 3.0f; // text inset from control left
-        if (farr && farr->size() >= 6) {
+        if (plainField) {
+            r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, fc);
+            auto bi = prof->fields.find("border");
+            const std::string border = bi == prof->fields.end() ? std::string() : bi->second.toString();
+            if (!border.empty() && border != "0" && strcasecmp(border.c_str(), "false") != 0) {
+                ColorF bc{0, 0, 0, 1};
+                auto bci = prof->fields.find("borderColor");
+                if (bci != prof->fields.end()) parseColor(bci->second.toString(), bc);
+                r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + 1, 0}, bc);
+                r.drawRectFill({x, y + ctl->extentY - 1, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, bc);
+                r.drawRectFill({x, y, 0}, {x + 1, y + ctl->extentY, 0}, bc);
+                r.drawRectFill({x + ctl->extentX - 1, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, bc);
+            }
+        } else if (farr && farr->size() >= 6) {
             // shll_entryfield is 36px wide: TWO state columns (normal / focused)
             // x THREE piece bands (top = left cap, middle = center, bottom =
             // right cap). Cells are band-major: [L0 L1 C0 C1 R0 R1].
@@ -3621,6 +3662,19 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             float textH = ef->charHeight * ef->defaultScale;
             float textY = y + ((float)ctl->extentY - textH) * 0.5f;
             ef->render(display.c_str(), x + textOffX, textY, tc, 1.0f);
+            // The selected block, in the profile's fontColorHL over its
+            // fillColorHL as GuiTextEditCtrl::drawText does.
+            if (ctl == gr->getFocused() && ctl->blockEnd > ctl->blockStart &&
+                ctl->blockEnd <= (int)display.size()) {
+                ColorF highlight{0.2f, 0.4f, 0.9f, 0.6f};
+                if (prof) {
+                    auto fh = prof->fields.find("fillColorHL");
+                    if (fh != prof->fields.end()) parseColor(fh->second.toString(), highlight);
+                }
+                const float x0 = ef->measure(display.substr(0, (size_t)ctl->blockStart).c_str(), 1.0f).x;
+                const float x1 = ef->measure(display.substr(0, (size_t)ctl->blockEnd).c_str(), 1.0f).x;
+                r.drawRectFill({x + textOffX + x0, textY, 0}, {x + textOffX + x1, textY + textH, 0}, highlight);
+            }
             // Cursor when focused
             if (ctl == gr->getFocused()) {
                 float preW = ef->measure(display.substr(0, ctl->cursorPos).c_str(), 1.0f).x;
@@ -3803,6 +3857,10 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 }
             }
         }
+    } else if (cn == "GuiTreeView" && ObjectTree::isObjectTree(*ctl)) {
+        r.flushSpriteBatch();
+        ObjectTree::render(*ctl, x, y);
+        r.flushSpriteBatch();
     } else if (cn == "GuiTreeView" || cn == "GuiTreeViewCtrl") {
         r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.08f, 0.09f, 0.12f, 1.0f});
         const float rowHeight = font ? font->charHeight + 3.0f : 16.0f;
@@ -6459,6 +6517,42 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 hf->render(displayText.c_str(), tx, ty, tc, 1.0f);
             }
         }
+    } else if (cn == "ShowTSCtrl") {
+        // ShowTSCtrl::onRender: black, then the show shapes from the show camera.
+        r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.0f, 0.0f, 0.0f, 1.0f});
+        float sx = x, sy = y, sw = ctl->extentX, sh = ctl->extentY;
+        if (clip) {
+            if (sx < clip->x) { sw -= (clip->x - sx); sx = clip->x; }
+            if (sy < clip->y) { sh -= (clip->y - sy); sy = clip->y; }
+            if (sx + sw > clip->x + clip->w) sw = clip->x + clip->w - sx;
+            if (sy + sh > clip->y + clip->h) sh = clip->y + clip->h - sy;
+        }
+        if (sw > 0 && sh > 0 && ShowTool::hasShapes()) {
+            r.flushSpriteBatch();
+            auto savedProj = r.projectionMatrix();
+            auto savedView = r.view;
+            const GuiScissorState savedScissor;
+            GLint oldVP[4]; glGetIntegerv(GL_VIEWPORT, oldVP);
+            int px, py, pw, ph;
+            guiLogicalToScissor(s_renderViewport, s_renderDrawableHeight, sx, sy, sw, sh, px, py, pw, ph);
+            glViewport(px, py, pw, ph);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(px, py, pw, ph);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            GLboolean cullWasOn = glIsEnabled(GL_CULL_FACE);
+            glDisable(GL_CULL_FACE);
+            ShowTool::render(r, sw / std::max(1.0f, sh));
+            if (cullWasOn) glEnable(GL_CULL_FACE);
+            glViewport(oldVP[0], oldVP[1], oldVP[2], oldVP[3]);
+            savedScissor.restore();
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            r.setProjection(savedProj);
+            r.setView(savedView);
+            glEnable(GL_BLEND);
+        }
     } else if (cn == "GuiPlayerView") {
         // Retail leaves the shell background showing through, slightly darkened
         r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, {0.0f, 0.0f, 0.0f, 0.2f});
@@ -6604,8 +6698,12 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 // GL_CULL_FACE from earlier code discard the model's faces.
                 GLboolean modelCullWasOn = glIsEnabled(GL_CULL_FACE);
                 glDisable(GL_CULL_FACE);
-                if (ctl->modelSequence >= 0 && ctl->modelSequence < (int)shape.animations.size())
-                    shape.renderAnimation(shape.animations[ctl->modelSequence].name.c_str(), ctl->modelAnimTime);
+                if (ctl->modelSequence >= 0 && ctl->modelSequence < (int)shape.animations.size()) {
+                    const auto& sequence = shape.animations[(size_t)ctl->modelSequence];
+                    if (!ctl->modelLoop && sequence.duration > 0.0f && ctl->modelAnimTime >= sequence.duration)
+                        ctl->modelAnimTime = sequence.duration * 0.9999f;
+                    shape.renderAnimation(sequence.name.c_str(), ctl->modelAnimTime);
+                }
                 else
                     shape.render(0);
                 std::string weaponName = "weapon_disc.dts";
@@ -6781,9 +6879,10 @@ static void playProfileSound(const GuiControl* ctl, const char* field) {
 
 void GuiRenderer::update(float dt) {
     updateFades(dt);
+    ShowTool::advance(dt);
     std::function<void(GuiControl*)> advanceModelAnimations = [&](GuiControl* control) {
         if (!control) return;
-        if (control->modelSequence >= 0) control->modelAnimTime += dt;
+        if (control->modelSequence >= 0 && control->modelAnimate) control->modelAnimTime += dt;
         for (auto* child : control->children) advanceModelAnimations(child);
     };
     for (auto* dialog : dialogStack) advanceModelAnimations(dialog);
@@ -7500,6 +7599,8 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
         }
         return true;
     }
+    if (hit->className == "GuiTreeView" && ObjectTree::isObjectTree(*hit))
+        return ObjectTree::mouseDown(*hit, (float)x, (float)y);
     if (hit->className == "GuiTreeView") {
         float ay = hit->posY;
         for (auto* p = hit->parent; p && p != canvas; p = p->parent) ay += p->posY;
@@ -7763,6 +7864,8 @@ bool GuiRenderer::handleInput(int x, int y, bool pressed) {
 bool GuiRenderer::handleSecondaryInput(int x, int y) {
     GuiControl* hit = hitTestTop(x, y);
     if (!hit) return false;
+    if (hit->className == "GuiTreeView" && ObjectTree::isObjectTree(*hit))
+        return ObjectTree::rightMouseDown(*hit, (float)x, (float)y);
     if (hit->className == "GuiPlayerView") {
         hit->modelZooming = true;
         hit->lastDragY = y;
@@ -8177,8 +8280,50 @@ void GuiRenderer::handleKeyboard() {
               std::begin(prevJoystickAxes));
     prevJoystickHat = input.joystickHat;
 
+    // GuiCanvas: an open menu's item list takes Escape; otherwise a key the
+    // first responder (a focused text edit) does not take may be a menu
+    // bar's accelerator.
+    {
+        const bool ctrl = input.keysDown[SCANCODE_LCTRL] || input.keysDown[SCANCODE_RCTRL];
+        const bool shift = input.keysDown[SCANCODE_LSHIFT] || input.keysDown[SCANCODE_RSHIFT];
+        const bool alt = input.keysDown[SCANCODE_LALT] || input.keysDown[SCANCODE_RALT];
+        for (size_t i = 0; i < input.keyPressQueue.size();) {
+            const int sc = input.keyPressQueue[i];
+            bool used = false;
+            if (sc == SCANCODE_ESCAPE && GuiMenuBars::menuOpen()) {
+                GuiMenuBars::closeMenus();
+                used = true;
+            } else {
+                const char* key = scancodeToKeyName(sc);
+                // GuiTextEditCtrl::onKeyDown keeps what it edits with.
+                static const char* editKeys[] = {"backspace", "delete", "left", "right", "up", "down", "home",
+                                                 "end", "return", "enter", "tab", "space", "escape"};
+                bool editKey = key[0] && !key[1];
+                for (const char* k : editKeys) editKey = editKey || strcasecmp(key, k) == 0;
+                const bool textTakes = focusedCtrl && focusedCtrl->visible && !ctrl && !alt && editKey;
+                used = key[0] && !textTakes && GuiMenuBars::acceleratorKey(key, ctrl, shift, alt);
+            }
+            if (!used) { ++i; continue; }
+            input.consumedSc[sc] = true;
+            input.keyPressQueue.erase(input.keyPressQueue.begin() + (long)i);
+        }
+    }
+
     // Stock shell dialogs use Tab to move through edit fields. Traverse only
     // controls owned by the active dialog, never controls hidden behind it.
+    // GuiTextEditCtrl tabComplete: Tab asks the control to complete
+    // (onTabComplete, "1" with Shift) instead of moving the focus.
+    if (input.keysDown[SCANCODE_TAB] && !prevTab && focusedCtrl &&
+        GuiShared::field(*focusedCtrl, "tabComplete") != "" &&
+        GuiShared::field(*focusedCtrl, "tabComplete") != "0" &&
+        strcasecmp(GuiShared::field(*focusedCtrl, "tabComplete").c_str(), "false") != 0) {
+        const bool shift = input.keysDown[SCANCODE_LSHIFT] || input.keysDown[SCANCODE_RSHIFT];
+        if (auto* ts = Engine::instance().script().ts())
+            ts->callObjectMethod(focusedCtrl->name, "onTabComplete", {VMValue(shift ? "1" : "0")});
+        input.consumedSc[SCANCODE_TAB] = true;
+        input.keyPressQueue.clear();
+        prevTab = true;
+    }
     if (input.keysDown[SCANCODE_TAB] && !prevTab) {
         std::vector<GuiControl*> focusables;
         std::function<void(GuiControl*)> collect = [&](GuiControl* c) {
@@ -8221,35 +8366,99 @@ void GuiRenderer::handleKeyboard() {
     if (focusedCtrl) {
         const std::string& ti = input.textInput;
         bool textChanged = false;
+        GuiControl* edit = focusedCtrl;
+        const bool shift = input.keysDown[SCANCODE_LSHIFT] || input.keysDown[SCANCODE_RSHIFT];
+        auto clampCursor = [edit]() {
+            edit->cursorPos = std::clamp(edit->cursorPos, 0, (int)edit->text.size());
+            edit->blockStart = std::clamp(edit->blockStart, 0, (int)edit->text.size());
+            edit->blockEnd = std::clamp(edit->blockEnd, edit->blockStart, (int)edit->text.size());
+        };
+        clampCursor();
+        // Typing or deleting over a selected block replaces it.
+        auto eraseBlock = [edit]() -> bool {
+            if (edit->blockEnd <= edit->blockStart) return false;
+            edit->text.erase((size_t)edit->blockStart, (size_t)(edit->blockEnd - edit->blockStart));
+            edit->cursorPos = edit->blockStart;
+            edit->blockStart = edit->blockEnd = 0;
+            return true;
+        };
+        // GuiTextCtrl maxLength (255 by default); a full field plays the
+        // control's deniedSound (InputDeniedSound unless set).
+        int maxLength = std::atoi(GuiShared::field(*edit, "maxLength", "255").c_str());
+        if (maxLength <= 0 || maxLength > 255) maxLength = 255;
+        auto denied = [edit]() {
+            std::string sound = GuiShared::field(*edit, "deniedSound");
+            if (sound.empty()) sound = "InputDeniedSound";
+            if (ScriptEngine::instance().findObject(sound.c_str()))
+                Console::instance().execute(("alxPlay(" + sound + ",0,0,0);").c_str());
+        };
         if (!ti.empty()) {
             for (char c : ti) {
-                if (c >= 0x20 && c <= 0x7e && focusedCtrl->text.size() < 200) {
-                    focusedCtrl->text.insert(focusedCtrl->cursorPos, 1, c);
-                    focusedCtrl->cursorPos++;
-                    textChanged = true;
-                }
+                if (c < 0x20 || c > 0x7e) continue;
+                if (eraseBlock()) textChanged = true;
+                if ((int)edit->text.size() >= maxLength) { denied(); break; }
+                edit->text.insert((size_t)edit->cursorPos, 1, c);
+                edit->cursorPos++;
+                textChanged = true;
             }
         }
 
         if (input.keysDown[SCANCODE_BACKSPACE] && (!prevBS || repeated(SCANCODE_BACKSPACE))) {
-            if (focusedCtrl->cursorPos > 0 && !focusedCtrl->text.empty()) {
-                focusedCtrl->text.erase(focusedCtrl->cursorPos - 1, 1);
-                focusedCtrl->cursorPos--;
+            if (eraseBlock()) textChanged = true;
+            else if (edit->cursorPos > 0 && !edit->text.empty()) {
+                edit->text.erase((size_t)edit->cursorPos - 1, 1);
+                edit->cursorPos--;
                 textChanged = true;
             }
         }
-        if (input.keysDown[SCANCODE_LEFT] && (!prevLeft || repeated(SCANCODE_LEFT)) && focusedCtrl->cursorPos > 0)
-            --focusedCtrl->cursorPos;
-        if (input.keysDown[SCANCODE_RIGHT] && (!prevRight || repeated(SCANCODE_RIGHT)) &&
-            focusedCtrl->cursorPos < (int)focusedCtrl->text.size())
-            ++focusedCtrl->cursorPos;
-        if (input.keysDown[SCANCODE_HOME] && (!prevHome || repeated(SCANCODE_HOME))) focusedCtrl->cursorPos = 0;
-        if (input.keysDown[SCANCODE_END] && (!prevEnd || repeated(SCANCODE_END)))
-            focusedCtrl->cursorPos = (int)focusedCtrl->text.size();
-        if (input.keysDown[SCANCODE_DELETE] && (!prevDelete || repeated(SCANCODE_DELETE)) &&
-            focusedCtrl->cursorPos < (int)focusedCtrl->text.size()) {
-            focusedCtrl->text.erase(focusedCtrl->cursorPos, 1);
-            textChanged = true;
+        if (input.keysDown[SCANCODE_LEFT] && (!prevLeft || repeated(SCANCODE_LEFT))) {
+            edit->blockStart = edit->blockEnd = 0;
+            if (edit->cursorPos > 0) --edit->cursorPos;
+        }
+        if (input.keysDown[SCANCODE_RIGHT] && (!prevRight || repeated(SCANCODE_RIGHT))) {
+            edit->blockStart = edit->blockEnd = 0;
+            if (edit->cursorPos < (int)edit->text.size()) ++edit->cursorPos;
+        }
+        // Shift+Home / Shift+End select to the start or end, as retail does.
+        if (input.keysDown[SCANCODE_HOME] && (!prevHome || repeated(SCANCODE_HOME))) {
+            if (shift) { edit->blockStart = 0; edit->blockEnd = edit->cursorPos; }
+            else edit->blockStart = edit->blockEnd = 0;
+            edit->cursorPos = 0;
+        }
+        if (input.keysDown[SCANCODE_END] && (!prevEnd || repeated(SCANCODE_END))) {
+            if (shift) { edit->blockStart = edit->cursorPos; edit->blockEnd = (int)edit->text.size(); }
+            else edit->blockStart = edit->blockEnd = 0;
+            edit->cursorPos = (int)edit->text.size();
+        }
+        if (input.keysDown[SCANCODE_DELETE] && (!prevDelete || repeated(SCANCODE_DELETE))) {
+            if (eraseBlock()) textChanged = true;
+            else if (edit->cursorPos < (int)edit->text.size()) {
+                edit->text.erase((size_t)edit->cursorPos, 1);
+                textChanged = true;
+            }
+        }
+        // historySize: up/down walk the entries Enter (or losing focus) saved.
+        const int historySize = std::max(0, std::atoi(GuiShared::field(*edit, "historySize", "0").c_str()));
+        if (textChanged) edit->historyDirty = true;
+        if (historySize > 0) {
+            const bool up = input.keysDown[SCANCODE_UP] && (!prevListUp || repeated(SCANCODE_UP));
+            const bool down = input.keysDown[SCANCODE_DOWN] && (!prevListDown || repeated(SCANCODE_DOWN));
+            if (up || down) {
+                if (edit->historyDirty) { GuiRenderer::updateTextHistory(*edit, false); edit->historyDirty = false; }
+                const int last = (int)edit->history.size() - 1;
+                if (up) {
+                    --edit->historyIndex;
+                    if (edit->historyIndex >= 0 && edit->historyIndex <= last) edit->text = edit->history[(size_t)edit->historyIndex];
+                    else if (edit->historyIndex < 0) edit->historyIndex = 0;
+                } else {
+                    ++edit->historyIndex;
+                    if (edit->historyIndex > last) { edit->historyIndex = last + 1; edit->text.clear(); }
+                    else edit->text = edit->history[(size_t)edit->historyIndex];
+                }
+                edit->cursorPos = (int)edit->text.size();
+                edit->blockStart = edit->blockEnd = 0;
+                input.consumedSc[up ? SCANCODE_UP : SCANCODE_DOWN] = true;
+            }
         }
 
         // Fire command on text change (T2 convention: command fires on every edit)
@@ -8269,6 +8478,8 @@ void GuiRenderer::handleKeyboard() {
         }
 
         if (input.keysDown[SCANCODE_RETURN] && !prevEnter) {
+            GuiRenderer::updateTextHistory(*focusedCtrl, true);
+            focusedCtrl->historyDirty = false;
             if (!focusedCtrl->altCommand.empty()) {
                 Console::instance().execute(focusedCtrl->altCommand.c_str());
             } else if (!focusedCtrl->command.empty()) {
@@ -8281,7 +8492,10 @@ void GuiRenderer::handleKeyboard() {
         }
 
         if (input.keysDown[SCANCODE_ESCAPE] && !prevEsc) {
-            makeFirstResponder(focusedCtrl->name, false);
+            // escapeCommand runs instead of the default (dropping focus).
+            const std::string escape = GuiShared::field(*focusedCtrl, "escapeCommand");
+            if (!escape.empty()) Console::instance().execute(escape.c_str());
+            else makeFirstResponder(focusedCtrl->name, false);
         }
     } else {
         if (selectedList && selectedList->visible &&
@@ -8414,7 +8628,8 @@ void GuiRenderer::pushDialog(const std::string& name, int layer) {
     if (!ctl) {
         // Try creating the GuiControl from the ScriptObject on-the-fly
         ScriptObject* so = ScriptEngine::instance().findObject(name.c_str());
-        if (so && (so->className.find("Gui") == 0 || so->className.find("Shell") == 0 || so->className.find("Hud") == 0 || so->className == "GameTSCtrl")) {
+        if (so && (so->className.find("Gui") == 0 || so->className.find("Shell") == 0 || so->className.find("Hud") == 0 || so->className == "GameTSCtrl" ||
+                   EngineClasses::isA(so->className, "GuiControl"))) {
             ctl = soToGui(name, nullptr);
         }
     }
@@ -8621,6 +8836,31 @@ void GuiRenderer::restoreSettingsCloseButton() {
     settingsCloseButtonWasVisible_ = false;
 }
 
+// GuiTextEditCtrl::updateHistory: a new entry unless it repeats the last;
+// the oldest drops off at historySize.
+void GuiRenderer::updateTextHistory(GuiControl& edit, bool moveIndex) {
+    const int size = std::max(0, std::atoi(GuiShared::field(edit, "historySize", "0").c_str()));
+    if (!size) return;
+    if (edit.history.empty() || edit.history.back() != edit.text) {
+        if ((int)edit.history.size() == size) {
+            edit.history.erase(edit.history.begin());
+            if (edit.historyIndex > 0) --edit.historyIndex;
+        }
+        edit.history.push_back(edit.text.substr(0, 255));
+    }
+    if (moveIndex) edit.historyIndex = (int)edit.history.size();
+}
+
+// GuiTextEditCtrl::onLoseFirstResponder: save the history, then run the
+// control's validate command.
+void GuiRenderer::loseTextFocus(GuiControl& edit) {
+    if (edit.className != "GuiTextEditCtrl") return;
+    updateTextHistory(edit, true);
+    edit.blockStart = edit.blockEnd = 0;
+    const std::string validate = GuiShared::field(edit, "validate");
+    if (!validate.empty()) Console::instance().execute(validate.c_str());
+}
+
 bool GuiRenderer::makeFirstResponder(const std::string& name, bool focus) {
     GuiControl* ctl = findControl(name);
     if (!ctl) return false;
@@ -8631,6 +8871,7 @@ bool GuiRenderer::makeFirstResponder(const std::string& name, bool focus) {
     }
     if (!focus) {
         if (focusedCtrl == ctl) {
+            loseTextFocus(*ctl);
             if (auto* ts = Engine::instance().script().ts()) {
                 const std::string callback = ctl->name + "::onLoseFirstResponder";
                 if (ts->hasFunction(callback)) ts->callFunction(callback, {VMValue(ctl->name)});
@@ -8641,6 +8882,7 @@ bool GuiRenderer::makeFirstResponder(const std::string& name, bool focus) {
         return true;
     }
     if (focusedCtrl && focusedCtrl != ctl) {
+        loseTextFocus(*focusedCtrl);
         if (auto* ts = Engine::instance().script().ts()) {
             const std::string callback = focusedCtrl->name + "::onLoseFirstResponder";
             if (ts->hasFunction(callback)) ts->callFunction(callback, {VMValue(focusedCtrl->name)});

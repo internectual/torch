@@ -237,6 +237,10 @@ struct DTSShape {
         std::vector<ObjectKeyframe> objectKeyframes; // vis/frame animation
         std::vector<int32_t> iflMatters; // IFL materials this sequence drives
         float toolBegin = 0.0f;
+        // Ground frames (TSShape groundTranslations / groundRotations): the
+        // root's motion over the sequence, in shape space.
+        std::vector<Point3F> groundTranslations;
+        std::vector<QuatF> groundRotations;
         // TSShape::Trigger: state bits (low 5 = trigger number mask, 31 =
         // on, 30 = reverse on backward play) at a sequence position.
         struct Trigger { uint32_t state = 0; float position = 0.0f; };
@@ -512,6 +516,11 @@ struct Sky {
     Texture emap;
     bool loaded = false;
     bool useSkyTextures = true;
+    // Client prefs (Graphics tab): $pref::SkyOn draws the solid colour
+    // instead of the sky textures and hides the clouds; $pref::CloudsOn and
+    // $pref::NumCloudLayers limit the cloud layers drawn.
+    bool prefSkyOn = true, prefCloudsOn = true;
+    int prefCloudLayers = 3;
     ColorF solidColor{0, 0, 0, 1};
     ColorF fogColor{0.5f, 0.5f, 0.5f, 1};
     float visibleDistance = 250.0f;
@@ -681,6 +690,7 @@ public:
     bool isInitialized() const { return initialized; }
 
     RenderConfig& config() { return cfg; }
+    static constexpr int maxDynamicLights() { return MAX_DYNAMIC_LIGHTS; }
     void onResize(int32_t w, int32_t h);
     bool screenshot(const char* path);
     // Console screenshots are taken just before the next buffer swap, when

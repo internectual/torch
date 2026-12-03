@@ -7,9 +7,9 @@
 // missionMarker.cc, stationFX*.cc) in the retail (build 25034) layout that
 // Torch's reader (src/net/v12_datablocks.cpp) consumes.
 //
-// The shape checksum is resolved from the mounted resource. Other values
-// derived in preload (sequence and node indices, hasFlash) are not yet computed
-// by this writer and use the engine's "not found" values.
+// The shape checksum, and the image state sequence and node indices preload
+// derives, are resolved from the mounted resource; without it (unit tests)
+// they take the engine's "not found" values.
 #include "sim/datablock_pack.h"
 #include "sim/shape_base.h"
 
@@ -538,9 +538,17 @@ void shapeImage(Context& c) {
     writeF32(c, "mass", 0.0f);
     writeFlagField(c, "usesEnergy", false);
     writeF32(c, "minEnergy", 2.0f);
-    // hasFlash: set in preload when a state sequence has a "_vis" twin in
-    // the shape. Not derivable from fields.
-    w.writeFlag(false);
+    // hasFlash: set in preload when a random-flash state sequence has a
+    // "_vis" twin in the shape.
+    {
+        bool hasFlash = false;
+        for (int i = 0; i < 31 && !hasFlash; ++i) {
+            const std::string seq = c.str(at("stateSequence", i).c_str());
+            hasFlash = !seq.empty() && c.boolean(at("stateSequenceRandomFlash", i).c_str(), false) &&
+                       c.findSequence(seq.substr(0, 100) + "_vis") != -1;
+        }
+        w.writeFlag(hasFlash);
+    }
     writeRefField(c, "projectile");
     writeRefField(c, "muzzleFlash");
     if (w.writeFlag(c.boolean("isSeeker", false))) {
@@ -610,17 +618,26 @@ void shapeImage(Context& c) {
                                {"Ignore", "Stop", "SpinUp", "SpinDown", "FullSpeed"}, 0), 3);
         w.writeInt(c.enumValue(field("stateRecoil").c_str(),
                                {"NoRecoil", "LightRecoil", "MediumRecoil", "HeavyRecoil"}, 0), 3);
-        // sequence / sequenceVis: shape->findSequence in preload; -1 (the
-        // default, so no value is sent) without the shape.
-        w.writeFlag(false);
-        w.writeFlag(false);
-        w.writeFlag(false); // flashSequence (needs sequenceVis)
+        // ShapeBaseImageData::preload: sequence = findSequence(stateSequence);
+        // sequenceVis = findSequence(stateSequence + "_vis") only when
+        // stateSequenceRandomFlash is set, and that makes flashSequence;
+        // emitterNode = findNode(stateEmitterNode), else the muzzlePoint node.
+        const int sequence = c.findSequence(c.str(field("stateSequence").c_str()));
+        int sequenceVis = -1;
+        if (!c.str(field("stateSequence").c_str()).empty() &&
+            c.boolean(field("stateSequenceRandomFlash").c_str(), false))
+            sequenceVis = c.findSequence(c.str(field("stateSequence").c_str()).substr(0, 100) + "_vis");
+        if (w.writeFlag(sequence != -1)) w.writeSignedInt(sequence, 16);
+        if (w.writeFlag(sequenceVis != -1)) w.writeSignedInt(sequenceVis, 16);
+        w.writeFlag(sequenceVis != -1); // flashSequence
         writeFlagField(c, field("stateIgnoreLoadedForReady").c_str(), false);
         const uint32_t emitter = c.ref(field("stateEmitter").c_str());
         c.writeRef(emitter);
         if (emitter >= ObjectIdFirst && emitter <= ObjectIdLast) {
             writeF32(c, field("stateEmitterTime").c_str(), 0.0f);
-            w.writeInt(-1, 32); // emitterNode: shape->findNode in preload
+            int emitterNode = c.findNode(c.str(field("stateEmitterNode").c_str()));
+            if (emitterNode == -1) emitterNode = c.findNode("muzzlePoint");
+            w.writeInt(emitterNode, 32);
         }
         writeRefField(c, field("stateSound").c_str());
     }

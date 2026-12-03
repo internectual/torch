@@ -1031,6 +1031,9 @@ public:
     bool demoStepFeedback() const { return demoStepFeedbackTime > 0.0f; }
     bool demoFirstPersonCamActive() const { return demoFirstPersonCam; }
     float getDemoTime() const { return demoTime; }
+    // panoramaScreenShot(file, count): `count` frames, each turned 0.75 of the
+    // field of view from the last about the camera, saved as file-N.png.
+    void startPanorama(const std::string& basePath, int count);
     float getDemoTotalTime() const { return demoTotalTime; }
     bool demoHasPosition() const { return demoHasPos; }
     int getControlGhostIndex() const {
@@ -1343,6 +1346,10 @@ private:
     bool demoPlaying = false;
     bool demoLive = false;
     int sensorHudPinged = -1, sensorHudJammed = -1; // last values sent to GameConnection::sensorPing/Jammed
+    // GameConnection's lock warning, homing warning, target locked and
+    // tracking target states, as last sent to their script callbacks.
+    bool lockTones[4] = {false, false, false, false};
+    void updateLockTones(bool lockWarning, bool homing, bool locked, bool tracking);
     bool liveControlSet = false; // GameConnection::initialControlSet done for this mission
     class GameConnection* liveConnection{};
     std::string liveMissionName;
@@ -1401,6 +1408,8 @@ private:
     int invincibleGhostIndex = -1;
     uint32_t invincibleGhostRevision = 0;
     float demoCameraFov = -1.0f; // FOV from demo stream
+    std::string panoramaBase;
+    int panoramaCount = 0, panoramaIndex = 0;
     // The chase camera's frames (position, target), as a ring.
     struct ChaseQueue {
         std::vector<std::pair<Point3F, Point3F>> frames;

@@ -43,6 +43,7 @@ public:
     void set(const std::string& name, const VMValue& val);
     VMValue get(const std::string& name);
     size_t depth() const { return scopes.size(); }
+    const std::unordered_map<std::string, VMValue>& top() const;
 private:
     std::vector<std::unordered_map<std::string, VMValue>> scopes;
 };
@@ -53,6 +54,7 @@ public:
     std::vector<std::string> params;
     std::string body;
     std::string filename;
+    int line = 1;          // file line of the body's opening brace
     bool isDSO = false;
     DSOFunction* dsoFunc = nullptr;
 };
@@ -66,6 +68,10 @@ public:
     void shutdown();
 
     VMValue execute(const std::string& source, const std::string& filename = "");
+    // The remote debugger: code run in a compiled function's frame (its
+    // %locals read and written back), and a source file's break lines.
+    VMValue executeWithLocals(const std::string& source, std::unordered_map<std::string, VMValue>& vmLocals);
+    std::vector<int> breakLines(const std::string& file);
     VMValue executeFile(const std::string& path);
     void unloadFile(const std::string& path);
     bool hasFunction(const std::string& name) const;
@@ -103,6 +109,16 @@ public:
     // (a native uses it to return values through a named argument, as nextToken does).
     void setLocal(const std::string& name, const VMValue& val);
     VMValue getGlobal(const std::string& name);
+    // Dictionary::deleteVariables: removes every global matching the
+    // wildcard pattern (* and ?, case-insensitive; "$" optional).
+    size_t deleteGlobals(const std::string& pattern);
+    // Every global's name (with its "$").
+    std::vector<std::string> globalNames() const;
+    // trace(bool): log script function entry and exit (compiledEval.cc).
+    void setTrace(bool on);
+    bool traceEnabled() const;
+    // The script functions being executed, outermost first (backtrace()).
+    const std::vector<std::string>& callStack() const;
 
     void registerNative(const std::string& name,
         std::function<VMValue(const std::vector<VMValue>&)> fn);

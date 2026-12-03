@@ -213,7 +213,11 @@ public:
         }
     }
 
-    bool start(std::string path, const std::string& mission, uint32_t crc, double now) {
+    // demoValues: the client's saved state ($DemoValue0.. as the stock
+    // saveDemoSettings stores it), written for playback to restore. Empty
+    // keeps a neutral default state.
+    bool start(std::string path, const std::string& mission, uint32_t crc, double now,
+               const std::vector<std::string>& demoValues = {}) {
         if (!supportsNativeRecordingTarget()) return false;
         const auto& map = mission.empty() ? openingMission : mission;
         if (!ready() || active || (playerSession && !havePlayer) || map.empty() || map.size() > 127 || !crc) return false;
@@ -231,10 +235,19 @@ public:
         f(false);
         seed.writeUnsigned(!playerSession || firstPerson, 8);
         for (int i = 0; i < 23; ++i) u(0);
-        for (const char* value : {playerSession ? "Standard\t\t\t0\t0\t" : "Observer\t\t\t0\t0\t", "0", "", "", "0\t\t\t\t0\t0\t0",
-                "0\t\t\t\t0\t0\t0", "0\tCTFGame\t0", "0\t0", "", "", "", "", "", "", "", "", "", "", "-20"}) {
-            f(true);
-            seed.writeHuffmanString(value);
+        if (!demoValues.empty()) {
+            for (const auto& value : demoValues) {
+                f(true);
+                // Stream::writeString keeps at most 255 characters.
+                seed.writeHuffmanString(value.substr(0, 255));
+            }
+        } else {
+            for (const char* value : {playerSession ? "Standard\t\t\t0\t0\t" : "Observer\t\t\t0\t0\t", "0", "", "",
+                    "0\t\t\t\t0\t0\t0", "0\t\t\t\t0\t0\t0", "0\tCTFGame\t0", "0\t0", "", "", "", "", "", "", "",
+                    "", "", "", "-20"}) {
+                f(true);
+                seed.writeHuffmanString(value);
+            }
         }
         f(false);
         u(UINT32_MAX);

@@ -88,6 +88,9 @@ void mouseUnlock(GuiControl* ctl);
 void setCanvasCursor(const std::string& cursor);
 // GuiControl::localToGlobalCoord (the control's canvas position).
 void canvasPosition(const GuiControl& ctl, float& x, float& y);
+// Drawn after every control this frame (a menu's item list, which sits in a
+// dialog layer above the canvas content).
+void deferOverlay(std::function<void()> draw);
 } // namespace GuiShared
 
 namespace GuiBitmapStatePolicy {
@@ -187,6 +190,12 @@ struct GuiControl {
     int groupNum = 0;
     int id = 0; // T2 GuiControl id (radio button value written to variable on click)
     int cursorPos = 0; // caret position for text edit controls
+    // GuiTextEditCtrl: the selected block [blockStart, blockEnd) and the
+    // history buffer (historySize entries; up/down walk it).
+    int blockStart = 0, blockEnd = 0;
+    std::vector<std::string> history;
+    int historyIndex = 0;
+    bool historyDirty = false;
     std::vector<GuiControl*> children;
     GuiControl* parent = nullptr;
     std::function<void()> onClick;
@@ -317,6 +326,8 @@ struct GuiControl {
     float modelZoom = 0.83f; // frames head to ankles like retail (fit is by height; the near camera magnifies)
     int modelSequence = -1;
     float modelAnimTime = 0.0f;
+    // GuiDTSView::animate / loop: the sequence advances, and wraps at its end.
+    bool modelAnimate = true, modelLoop = true;
 
     // The engine class behind the control, if it has one.
     std::shared_ptr<GuiControlBehavior> behavior;
@@ -398,6 +409,8 @@ public:
     void popLayer(int layer);
     void clearDialogs();
     bool makeFirstResponder(const std::string& name, bool focus);
+    static void updateTextHistory(GuiControl& edit, bool moveIndex);
+    static void loseTextFocus(GuiControl& edit);
     std::vector<GuiControl*>& dialogStackForDebug() { return dialogStack; }
     // GuiCanvas cursor state: cursorOn/cursorOff, showCursor/hideCursor,
     // setCursor (the default GuiCursor), updateCursorState.

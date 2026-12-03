@@ -174,7 +174,8 @@ public:
     void setConnectCallback(std::function<void(bool)> cb) { connectCb = cb; }
 
     bool isConnected() const { return connState >= Connected; }
-    bool startDemoRecording(const std::string& path, const std::string& mission);
+    bool startDemoRecording(const std::string& path, const std::string& mission,
+                            const std::vector<std::string>& demoValues = {});
     std::string stopDemoRecording();
     bool isDemoRecording() const;
 
@@ -247,6 +248,8 @@ public:
     // (query flag 0x80); LAN and HTTP lists always match since only this build can be joined.
     void queryMasterResults(const std::string& body, bool matchBuild = true);
     void querySingleServer(const char* address);
+    // A LAN, master or single-server query is in progress.
+    bool isQuerying() const;
     void stopServerQuery();
     bool isServerQueryActive() const;
 

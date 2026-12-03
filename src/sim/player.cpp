@@ -226,10 +226,31 @@ const std::vector<std::string>& PlayerObject::actionNames() {
         }
         std::vector<std::string> sequenceNames;
         for (const auto& a : animations) sequenceNames.push_back(a.name);
-        for (int index : PlayerAnimation::buildActionTable(sequenceNames))
-            names.push_back(index >= 0 && index < (int)sequenceNames.size() ? sequenceNames[index] : std::string());
+        std::vector<float> durations;
+        for (int index : PlayerAnimation::buildActionTable(sequenceNames)) {
+            const bool valid = index >= 0 && index < (int)sequenceNames.size();
+            names.push_back(valid ? sequenceNames[index] : std::string());
+            durations.push_back(valid ? animations[(size_t)index].duration : 0.0f);
+        }
+        actionDurationCache()[key] = std::move(durations);
     }
     return cache.emplace(key, std::move(names)).first->second;
+}
+
+std::map<std::string, std::vector<float>>& PlayerObject::actionDurationCache() {
+    static std::map<std::string, std::vector<float>> cache;
+    return cache;
+}
+
+// The length of action `index`'s sequence in seconds (0 when unknown).
+float PlayerObject::actionDuration(int index) {
+    actionNames();
+    ScriptObject* data = ScriptEngine::instance().findObject(dataBlock().c_str());
+    std::string key = Fields::string(data, "shapeFile");
+    for (char& c : key) c = (char)std::tolower((unsigned char)c);
+    auto it = actionDurationCache().find(key);
+    if (it == actionDurationCache().end() || index < 0 || index >= (int)it->second.size()) return 0.0f;
+    return it->second[(size_t)index];
 }
 
 // Player::setActionThread(name, hold, wait, fsp): the first match after the
@@ -244,6 +265,9 @@ bool PlayerObject::setActionThread(const std::string& name, bool hold, bool firs
         action = (int)i;
         actionHold = hold;
         actionFirstPerson = firstPerson;
+        // The sequence plays to its end; then (unless held) the datablock's
+        // animationDone runs and the movement actions take over again.
+        actionTimeLeft = actionDuration((int)i);
         setMaskBits(ActionMask);
         return true;
     }
@@ -323,6 +347,10 @@ void PlayerObject::processMove(const ClientMoveIn* move) {
     } else if (!move) {
         move = &nullMove;
     }
+    // Player::updateMove: the jump trigger while mounted asks the datablock
+    // to dismount, every tick it is held (Armor::doDismount checks isMounted).
+    if (move && !mount.empty() && move->trigger[2])
+        callDataBlock("doDismount");
     ShapeBase::processMove(move);
     const PlayerPrediction::Data* data = physics();
     if (!data) return;
@@ -362,6 +390,36 @@ void PlayerObject::processMove(const ClientMoveIn* move) {
     if (before.x != state.position.x || before.y != state.position.y || before.z != state.position.z ||
         yawBefore != state.yaw || move)
         setMaskBits(MoveMask);
+    checkMissionArea();
+    updateActionThread();
+}
+
+// Player::updateActionThread (server): a script action (one past the
+// movement table) that has played to its end, and is not held there, calls
+// the datablock's animationDone and gives way to the movement actions.
+void PlayerObject::updateActionThread() {
+    if (action < PlayerAnimation::NumTableActions || actionHold || actionTimeLeft < 0.0f) return;
+    actionTimeLeft -= 0.032f;
+    if (actionTimeLeft > 0.0f) return;
+    actionTimeLeft = -1.0f;
+    action = 0;
+    callDataBlock("animationDone");
+}
+
+// Player::checkMissionArea (server): the object named MissionArea's area
+// rectangle against the player's x/y. Crossing it calls the datablock's
+// onLeaveMissionArea / onEnterMissionArea.
+void PlayerObject::checkMissionArea() {
+    auto* area = EngineObjects::get<NetObject>("MissionArea");
+    if (!area || !area->script) return;
+    auto rect = Fields::s32Vector(area->script, "area");
+    if (rect.size() < 4) rect = {768, 768, 512, 512};
+    const float x = state.position.x, y = state.position.y;
+    const bool inside = x >= (float)rect[0] && x <= (float)(rect[0] + rect[2]) &&
+                        y >= (float)rect[1] && y <= (float)(rect[1] + rect[3]);
+    if (inside == inMissionArea) return;
+    inMissionArea = inside;
+    callDataBlock(inside ? "onEnterMissionArea" : "onLeaveMissionArea");
 }
 
 // Retail PlayerObject::packUpdate, in the order the client reads it.
@@ -457,6 +515,33 @@ bool PlayerObject::writePacketData(GameConnection& connection, TorqueBitWriter& 
     w.writeFlag(state.disableMove);
     w.writeFlag(pilot);
     return result;
+}
+
+// SceneObject::setTransform on an engine scene object.
+void applySceneTransform(SceneObject* o, const std::string& transform) {
+        if (o) {
+            float values[7]{};
+            const std::string current=TorqueMath::format(o->transform);
+            std::sscanf(current.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                        &values[3],&values[4],&values[5],&values[6]);
+            std::sscanf(transform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                        &values[3],&values[4],&values[5],&values[6]);
+            const float position[3]={values[0],values[1],values[2]};
+            o->transform=TorqueMath::matrix(position,{values[3],values[4],values[5],values[6]});
+            o->setMaskBits(0xFFFFFFFFu & ~1u);
+            if (o->script&&Engine::instance().hasGame()) {
+                std::string worldTransform=TorqueMath::format(o->transform);
+                float values[7]{};
+                if (std::sscanf(worldTransform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
+                                &values[3],&values[4],&values[5],&values[6])==7) {
+                    values[6]*=180.0f/(float)M_PI;
+                    char formatted[160];
+                    std::snprintf(formatted,sizeof(formatted),"%g %g %g %g %g %g %g",values[0],values[1],values[2],
+                                  values[3],values[4],values[5],values[6]);
+                    Engine::instance().game().world().setMissionObjectTransform(o->script->name,formatted);
+                }
+            }
+        }
 }
 
 void registerPlayerNatives(TorqueScript& ts) {
@@ -627,30 +712,7 @@ void registerPlayerNatives(TorqueScript& ts) {
         return VMValue(buffer);
     });
     ts.registerNative("SceneObject::setTransform", [scene](const Args& args) -> VMValue {
-        if (auto* o = scene(args); o && args.size() > 1) {
-            const std::string transform=args[1].toString();
-            float values[7]{};
-            const std::string current=TorqueMath::format(o->transform);
-            std::sscanf(current.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
-                        &values[3],&values[4],&values[5],&values[6]);
-            std::sscanf(transform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
-                        &values[3],&values[4],&values[5],&values[6]);
-            const float position[3]={values[0],values[1],values[2]};
-            o->transform=TorqueMath::matrix(position,{values[3],values[4],values[5],values[6]});
-            o->setMaskBits(0xFFFFFFFFu & ~1u);
-            if (o->script&&Engine::instance().hasGame()) {
-                std::string worldTransform=TorqueMath::format(o->transform);
-                float values[7]{};
-                if (std::sscanf(worldTransform.c_str(),"%f %f %f %f %f %f %f",&values[0],&values[1],&values[2],
-                                &values[3],&values[4],&values[5],&values[6])==7) {
-                    values[6]*=180.0f/(float)M_PI;
-                    char formatted[160];
-                    std::snprintf(formatted,sizeof(formatted),"%g %g %g %g %g %g %g",values[0],values[1],values[2],
-                                  values[3],values[4],values[5],values[6]);
-                    Engine::instance().game().world().setMissionObjectTransform(o->script->name,formatted);
-                }
-            }
-        }
+        if (auto* o = scene(args); o && args.size() > 1) applySceneTransform(o, args[1].toString());
         return VMValue("");
     });
 }

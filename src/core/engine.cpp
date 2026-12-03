@@ -1,3 +1,4 @@
+#include "script/remote_debug.h"
 #include "script/render_modifiers.h"
 #include "core/hook_options.h"
 #include "postfx/postfx_runtime.h"
@@ -2330,6 +2331,27 @@ bool Engine::init(int argc, char* argv[]) {
             s_actionBinds.erase({objName, device, keyName});
             return VMValue(1);
         });
+        // ActionMap::clearMap: every binding of this map goes.
+        scr->ts()->registerNative("ActionMap::clearMap", [](const auto& args) -> VMValue {
+            if (args.empty()) return VMValue("");
+            const std::string map = args[0].toString();
+            auto& binds = actionBindingStore();
+            for (auto it = binds.begin(); it != binds.end();)
+                it = strcasecmp(std::get<0>(it->first).c_str(), map.c_str()) == 0 ? binds.erase(it) : std::next(it);
+            return VMValue("");
+        });
+        // ActionMap::isRelativeAxis(device, action): Torch's binds carry no
+        // relative-axis flag, so a bound axis answers false; an unbound one
+        // warns as retail does.
+        scr->ts()->registerNative("ActionMap::isRelativeAxis", [](const auto& args) -> VMValue {
+            if (args.size() < 3) return VMValue(0);
+            const auto& binds = actionBindingStore();
+            if (!binds.count({args[0].toString(), actionMapDeviceIndex(args[1].toString()), args[2].toString()}))
+                Console::instance().printf(LogLevel::Warn,
+                    "The input event specified by %s %s is not in this action map!",
+                    args[1].toString().c_str(), args[2].toString().c_str());
+            return VMValue(0);
+        });
         scr->ts()->registerNative("copybind", [](const auto& args) -> VMValue {
             auto& binds = actionBindingStore();
             if (args.size() < 3) return VMValue(0);
@@ -2394,6 +2416,7 @@ bool Engine::init(int argc, char* argv[]) {
         }
         if (!edata.empty()) {
             Console::instance().printf(LogLevel::Info, "Exec: %s (%zu bytes)", execFile.c_str(), edata.size());
+            RemoteDebug::noteSourceFile(execFile);
             ts->execute(std::string((const char*)edata.data(), edata.size()), execFile);
             // Sync any new GUI controls created by the script
             gui->refresh();
@@ -2536,6 +2559,7 @@ void Engine::runDedicated() {
         if (scr->ts()) scr->ts()->processScheduledEvents(SimState::simTime());
         RenderModifiers::instance().tick(now, true);
         netInterfaceProcess(now);
+        RemoteDebug::process();
         for (int c; (c = getchar()) != EOF;) {
             if (c != '\n') { line += (char)c; continue; }
             if (scr->ts()) scr->ts()->execute(line, "stdin");
@@ -2702,6 +2726,7 @@ void Engine::run() {
             break;
         }
         loopFrameRan = true;
+        RemoteDebug::process();
         if (!pendingDemo.empty()) startPendingDemo();
         if (mapperStage == 1 || mapperStage == 2) startPendingMapper();
         double now = Timer::now();
@@ -3492,6 +3517,9 @@ void Engine::run() {
                             for (int i = 0; i < 1000; ++i) {
                                 snprintf(path, sizeof(path), "recordings/demo%03d.rec", i);
                                 if (filesys->fileExists(path)) continue;
+                                // As the stock beginDemoRecord: the client state first.
+                                if (tsInput->isFunction("saveDemoSettings"))
+                                    tsInput->callFunction("saveDemoSettings", {});
                                 tsInput->callFunction("startRecord", {VMValue(path)});
                                 break;
                             }

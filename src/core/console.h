@@ -19,6 +19,10 @@ public:
     void setLogLevel(LogLevel level);
     void printf(LogLevel level, const char* fmt, ...);
     void println(const char* str);
+    // Console consumers (Con::addConsumer): each printed line, unprefixed,
+    // goes to every listener (the telnet console and debugger).
+    using LineListener = void (*)(const char* line);
+    void addLineListener(LineListener listener);
 
     void execute(const char* script);
     void executeFile(const char* path);
@@ -31,6 +35,7 @@ public:
     void setVariable(const char* name, const char* value);
     void setVariable(const char* name, int32_t value);
     void setVariable(const char* name, float value);
+    void removeVariable(const char* name);
 
     using ConsoleCommand = std::function<void(int32_t argc, const char* const* argv)>;
     void addCommand(const char* name, ConsoleCommand cmd, const char* usage = "");

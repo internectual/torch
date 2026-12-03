@@ -1008,6 +1008,7 @@ bool DemoParser::readSimDataBlockEvent(BitStream& bs) {
     header.dataBitsStart = bs.getCurPos();
 
     if (bs.isError()) return false;
+    if (onSimDataBlock) onSimDataBlock(header.index, header.total);
 
     // packData reads from the packet's stream, string buffer included.
     V12::DecodedDataBlock decoded;
@@ -1634,6 +1635,7 @@ const std::vector<int>& DemoParser::getMoveTicksBefore() {
 void DemoParser::beginLiveStream(uint32_t sequence) {
     liveRecorder_ = {};
     liveRecordingNextEvent_ = 0;
+    liveRecordingAhead_ = {};
     legacyBlockTimesMs_.clear();
     moveQueue_ = {};
     if (decompressed) free(decompressed);
@@ -4473,16 +4475,27 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         bool startupComplete = false, boundary = false, privateMessage = false;
         for (const auto& event : pd.events) {
             if (event.guaranteed) {
+                // NetConnection's ordered guaranteed events: a packet lost on
+                // the way is sent again later, so events behind it can arrive
+                // first. They are recorded as they come (playback orders them
+                // the same way); the next expected sequence moves on once the
+                // gap is filled.
                 const unsigned delta = (event.sequenceNumber - liveRecordingNextEvent_) & 127u;
                 if (delta >= 64) continue; // duplicate reliable event
+                const unsigned slot = (unsigned)event.sequenceNumber & 127u;
                 if (delta != 0) {
+                    if (liveRecordingAhead_[slot]) continue; // already seen
+                    liveRecordingAhead_[slot] = true;
                     if (std::getenv("TORCH_RECORD_TRACE"))
-                        fprintf(stderr, "RECORD: reliable gap block=%d next=%u event=%d class=%d\n",
+                        fprintf(stderr, "RECORD: reliable event ahead block=%d next=%u event=%d class=%d\n",
                                 blockIndex, liveRecordingNextEvent_, event.sequenceNumber, event.classId);
-                    liveRecorder_.invalidate();
-                    break;
+                } else {
+                    ++liveRecordingNextEvent_;
+                    while (liveRecordingAhead_[liveRecordingNextEvent_ & 127u]) {
+                        liveRecordingAhead_[liveRecordingNextEvent_ & 127u] = false;
+                        ++liveRecordingNextEvent_;
+                    }
                 }
-                ++liveRecordingNextEvent_;
             }
             const int id = event.classId - T2Demo::NetEventClassFirst;
             if (id == 19 && liveRecorder_.needsSeed()) {

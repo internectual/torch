@@ -1482,7 +1482,7 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
 
     // The native renderer still draws the solid sky when a requested DML face
     // is unavailable; do not leave the frame clear-color exposed.
-    const bool drawCubemap = useSkyTextures && loaded && cubemap;
+    const bool drawCubemap = useSkyTextures && prefSkyOn && loaded && cubemap;
     shader->setUniform("uUseGradient", (int32_t)(drawCubemap ? 0 : 1));
     shader->setUniform("uGradTop", Point3F{solidColor.r, solidColor.g, solidColor.b});
     shader->setUniform("uGradBot", Point3F{solidColor.r, solidColor.g, solidColor.b});
@@ -1597,7 +1597,7 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
 
     // Cloud layers, drawn after the sky box in index order, camera-centred.
     const float cloudFade=cloudOpacity(weatherTime);
-    if (cloudLayersVisible&&cloudFade>0.0f&&!cloudLayers.empty()) {
+    if (cloudLayersVisible&&prefCloudsOn&&prefSkyOn&&prefCloudLayers>0&&cloudFade>0.0f&&!cloudLayers.empty()) {
         auto* cloudShader = ShaderManager::getCloudShader();
         if (cloudShader) {
             glEnable(GL_BLEND);
@@ -1622,7 +1622,9 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
             else { windU = 1.0f; windV = 0.0f; }
             const float domeRadius = 0.95f * (visibleDistance > 0.0f ? visibleDistance : 500.0f);
 
+            int cloudIndex = 0;
             for (auto& cloud : cloudLayers) {
+                if (cloudIndex++ >= prefCloudLayers) break;
                 if (!cloud.texture.loaded) continue;
                 if (!cloud.vao || cloud.builtRadius != domeRadius) {
                     // Torque layout: column along +Y, row along -X; Y-up here.

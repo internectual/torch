@@ -263,9 +263,10 @@ uint64_t Connection::receivedPacketCount() const { return impl->receivedPacketCo
 uint64_t Connection::sentByteCount() const { return impl->sentByteCount; }
 uint64_t Connection::receivedByteCount() const { return impl->receivedByteCount; }
 
-bool Connection::startDemoRecording(const std::string& path, const std::string& mission) {
+bool Connection::startDemoRecording(const std::string& path, const std::string& mission,
+                                    const std::vector<std::string>& demoValues) {
     return impl->nativeMissionReady && impl->demoRecorder.start(path, mission,
-        impl->nativeMissionCrc, Engine::instance().timer().now());
+        impl->nativeMissionCrc, Engine::instance().timer().now(), demoValues);
 }
 
 std::string Connection::stopDemoRecording() {
@@ -1685,6 +1686,8 @@ void NetworkManager::stopServerQuery() {
     impl->queryAttempts = 0;
     if (serverListCb) serverListCb();
 }
+
+bool NetworkManager::isQuerying() const { return impl->querying; }
 
 void NetworkManager::querySingleServer(const char* address) {
     if (!address || !*address) return;

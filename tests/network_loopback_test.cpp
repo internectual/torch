@@ -42,6 +42,7 @@
 #include "game/terrain_register.h"
 #include "render/dif_lighting_instance.h"
 #include "render/gui_renderer.h"
+#include "render/object_tree.h"
 #include "render/commander_map.h"
 #include "render/renderer.h"
 #include "stb_image.h"
@@ -476,10 +477,17 @@ int main() {
         inspector->className="GuiInspector";
         assert(utilityScript->getNatives().at("guiinspector::inspect")(
             {VMValue(inspectorObject->name),VMValue(object->name)}).toString().empty());
-        inspector->fields["inspectorValue:integerField"]="9";
-        inspector->fields["inspectorValue:floatField"]="2.5";
-        inspector->fields["inspectorValue:stringField"]="after";
-        assert(utilityScript->getNatives().at("guiinspector::apply")({VMValue(inspectorObject->name)}).toString().empty());
+        // A row per field: its value in the InspectStatic<field> control.
+        inspectorGui.refresh();
+        for (const auto& [field, value] : {std::pair<const char*, const char*>{"integerField", "9"},
+                                          {"floatField", "2.5"}, {"stringField", "after"}}) {
+            GuiControl* edit = inspectorGui.findControl(std::string("InspectStatic") + field);
+            assert(edit);
+            edit->text = value;
+        }
+        // inspector.apply(newName): retail requires the name argument.
+        assert(utilityScript->getNatives().at("guiinspector::apply")(
+            {VMValue(inspectorObject->name),VMValue(object->name)}).toString().empty());
         assert(object->fields["integerField"].type==VMValue::Int&&object->fields["integerField"].toInt()==9);
         assert(object->fields["floatField"].type==VMValue::Float&&object->fields["floatField"].toFloat()==2.5f);
         assert(object->fields["stringField"].type==VMValue::String&&object->fields["stringField"].toString()=="after");
@@ -602,13 +610,14 @@ int main() {
         VMValue result;
         assert(utilityScript->callObjectMethod(object->name,"insertItem",
                                                {VMValue(0),VMValue("Root"),VMValue("root-data"),
-                                                VMValue("customIcon"),VMValue(4),VMValue(5)},&result));
+                                                VMValue(4),VMValue(5)},&result));
         const int itemId=result.toInt();
         assert(itemId>0);
         auto* tree=Engine::instance().guiRenderer().findControl(object->name);
         assert(tree&&tree->treeItems.size()==1);
-        assert(tree->treeItems[0].icon=="customIcon"&&tree->treeItems[0].normalImage==4&&
-               tree->treeItems[0].expandedImage==5);
+        // Retail ignores the image arguments (images 0 and 1).
+        assert(tree->treeItems[0].icon.empty()&&tree->treeItems[0].normalImage==0&&
+               tree->treeItems[0].expandedImage==1);
         assert(utilityScript->callObjectMethod(object->name,"getItemCount",{},&result));
         assert(result.toInt()==1);
         assert(utilityScript->callObjectMethod(object->name,"getFirstRootItem",{},&result));
@@ -706,13 +715,20 @@ int main() {
                                "TreeOpenRoot.add(TreeOpenGroup); TreeOpenRoot.add(TreeOpenLeaf);"
                                "TreeOpenGroup.add(TreeOpenLeaf);");
         assert(utilityScript->callObjectMethod("TreeOpenProbe","open",{VMValue("TreeOpenRoot")}));
+        // GuiTreeView shows the opened set's hierarchy from the objects
+        // themselves; the selection is the objects' selected flag.
         auto* openTree=Engine::instance().guiRenderer().findControl("TreeOpenProbe");
-        assert(openTree&&openTree->treeItems.size()==3);
-        assert(openTree->treeItems[0].isGroup&&openTree->treeItems[0].expanded);
-        assert(openTree->treeItems[1].parent==openTree->treeItems[0].id&&
-               !openTree->treeItems[1].isGroup&&!openTree->treeItems[1].expanded);
-        assert(openTree->treeItems[2].parent==0&&
-               !openTree->treeItems[2].isGroup&&!openTree->treeItems[2].expanded);
+        assert(openTree&&ObjectTree::isObjectTree(*openTree));
+        assert(GuiShared::field(*openTree,"treeRoot")==
+               std::to_string(providerEngine.objectId(providerEngine.findObject("TreeOpenRoot"))));
+        assert(utilityScript->callObjectMethod("TreeOpenProbe","isSelectionEmpty",{},&result));
+        assert(result.toInt()==1);
+        utilityScript->execute("TreeOpenLeaf.selected = 1;");
+        assert(utilityScript->callObjectMethod("TreeOpenProbe","isSelectionEmpty",{},&result));
+        assert(result.toInt()==0);
+        assert(utilityScript->callObjectMethod("TreeOpenProbe","deleteSelection",{}));
+        assert(!providerEngine.findObject("TreeOpenLeaf"));
+        utilityScript->execute("new SimObject(TreeOpenLeaf) {};");
         assert(providerEngine.deleteScriptObject("TreeOpenProbe"));
         assert(providerEngine.deleteScriptObject("TreeOpenRoot"));
         assert(providerEngine.deleteScriptObject("TreeOpenGroup"));
@@ -2931,11 +2947,11 @@ int main() {
         assert(invoke("ShellArrayParityProbe","getColumnWidth",{VMValue(2)}).toInt()==2);
         invoke("ShellArrayParityProbe","addRow");
         assert(invoke("ShellArrayParityProbe","rowCount").toInt()==1&&shellArray->listRows[0].empty());
+        // Retail ShellFancyArray::addRow takes no arguments (argc 2..2): a call
+        // with any is rejected and adds nothing.
         invoke("ShellArrayParityProbe","addRow",
                {VMValue(99),VMValue("named row")});
-        assert(invoke("ShellArrayParityProbe","rowCount").toInt()==2);
-        assert(shellArray->listRows[1]=="named row");
-        assert(shellArray->listRowIds[1]==99);
+        assert(invoke("ShellArrayParityProbe","rowCount").toInt()==1);
         invoke("ShellArrayParityProbe","setNumRows",{VMValue(3)});
         assert(invoke("ShellArrayParityProbe","rowCount").toInt()==3);
         invoke("ShellArrayParityProbe","setSortColumn",{VMValue(4)});
@@ -3272,12 +3288,14 @@ int main() {
         invoke("TabParityProbe","addTab",{VMValue(42),VMValue("FortyTwo"),VMValue(0)});
         invoke("TabParityProbe","addTab",{VMValue(7),VMValue("Seven"),VMValue(1),VMValue(0)});
         invoke("TabParityProbe","addTab",{VMValue(15),VMValue("Fifteen"),VMValue(2)});
-        invoke("TabParityProbe","addSet",{VMValue(3),VMValue("gui/alternateTabs")});
+        invoke("TabParityProbe","addSet",{VMValue(3),VMValue("gui/alternateTabs"),VMValue("5 5 5"),
+                                          VMValue("50 50 0"),VMValue("5 5 5")});
         auto* tabControl=gui.findControl("TabParityProbe");
         assert(tabControl&&tabControl->tabSets[3]=="gui/alternateTabs");
         invoke("TabParityProbe","clearTabSets");
         assert(tabControl->tabSets.empty());
-        invoke("TabParityProbe","addSet",{VMValue(3),VMValue("gui/alternateTabs")});
+        invoke("TabParityProbe","addSet",{VMValue(3),VMValue("gui/alternateTabs"),VMValue("5 5 5"),
+                                          VMValue("50 50 0"),VMValue("5 5 5")});
         assert(invoke("TabParityProbe","tabCount").toInt()==3);
         assert(invoke("TabParityProbe","getTabId",{VMValue(0)}).toInt()==7);
         assert(invoke("TabParityProbe","getTabIndex",{VMValue(42)}).toInt()==1);
@@ -4174,13 +4192,10 @@ int main() {
     assert(utilityScript->callFunction("mClampF", {VMValue(-1.0), VMValue(3.0), VMValue(0.0)}).toFloat() == 0.0f);
     assert(utilityScript->callFunction("mFloatLength", {}).toFloat() == 0.0f);
     assert(utilityScript->callFunction("mFloatLength", {VMValue(12.3456), VMValue(2)}).toFloat() == 12.35f);
-    assert(utilityScript->callFunction("setWindVelocity", {VMValue("1 2 3")}).toInt() == 1);
-    const std::string windBeforeInvalid = utilityScript->callFunction("getWindVelocity", {}).toString();
-    assert(utilityScript->callFunction("setWindVelocity", {}).toInt() == 0);
-    assert(utilityScript->callFunction("setWindVelocity", {VMValue("not a vector")}).toInt() == 0);
-    assert(utilityScript->callFunction("setWindVelocity", {VMValue("1 2")}).toInt() == 0);
-    assert(utilityScript->callFunction("getWindVelocity", {}).toString() == windBeforeInvalid);
-    assert(utilityScript->callFunction("setWindVelocity", {VMValue("0 0 0")}).toInt() == 1);
+    // Retail has only Sky::setWindVelocity / getWindVelocity: as global
+    // functions they are unknown commands.
+    assert(!utilityScript->isFunction("setWindVelocity") && !utilityScript->isFunction("getWindVelocity"));
+    assert(utilityScript->callFunction("setWindVelocity", {VMValue("1 2 3")}).toString().empty());
     assert(utilityScript->callFunction("VectorCross", {VMValue("1 0 0"), VMValue("0 1 0")}).toString() == "0 0 1");
     // game/banList.cc: bans by unique id; an absolute time already past is
     // not added.
@@ -4387,11 +4402,15 @@ int main() {
                                "function TriggerDefaultCallbackMember::onTriggerTick(%this, %trigger) {"
                                "  $defaultTriggerTick = %trigger; }");
         const auto& triggerNatives=utilityScript->getNatives();
+        // As the engine calls it: (datablock, trigger, object).
         triggerNatives.at("triggerdata::onentertrigger")(
-            {VMValue("TriggerDefaultData"),VMValue("TriggerDefaultCallbackProbe")});
+            {VMValue("TriggerDefaultData"),VMValue("TriggerDefaultCallbackProbe"),
+             VMValue("TriggerDefaultCallbackMember")});
         assert(utilityScript->getGlobal("$defaultTriggerEvent").toString()=="TriggerDefaultCallbackProbe:1");
+        // As the engine calls it: (datablock, trigger, object).
         triggerNatives.at("triggerdata::onleavetrigger")(
-            {VMValue("TriggerDefaultData"),VMValue("TriggerDefaultCallbackProbe")});
+            {VMValue("TriggerDefaultData"),VMValue("TriggerDefaultCallbackProbe"),
+             VMValue("TriggerDefaultCallbackMember")});
         assert(utilityScript->getGlobal("$defaultTriggerEvent").toString()=="TriggerDefaultCallbackProbe:0");
         triggerNatives.at("triggerdata::onticktrigger")(
             {VMValue("TriggerDefaultData"),VMValue("TriggerDefaultCallbackProbe")});

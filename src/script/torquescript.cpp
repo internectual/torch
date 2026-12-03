@@ -9,6 +9,7 @@
 #include "core/engine.h"
 #include "game/game.h"
 #include "fs/path_policy.h"
+#include "script/retail_commands.h"
 #include <unistd.h>
 #include <cmath>
 #include <cstring>
@@ -21,6 +22,8 @@
 static void syncGuiField(const std::string& objName, const std::string& field, const VMValue& val);
 #include <cctype>
 #include <strings.h>
+#include <functional>
+#include "script/remote_debug.h"
 
 static std::string toLower(const std::string& s) {
     std::string r = s;
@@ -89,6 +92,7 @@ struct TorqueScript::Impl {
     ScriptScheduler scheduler;
     TSLocals locals;
     bool initializing = false;
+    bool traceOn = false;
     bool errorOccurred = false;
     bool resolveParentNext = false;
 
@@ -137,7 +141,8 @@ struct TorqueScript::Impl {
         }
     }
 
-    void tokenize(const std::string& source);
+    void tokenize(const std::string& source, int startLine = 1);
+    int srcLineBase = 1; // file line of the tokenized source's first line
     TSToken nextToken();
     TSToken peekToken(size_t ahead = 0);
     void expect(TSTokenType type);
@@ -331,6 +336,49 @@ void TorqueScript::setGlobal(const std::string& name, const VMValue& rawVal) {
     Console::instance().setVariable(canonicalKey.c_str(), val.toString().c_str());
 }
 
+static bool wildcardMatch(const char* pattern, const char* text) {
+    // FindMatch::isMatch: * any run, ? any one character, case-insensitive.
+    if (*pattern == '\0') return *text == '\0';
+    if (*pattern == '*') {
+        for (const char* t = text;; ++t) {
+            if (wildcardMatch(pattern + 1, t)) return true;
+            if (*t == '\0') return false;
+        }
+    }
+    if (*text == '\0') return false;
+    if (*pattern != '?' && std::tolower((unsigned char)*pattern) != std::tolower((unsigned char)*text))
+        return false;
+    return wildcardMatch(pattern + 1, text + 1);
+}
+
+std::vector<std::string> TorqueScript::globalNames() const {
+    std::vector<std::string> names;
+    names.reserve(impl->globals.size());
+    for (const auto& [name, value] : impl->globals) names.push_back(name);
+    return names;
+}
+
+void TorqueScript::setTrace(bool on) { impl->traceOn = on; }
+bool TorqueScript::traceEnabled() const { return impl->traceOn; }
+const std::vector<std::string>& TorqueScript::callStack() const { return impl->callNames; }
+
+size_t TorqueScript::deleteGlobals(const std::string& pattern) {
+    // Dictionary::deleteVariables matches against the name without its "$".
+    std::string wanted = pattern;
+    if (!wanted.empty() && wanted[0] == '$') wanted.erase(0, 1);
+    std::vector<std::string> doomed;
+    for (const auto& [name, value] : impl->globals) {
+        const char* bare = name.c_str() + (name[0] == '$' ? 1 : 0);
+        if (wildcardMatch(wanted.c_str(), bare)) doomed.push_back(name);
+    }
+    for (const auto& name : doomed) {
+        impl->globals.erase(name);
+        impl->globalIndex.erase(toLower(name));
+        Console::instance().removeVariable(name.c_str());
+    }
+    return doomed.size();
+}
+
 VMValue TorqueScript::getGlobal(const std::string& name) {
     std::string key = normalizeGlobalKey(name);
     auto indexed = impl->globalIndex.find(toLower(key));
@@ -348,7 +396,7 @@ void TorqueScript::registerNative(const std::string& name,
     std::function<VMValue(const std::vector<VMValue>&)> fn) {
     std::string lower = name;
     for (auto& c : lower) c = (char)tolower((unsigned char)c);
-    impl->natives[lower] = std::move(fn);
+    impl->natives[lower] = RetailCommands::wrap(name, std::move(fn));
 }
 
 const std::unordered_map<std::string, std::function<VMValue(const std::vector<VMValue>&)>>& TorqueScript::getNatives() const {
@@ -358,6 +406,10 @@ const std::unordered_map<std::string, std::function<VMValue(const std::vector<VM
 // === TSLocals ===
 void TSLocals::push() { scopes.push_back({}); }
 void TSLocals::pop() { if (!scopes.empty()) scopes.pop_back(); }
+const std::unordered_map<std::string, VMValue>& TSLocals::top() const {
+    static const std::unordered_map<std::string, VMValue> none;
+    return scopes.empty() ? none : scopes.back();
+}
 void TSLocals::set(const std::string& name, const VMValue& val) {
     if (scopes.empty()) return;
     for (auto& [stored, value] : scopes.back()) {
@@ -375,13 +427,14 @@ VMValue TSLocals::get(const std::string& name) {
 }
 
 // === Tokenizer ===
-void TorqueScript::Impl::tokenize(const std::string& source) {
+void TorqueScript::Impl::tokenize(const std::string& source, int startLine) {
     tokens.clear();
     tokenPos = 0;
     dbgSource = source;
     srcPtr = source.c_str();
     srcEnd = srcPtr + source.size();
-    srcLine = 1;
+    srcLine = startLine;
+    srcLineBase = startLine;
     srcCol = 1;
 
     while (srcPtr < srcEnd) {
@@ -687,7 +740,7 @@ void TorqueScript::Impl::error(const std::string& msg) {
     if (!dbgSource.empty()) {
         const std::string& s = dbgSource;
         size_t lineStart = 0;
-        for (int i = 1; i < srcLine; i++) {
+        for (int i = srcLineBase; i < srcLine; i++) {
             size_t nl = s.find('\n', lineStart);
             if (nl == std::string::npos) break;
             lineStart = nl + 1;
@@ -726,6 +779,13 @@ VMValue TorqueScript::Impl::parseStatement() {
     if (!running) return {};
 
     TSToken tok = peekToken();
+    // A break line (the debugger's CodeBlock break points): every statement
+    // that does something.
+    switch (tok.type) {
+        case TSTokenType::LBrace: case TSTokenType::Semicolon: case TSTokenType::Function:
+        case TSTokenType::Package: case TSTokenType::Eof: break;
+        default: RemoteDebug::statement(currentFile, tok.pos.line);
+    }
     switch (tok.type) {
         case TSTokenType::If: return parseIf();
         case TSTokenType::For: return parseFor();
@@ -751,7 +811,8 @@ void TorqueScript::nameNewObject(ScriptObject* obj) {
     // Auto-generate a name for unnamed controls.
     if (obj->name.empty() && (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 ||
                                obj->className.find("Hud") == 0 || obj->className == "GameTSCtrl" ||
-                               obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl")) {
+                               obj->className == "VirtualScrollCtrl" || obj->className == "VirtualScrollContentCtrl" ||
+                               EngineClasses::isA(obj->className, "GuiControl"))) {
         static uint32_t guiCounter = 0;
         obj->name = "_unnamed" + std::to_string(guiCounter++);
     }
@@ -1340,6 +1401,7 @@ VMValue TorqueScript::Impl::parseFunctionDecl() {
     if (peekToken().type == TSTokenType::LBrace) {
         // Find matching close brace
         const char* bodyStart = peekToken().pos.ptr;
+        func.line = peekToken().pos.line;
         int depth = 0;
         size_t savePos = tokenPos;
         do {
@@ -1927,6 +1989,7 @@ VMValue TorqueScript::Impl::parsePostfix() {
                     ? ScriptEngine::instance().objectNamespaces(sobj)
                     : std::vector<std::string>{objName};
                 if (!sobj && !className.empty()) spaces.push_back(className);
+                RetailCommands::MethodScope methodScope(spaces, methodName);
                 for (const std::string& space : spaces) {
                     if (called) break;
                     const std::string spaceFull = space + "::" + methodName;
@@ -2069,7 +2132,7 @@ VMValue TorqueScript::Impl::parsePrimary() {
                 // Keep the complete spelling for namespaced natives.  Looking
                 // up only nameTok made $Foo::bar() resolve as $Foo().
                 auto nit = natives.find(toLower(lastVarName));
-                if (nit != natives.end()) {
+                if (nit != natives.end() && !RetailCommands::isMethodOnly(lastVarName)) {
                     return nit->second(args);
                 }
 
@@ -2101,7 +2164,7 @@ VMValue TorqueScript::Impl::parsePrimary() {
                     return vmResult;
 
                 auto nit = natives.find(toLower(nameTok.text));
-                if (nit != natives.end()) return nit->second(args);
+                if (nit != natives.end() && !RetailCommands::isMethodOnly(nameTok.text)) return nit->second(args);
 
                 Console::instance().printf(LogLevel::Warn, "TS: unknown function '%s'", nameTok.text.c_str());
                 return VMValue(0);
@@ -2167,7 +2230,7 @@ VMValue TorqueScript::Impl::parsePrimary() {
                 if (engine.vm() && engine.vm()->callScriptFunction(fn.c_str(), args, vmResult))
                     return vmResult;
                 auto nit = natives.find(toLower(fn));
-                if (nit != natives.end()) return nit->second(args);
+                if (nit != natives.end() && !RetailCommands::isMethodOnly(fn)) return nit->second(args);
                 // Check console commands
                 auto* item = Console::instance().find(fn.c_str());
                 if (item && item->type == Console::ConsoleItem::Command) {
@@ -2322,7 +2385,8 @@ VMValue TorqueScript::Impl::parsePrimary() {
                                 obj->className == "GameTSCtrl" ||
                                 obj->className.find("Hud") == 0 ||
                                 obj->className == "VirtualScrollCtrl" ||
-                                obj->className == "VirtualScrollContentCtrl";
+                                obj->className == "VirtualScrollContentCtrl" ||
+                                EngineClasses::isA(obj->className, "GuiControl");
             // Any SimSet (Path, AIObjectiveQ, ...) holds the objects declared in it.
             bool isContainer = isGuiControl || EngineClasses::isA(obj->className, "SimSet");
 
@@ -2495,7 +2559,9 @@ VMValue TorqueScript::executeNested(const std::string& source, const std::string
     impl->errorOccurred = false;
     impl->resolveParentNext = false;
     impl->tokenize(source);
+    RemoteDebug::pushFrame(path, "");
     VMValue result = impl->parseProgram();
+    RemoteDebug::popFrame();
     if (impl->returning) {
         result = impl->returnValue;
         // Don't propagate returning/breaking/continuing to outer context
@@ -2571,6 +2637,7 @@ bool TorqueScript::executeDsoBytes(const std::vector<uint8_t>& dsoData, const st
     Console::instance().printf(LogLevel::Debug, "TS: DSO loaded successfully: %s", dsoPath.c_str());
     // Register this file's functions (the one just loaded is last).
     DSOFile* loaded = engine.vm()->loadedScripts().back();
+    RemoteDebug::noteCompiledFile(loaded, scriptPath);
     for (auto& fn : loaded->functions) {
         std::string fullName = fn.ns.empty() ? fn.name : fn.ns + "::" + fn.name;
         if (!fn.package.empty()) {
@@ -2617,7 +2684,9 @@ VMValue TorqueScript::execute(const std::string& source, const std::string& file
     impl->errorOccurred = false;
     impl->resolveParentNext = false;
     impl->tokenize(source);
+    RemoteDebug::pushFrame(filename, "");
     VMValue r = impl->parseProgram();
+    RemoteDebug::popFrame();
     impl->execDepth--;
     return r;
 }
@@ -2736,7 +2805,145 @@ VMValue TorqueScript::executeFile(const std::string& path) {
 
     Console::instance().printf(LogLevel::Debug, "TS: executing '%s' (%zu bytes)", scriptPath.c_str(), data.size());
     std::string source((const char*)data.data(), data.size());
+    RemoteDebug::noteSourceFile(scriptPath);
     return execute(source, scriptPath);
+}
+
+VMValue TorqueScript::executeWithLocals(const std::string& source,
+                                        std::unordered_map<std::string, VMValue>& vmLocals) {
+    impl->locals.push();
+    for (const auto& [name, value] : vmLocals)
+        impl->locals.set(!name.empty() && name[0] == '%' ? name.substr(1) : name, value);
+    VMValue result = execute(source, "eval");
+    for (const auto& [name, value] : impl->locals.top()) vmLocals["%" + name] = value;
+    impl->locals.pop();
+    return result;
+}
+
+// Statement starts, as parseStatement meets them, for every statement in
+// the file including function bodies (CodeBlock::calcBreakList's lines).
+std::vector<int> TorqueScript::breakLines(const std::string& file) {
+    std::vector<uint8_t> data;
+    if (!Engine::instance().fs().readFile(normalizedScriptPath(file).c_str(), data)) {
+        // An -exec script named by its host path.
+        std::ifstream host(file, std::ios::binary);
+        if (!host) return {};
+        data.assign(std::istreambuf_iterator<char>(host), {});
+    }
+    // Tokenize without disturbing a paused execution's token stream.
+    std::vector<TSToken> savedTokens = std::move(impl->tokens);
+    const size_t savedPos = impl->tokenPos;
+    const int savedLine = impl->srcLine, savedBase = impl->srcLineBase, savedCol = impl->srcCol;
+    const char* savedPtr = impl->srcPtr;
+    const char* savedEnd = impl->srcEnd;
+    std::string savedSource = std::move(impl->dbgSource);
+    const std::string source((const char*)data.data(), data.size());
+    impl->tokenize(source);
+    const std::vector<TSToken> tokens = std::move(impl->tokens);
+    impl->tokens = std::move(savedTokens);
+    impl->tokenPos = savedPos;
+    impl->srcLine = savedLine; impl->srcLineBase = savedBase; impl->srcCol = savedCol;
+    impl->srcPtr = savedPtr; impl->srcEnd = savedEnd;
+    impl->dbgSource = std::move(savedSource);
+
+    std::vector<int> lines;
+    size_t i = 0;
+    auto type = [&](size_t k) { return k < tokens.size() ? tokens[k].type : TSTokenType::Eof; };
+    auto skipGroup = [&](TSTokenType open, TSTokenType close) {
+        if (type(i) != open) return;
+        int depth = 0;
+        do {
+            if (type(i) == open) ++depth;
+            else if (type(i) == close) --depth;
+            ++i;
+        } while (depth > 0 && type(i) != TSTokenType::Eof);
+    };
+    std::function<void()> statement;
+    auto block = [&]() {   // '{' statements '}'
+        ++i;
+        while (type(i) != TSTokenType::RBrace && type(i) != TSTokenType::Eof) {
+            const size_t before = i;
+            statement();
+            if (i == before) ++i;
+        }
+        if (type(i) == TSTokenType::RBrace) ++i;
+    };
+    statement = [&]() {
+        switch (type(i)) {
+        case TSTokenType::Eof: return;
+        case TSTokenType::Semicolon: ++i; return;
+        case TSTokenType::LBrace: block(); return;
+        case TSTokenType::Function:
+            while (type(i) != TSTokenType::LBrace && type(i) != TSTokenType::Semicolon && type(i) != TSTokenType::Eof) ++i;
+            if (type(i) == TSTokenType::LBrace) block();
+            return;
+        case TSTokenType::Package:
+            while (type(i) != TSTokenType::LBrace && type(i) != TSTokenType::Eof) ++i;
+            if (type(i) == TSTokenType::LBrace) block();
+            if (type(i) == TSTokenType::Semicolon) ++i;
+            return;
+        default: break;
+        }
+        lines.push_back(tokens[i].pos.line);
+        switch (type(i)) {
+        case TSTokenType::If:
+            ++i; skipGroup(TSTokenType::LParen, TSTokenType::RParen);
+            statement();
+            if (type(i) == TSTokenType::Else) { ++i; statement(); }
+            return;
+        case TSTokenType::For: case TSTokenType::While:
+            ++i; skipGroup(TSTokenType::LParen, TSTokenType::RParen);
+            statement();
+            return;
+        case TSTokenType::Do:
+            ++i; statement();
+            if (type(i) == TSTokenType::While) { ++i; skipGroup(TSTokenType::LParen, TSTokenType::RParen); }
+            if (type(i) == TSTokenType::Semicolon) ++i;
+            return;
+        case TSTokenType::Switch: case TSTokenType::SwitchStr:
+            ++i; skipGroup(TSTokenType::LParen, TSTokenType::RParen);
+            if (type(i) != TSTokenType::LBrace) return;
+            ++i;
+            while (type(i) != TSTokenType::RBrace && type(i) != TSTokenType::Eof) {
+                if (type(i) == TSTokenType::Case || type(i) == TSTokenType::Default) {
+                    int depth = 0;   // the label runs to its ':'
+                    while (type(i) != TSTokenType::Eof) {
+                        if (type(i) == TSTokenType::LParen) ++depth;
+                        else if (type(i) == TSTokenType::RParen) --depth;
+                        else if (depth == 0 && type(i) == TSTokenType::Colon) { ++i; break; }
+                        ++i;
+                    }
+                    continue;
+                }
+                const size_t before = i;
+                statement();
+                if (i == before) ++i;
+            }
+            if (type(i) == TSTokenType::RBrace) ++i;
+            return;
+        default: {
+            // A simple statement ends at its own ';' (object bodies inside).
+            int depth = 0;
+            while (type(i) != TSTokenType::Eof) {
+                const TSTokenType t = type(i);
+                if (depth == 0 && (t == TSTokenType::Semicolon || t == TSTokenType::RBrace)) break;
+                if (t == TSTokenType::LBrace || t == TSTokenType::LParen || t == TSTokenType::LBracket) ++depth;
+                if (t == TSTokenType::RBrace || t == TSTokenType::RParen || t == TSTokenType::RBracket) --depth;
+                ++i;
+            }
+            if (type(i) == TSTokenType::Semicolon) ++i;
+            return;
+        }
+        }
+    };
+    while (type(i) != TSTokenType::Eof) {
+        const size_t before = i;
+        statement();
+        if (i == before) ++i;
+    }
+    std::sort(lines.begin(), lines.end());
+    lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+    return lines;
 }
 
 bool TorqueScript::hasFunction(const std::string& name) const {
@@ -2749,7 +2956,8 @@ bool TorqueScript::hasFunction(const std::string& name) const {
 }
 
 bool TorqueScript::isFunction(const std::string& name) const {
-    return hasFunction(name) || impl->natives.count(toLower(name)) != 0;
+    return hasFunction(name) ||
+           (impl->natives.count(toLower(name)) != 0 && !RetailCommands::isMethodOnly(name));
 }
 
 bool TorqueScript::isPackage(const std::string& name) const {
@@ -2842,7 +3050,7 @@ VMValue TorqueScript::callFunction(const std::string& name, const std::vector<VM
         for (char& c : nativeName)
             c = (char)tolower((unsigned char)c);
         auto native = impl->natives.find(nativeName);
-        if (native != impl->natives.end())
+        if (native != impl->natives.end() && !RetailCommands::isMethodOnly(nativeName))
             return native->second(args);
         const std::string caller = impl->callNames.empty()
             ? std::string() : " [" + impl->callNames.back() + "]";
@@ -2898,6 +3106,14 @@ VMValue TorqueScript::callFunction(const std::string& name, const std::vector<VM
     impl->lastFieldObj.clear();
     impl->lastFieldName.clear();
 
+    // compiledEval.cc: trace(1) logs each script function's entry and exit.
+    if (impl->traceOn) {
+        std::string line = "Entering ";
+        if (!selectedPackage.empty()) line += "[" + selectedPackage + "]";
+        line += name + "(";
+        for (size_t i = 0; i < args.size(); ++i) line += (i ? ", " : "") + args[i].toString();
+        Console::instance().printf(LogLevel::Info, "%s)", line.c_str());
+    }
     // Execute function body
     VMValue result;
     if (func.isDSO && func.dsoFunc) {
@@ -2926,14 +3142,21 @@ VMValue TorqueScript::callFunction(const std::string& name, const std::vector<VM
     } else if (!func.body.empty()) {
         impl->currentFile = func.filename;
         Console::instance().printf(LogLevel::Debug, "TS: calling function '%s' (%s, %zu bytes body)", name.c_str(), func.filename.c_str(), func.body.size());
-        impl->tokenize(func.body);
+        impl->tokenize(func.body, func.line);
+        const size_t scope = name.rfind("::");
+        RemoteDebug::pushFrame(func.filename, scope == std::string::npos ? name : name.substr(scope + 2));
         result = impl->parseProgram();
+        RemoteDebug::popFrame();
         Console::instance().printf(LogLevel::Debug, "TS: function '%s' returned", name.c_str());
     }
 
     if (impl->returning) {
         result = impl->returnValue;
     }
+    if (impl->traceOn)
+        Console::instance().printf(LogLevel::Info, "Leaving %s%s() - return %s",
+            selectedPackage.empty() ? "" : ("[" + selectedPackage + "]").c_str(), name.c_str(),
+            result.toString().c_str());
 
     // Restore outer state, discard inner control flow flags
     impl->bodyDepth--;
@@ -2990,6 +3213,7 @@ bool TorqueScript::callObjectMethod(const std::string& object, const std::string
                 }
             }
     }
+    RetailCommands::MethodScope methodScope(spaces, method);
     for (const auto& space : spaces) {
         const std::string full = space + "::" + method;
         if (hasFunction(full)) {

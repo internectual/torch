@@ -325,6 +325,9 @@ struct DecodedDataBlock {
     std::string precipitationMaterialList;
     // ShapeBaseData third-person camera distances.
     float cameraMaxDist = 0.0f, cameraMinDist = 0.2f;
+    // ShapeBaseData shield impact effect: its life and size.
+    int32_t shieldEffectLifetimeMS = 300;
+    std::array<float, 3> shieldEffectScale{1.0f, 1.0f, 1.0f};
     // ItemData physics (Item::updateVelocity / updatePos).
     float itemFriction = 0.0f, itemElasticity = 0.0f;
     bool itemSticky{};

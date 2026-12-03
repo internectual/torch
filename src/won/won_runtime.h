@@ -1,4 +1,6 @@
 #pragma once
+#include <chrono>
+#include <vector>
 // Torch's WON runtime: the bridge between the script natives (WONStartLogin,
 // WONLoginResult, WONGetAuthInfo, GetIRCServerList ...) and the WON client and
 // emulator. Mirrors what the retail executable does natively. Engine-free;
@@ -81,6 +83,10 @@ public:
                             const std::string& cdKey);
     // WONLoginResult(): "Waiting\t<text>" | "OK\t<code>\t<codeText>\t<error>" | "Error\t<code>\t<codeText>\t<error>"
     std::string loginResult();
+    // WONUpdateCertificate(): log in again with the last credentials to renew
+    // the certificate; false while one is running, when not logged in, or
+    // after four renewals in ten minutes (the retail limit).
+    bool updateCertificate();
     bool loggedIn() const;
     LoginOutcome lastLogin() const;
 
@@ -109,6 +115,9 @@ private:
     mutable std::mutex mu_;
     std::thread worker_;
     bool running_ = false, haveResult_ = false;
+    std::string lastUser_, lastPassword_;
+    bool lastServerLogin_ = false;
+    std::vector<std::chrono::steady_clock::time_point> certificateUpdates_;
     LoginOutcome outcome_;
     void joinWorker();
     void failNow(int status, const std::string& code, const std::string& error);

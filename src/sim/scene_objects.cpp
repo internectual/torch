@@ -96,6 +96,10 @@ public:
     };
     enum StormState { isDone = 0, comingIn = 1, goingOut = 2 };
     SkyObject() { scopeAlways = true; }
+    static bool hostHiVisibility() {
+        auto* ts = ScriptEngine::exists() ? ScriptEngine::instance().ts() : nullptr;
+        return ts && ts->getGlobal("$Host::HiVisibility").toBool();
+    }
     const char* netClassName() const override { return "Sky"; }
     void readFields() override {
         SceneObject::readFields();
@@ -108,10 +112,16 @@ public:
             const auto fog = Fields::color(script, "fogColor", {0, 0, 0, 1});
             w.writeF32(fog[0]); w.writeF32(fog[1]); w.writeF32(fog[2]);
             // Sky::onAdd: fog volumes up to the first 0 or -1 visible distance.
+            // With $Host::HiVisibility a set high_fogVolumeN replaces fogVolumeN.
+            const bool hiVisibility = hostHiVisibility();
             std::vector<std::array<float, 6>> volumes;
             for (int i = 1; i <= 3; ++i) {
                 const std::string n = std::to_string(i);
-                const auto v = Fields::point(script, ("fogVolume" + n).c_str(), {-1, 0, 0});
+                auto v = Fields::point(script, ("fogVolume" + n).c_str(), {-1, 0, 0});
+                if (hiVisibility) {
+                    const auto high = Fields::point(script, ("high_fogVolume" + n).c_str(), {-1, 0, 0});
+                    if (high[0] != -1) v = high;
+                }
                 if (v[0] == -1 || v[0] == 0) break;
                 const auto c = Fields::color(script, ("fogVolumeColor" + n).c_str(), {0, 0, 0, 1});
                 volumes.push_back({v[0], v[1], v[2], c[0], c[1], c[2]});
@@ -144,8 +154,18 @@ public:
         if (w.writeFlag(mask & StormCloudsOnMask)) w.writeInt(stormCloudsOn ? 1 : 0, 8);
         if (w.writeFlag((mask & StormFogOnMask) && !(mask & InitMask))) w.writeInt(stormFogOn ? 1 : 0, 8);
         if (w.writeFlag(mask & VisibilityMask)) {
-            w.writeF32(Fields::f32(script, "visibleDistance", 0));
-            w.writeF32(Fields::f32(script, "fogDistance", 0));
+            // $Host::HiVisibility: high_visibleDistance / high_fogDistance when
+            // the mission sets them (not negative).
+            float visible = Fields::f32(script, "visibleDistance", 0);
+            float fogDistance = Fields::f32(script, "fogDistance", 0);
+            if (hostHiVisibility()) {
+                const float highVisible = Fields::f32(script, "high_visibleDistance", -1);
+                const float highFog = Fields::f32(script, "high_fogDistance", -1);
+                if (highVisible >= 0.0f) visible = highVisible;
+                if (highFog >= 0.0f) fogDistance = highFog;
+            }
+            w.writeF32(visible);
+            w.writeF32(fogDistance);
         }
         if (w.writeFlag(mask & StormCloudMask)) {
             w.writeU32((uint32_t)cloudState);

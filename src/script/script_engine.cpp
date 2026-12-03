@@ -1,4 +1,7 @@
 #include "script/script_engine.h"
+#include "script/retail_commands.h"
+#include "script/remote_debug.h"
+#include "script/console_extras.h"
 #include "script/dso_opmap.h"
 #include "script/dso_source_cache.h"
 #include "sim/client_targets.h"
@@ -643,6 +646,7 @@ bool VirtualMachine::unloadScript(const char* name) {
     bool removed = false;
     for (auto it = impl->loaded.begin(); it != impl->loaded.end();) {
         if (*it && (*it)->filename == name) {
+            RemoteDebug::forgetCompiledFile(*it);
             delete *it;
             it = impl->loaded.erase(it);
             removed = true;
@@ -894,6 +898,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
     ctx.dso = dso;
     ctx.ip = startIp;
     uint32_t bodyStart = startIp;
+    std::string frameFunction;
 
     // Map passed arguments to local variable names by matching to function declaration
     for (auto& fn : dso->functions) {
@@ -925,6 +930,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                 if (!ctx.locals.count(localName)) ctx.locals[localName] = VMValue("");
             }
             bodyStart = fn.startIp + 7 + fn.argc;
+            frameFunction = fn.name;
             const uint32_t varArgStart = fn.argc + argOfs;
             if (fn.hasVarArgs && varArgStart < (uint32_t)args.size()) {
                 std::string varargStr;
@@ -940,6 +946,16 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
 
     impl->callStack.push(ctx);
     VMContext* frame = &impl->callStack.top();
+    // The debugger's frame and break lines (CodeBlock line break pairs).
+    if (dso->breakLineAt.size() != dso->opcodes.size()) {
+        dso->breakLineAt.assign(dso->opcodes.size(), 0);
+        for (const auto& [line, ip] : dso->lineBreaks)
+            if (ip < dso->breakLineAt.size() && !dso->breakLineAt[ip]) dso->breakLineAt[ip] = line;
+    }
+    const std::string* sourceName = RemoteDebug::compiledFileName(dso);
+    const std::string debugFile = sourceName ? *sourceName : dso->filename;
+    RemoteDebug::pushFrame(debugFile, frameFunction, &frame->locals);
+    struct DebugFrameGuard { ~DebugFrameGuard() { RemoteDebug::popFrame(); } } debugFrameGuard;
 
     // The slots were decoded and ident-patched once, in loadScript.
     const std::vector<uint32_t>& opcodes = dso->opcodes;
@@ -1001,6 +1017,7 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
     const uint32_t MAX_OPS = 100000;
 
     while (execIp < opcodes.size() && safety++ < MAX_OPS) {
+        if (const uint32_t line = dso->breakLineAt[execIp]) RemoteDebug::statement(debugFile, (int)line);
         // Translate this build's raw opcode numbering to the canonical enum.
         const uint32_t rawOp = opcodes[execIp];
         uint32_t op = dso->opMap ? dso->opMap->canonical(rawOp) : rawOp;
@@ -1403,6 +1420,8 @@ VMValue VirtualMachine::execute(DSOFile* dso, uint32_t startIp,
                     auto findNative = [&](const std::string& fn) -> bool {
                         auto low = fn;
                         for (auto& c : low) c = (char)tolower((unsigned char)c);
+                        // A console method has no global function of its name.
+                        if (RetailCommands::isMethodOnly(low)) return false;
                         auto nit = impl->natives.find(low);
                         if (nit != impl->natives.end()) { stack.push(nit->second(callArgs)); return true; }
                         return false;
@@ -2254,6 +2273,11 @@ bool ScriptEngine::init() {
     };
     auto setMissionObjectTransform = [](const auto& args) -> VMValue {
         if (args.size() < 2) return VMValue(0);
+        // A live (server) scene object: SceneObject::setTransform.
+        if (auto* scene = EngineObjects::get<SceneObject>(args[0].toString())) {
+            applySceneTransform(scene, args[1].toString());
+            return VMValue("");
+        }
         return VMValue(Engine::instance().game().world().setMissionObjectTransform(
             args[0].toString(), args[1].toString()) ? 1 : 0);
     };
@@ -3144,9 +3168,43 @@ bool ScriptEngine::init() {
         return VMValue(s);
     });
 
+    // console.cc collapseEscape: \xHH, \cN colour codes (T2's table), \cr \cp
+    // \co, else charConv (\n \t \r, otherwise the character). A malformed
+    // \x or \c stops the conversion where it is, as the engine's does.
     tsInstance->registerNative("collapseEscape", [](const auto& args) -> VMValue {
         if (args.empty()) return VMValue("");
-        return args[0];
+        const std::string in = args[0].toString();
+        static const char colour[10] = {0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8, 0xb, 0xc, 0xe};
+        auto hex = [](char h) -> int {
+            if (h >= '0' && h <= '9') return h - '0';
+            if (h >= 'A' && h <= 'F') return h - 'A' + 10;
+            if (h >= 'a' && h <= 'f') return h - 'a' + 10;
+            return -1;
+        };
+        std::string out;
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i] != '\\' || i + 1 >= in.size()) { out += in[i]; continue; }
+            const char next = in[i + 1];
+            if (next == 'x') {
+                const int hi = i + 2 < in.size() ? hex(in[i + 2]) : -1;
+                const int lo = i + 3 < in.size() ? hex(in[i + 3]) : -1;
+                if (hi < 0 || lo < 0) { out += in.substr(i); break; }
+                out += (char)(hi * 16 + lo);
+                i += 3;
+            } else if (next == 'c') {
+                const char code = i + 2 < in.size() ? in[i + 2] : '\0';
+                if (code == 'r') out += (char)15;
+                else if (code == 'p') out += (char)16;
+                else if (code == 'o') out += (char)17;
+                else if (code >= '0' && code <= '9') out += colour[code - '0'];
+                else { out += in.substr(i); break; }
+                i += 2;
+            } else {
+                out += next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r' : next;
+                ++i;
+            }
+        }
+        return VMValue(out);
     });
 
     tsInstance->registerNative("setLogMode", [](const auto& args) -> VMValue {
@@ -5263,45 +5321,6 @@ bool ScriptEngine::init() {
         editor->fields["editBookmark"]=std::to_string(index);
         return VMValue("");
     });
-    tsInstance->registerNative("GuiInspector::inspect", [getListCtrl](const auto& args) -> VMValue {
-        if (args.size()<2) return VMValue("");
-        auto* inspector=getListCtrl(args[0].toString());
-        ScriptObject* object=ScriptEngine::instance().findObject(args[1].toString().c_str());
-        if (!inspector||!object) return VMValue("");
-        inspector->fields["inspectedObject"]=std::to_string(ScriptEngine::instance().objectId(object));
-        inspector->listRows.clear(); inspector->listRowIds.clear();
-        int row=0;
-        for (const auto& [name,value]:object->fields) {
-            inspector->listRows.push_back(name+"\t"+value.toString());
-            inspector->listRowIds.push_back(row++);
-            inspector->fields["inspectorValue:"+name]=value.toString();
-        }
-        inspector->selectedRow=-1;
-        return VMValue("");
-    });
-    tsInstance->registerNative("GuiInspector::apply", [getListCtrl](const auto& args) -> VMValue {
-        if (args.empty()) return VMValue("");
-        auto* inspector=getListCtrl(args[0].toString());
-        if (!inspector) return VMValue("");
-        ScriptObject* object=ScriptEngine::instance().findObject(
-            GuiShared::field(*inspector,"inspectedObject").c_str());
-        if (!object) return VMValue("");
-        const std::string prefix="inspectorValue:";
-        for (const auto& [key,value]:inspector->fields) {
-            if (key.rfind(prefix,0)!=0) continue;
-            const std::string fieldName=key.substr(prefix.size());
-            VMValue typedValue(value);
-            const auto existing=object->fields.find(fieldName);
-            if (existing!=object->fields.end()) {
-                if (existing->second.type==VMValue::Int) typedValue=VMValue(std::atoi(value.c_str()));
-                else if (existing->second.type==VMValue::Float) typedValue=VMValue(std::strtof(value.c_str(),nullptr));
-            }
-            ScriptEngine::instance().setObjectField(object,fieldName,std::move(typedValue));
-        }
-        if (args.size()>1&&!args[1].toString().empty())
-            ScriptEngine::instance().setObjectName(object,args[1].toString());
-        return VMValue("");
-    });
     tsInstance->registerNative("GuiEditCtrl::toggle", [getListCtrl](const auto& args) -> VMValue {
         if (auto* editor=getListCtrl(args.empty()?"":args[0].toString())) {
             // GuiEditCtrl starts in edit mode in retail, so an absent script-side
@@ -6311,6 +6330,15 @@ bool ScriptEngine::init() {
                     terrain = ScriptEngine::instance().findObject(mission.name.c_str());
                     if (terrain) break;
                 }
+            // A running mission's terrain: the first TerrainBlock object.
+            if (!terrain) {
+                int best = 0;
+                for (const auto& [key, object] : ScriptEngine::instance().objects)
+                    if (object && EngineClasses::isA(object->className,"TerrainBlock")) {
+                        const int id = ScriptEngine::instance().objectId(object);
+                        if (!terrain || id < best) { terrain = object; best = id; }
+                    }
+            }
         }
         if (!terrain || !EngineClasses::isA(terrain->className,"TerrainBlock")) {
             editor->fields.erase("terrainEditorTerrain");
@@ -7702,6 +7730,21 @@ bool ScriptEngine::init() {
             value += sequence;
         }
         return VMValue(value);
+    });
+    tsInstance->registerNative("GuiDTSView::setSkin", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString()))
+            ctl->modelSkin = args.size() > 1 ? args[1].toString() : std::string();
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiDTSView::loop", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString()))
+            ctl->modelLoop = args.size() > 1 && args[1].toBool();
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiDTSView::animate", [getListCtrl](const auto& args) -> VMValue {
+        if (auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString()))
+            ctl->modelAnimate = args.size() > 1 && args[1].toBool();
+        return VMValue("");
     });
     tsInstance->registerNative("GuiDTSView::getSeqCount", [dtsViewSequences](const auto& args) -> VMValue {
         return VMValue(std::to_string(dtsViewSequences(args).size()));
@@ -9928,7 +9971,7 @@ bool ScriptEngine::init() {
               auto* obj = ScriptEngine::instance().findObject(objName.c_str());
                if (obj) {
                 if (obj->className.find("Gui") == 0 || obj->className.find("Shell") == 0 ||
-                    obj->className.find("Hud") == 0) {
+                    obj->className.find("Hud") == 0 || EngineClasses::isA(obj->className, "GuiControl")) {
                     Engine::instance().guiRenderer().removeControl(objName);
                 }
                 if (obj->className.find("Profile") != std::string::npos) return VMValue(1);
@@ -10220,36 +10263,6 @@ bool ScriptEngine::init() {
             if (item.id == id) return VMValue(item.parent);
         return VMValue(0);
     });
-    tsInstance->registerNative("GuiTreeView::open", [getListCtrl,allocateTreeItemId](const auto& args) -> VMValue {
-        if (args.empty()) return VMValue("");
-        auto* tree = getListCtrl(args[0].toString());
-        if (!tree) return VMValue("");
-        ScriptObject* root = args.size() > 1
-            ? ScriptEngine::instance().findObject(args[1].toString().c_str()) : nullptr;
-        if (!root || !ScriptEngine::instance().isSimSet(root)) return VMValue("");
-        tree->treeItems.clear();
-        tree->freeTreeItemIds.clear();
-        tree->selectedTreeItem = 0;
-        tree->nextTreeItemId = 1;
-        tree->fields["treeRoot"] = root->name;
-        std::function<void(ScriptObject*, int, int)> appendChildren =
-            [&](ScriptObject* group, int parentId, int depth) {
-                if (!group || depth >= 64) return;
-                const int count = std::clamp(group->internals["__childCount"].toInt(), 0, 65536);
-                for (int i = 0; i < count; ++i) {
-                    const std::string name = group->internals["__child" + std::to_string(i)].toString();
-                    ScriptObject* child = ScriptEngine::instance().findObject(name.c_str());
-                    if (!child) continue;
-                    const int id = allocateTreeItemId(tree);
-                    const bool group=ScriptEngine::instance().isSimSet(child);
-                    tree->treeItems.push_back({id, parentId, child->name,
-                                               std::to_string(ScriptEngine::instance().objectId(child)), group, group});
-                    if (group) appendChildren(child, id, depth + 1);
-                }
-            };
-        appendChildren(root, 0, 0);
-        return VMValue("");
-    });
     tsInstance->registerNative("getFirstRootItem", [getListCtrl](const auto& args) -> VMValue {
         if (args.empty()) return VMValue(0);
         auto* ctl = getListCtrl(args[0].toString());
@@ -10269,9 +10282,10 @@ bool ScriptEngine::init() {
         const int id = allocateTreeItemId(ctl);
         GuiControl::TreeItem item{id,parent,args[2].toString(),
                                   args.size()>3?args[3].toString():std::string(),false};
-        if (args.size()>4) item.icon=args[4].toString();
-        if (args.size()>5) item.normalImage=args[5].toInt();
-        if (args.size()>6) item.expandedImage=args[6].toInt();
+        // Retail's insertItem takes normalImage and expandedImage but ignores
+        // them: every item gets image 0, and 1 when expanded.
+        item.normalImage=0;
+        item.expandedImage=1;
         ctl->treeItems.push_back(std::move(item));
         return VMValue(id);
     });
@@ -10720,6 +10734,99 @@ bool ScriptEngine::init() {
         ctl->activeHudSlot = -1;
         return VMValue(1);
     });
+    // GuiTextEditCtrl caret and selection (ChatGui's nick tab-complete,
+    // GameGui's server search field).
+    tsInstance->registerNative("GuiTextEditCtrl::getCursorPos", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString());
+        return VMValue(ctl ? ctl->cursorPos : 0);
+    });
+    tsInstance->registerNative("GuiTextEditCtrl::setCursorPos", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString());
+        if (!ctl) return VMValue("");
+        ctl->cursorPos = std::clamp(args.size() > 1 ? args[1].toInt() : 0, 0, (int)ctl->text.size());
+        return VMValue("");
+    });
+    tsInstance->registerNative("GuiTextEditCtrl::selectAll", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString());
+        if (ctl && !ctl->text.empty()) {
+            ctl->blockStart = 0;
+            ctl->blockEnd = (int)ctl->text.size();
+        }
+        return VMValue("");
+    });
+    // GuiButtonBaseCtrl::performClick: the button's onAction as a click runs
+    // it (a check box toggles first), then its command.
+    tsInstance->registerNative("GuiButtonBaseCtrl::performClick", [getListCtrl](const auto& args) -> VMValue {
+        auto* ctl = args.empty() ? nullptr : getListCtrl(args[0].toString());
+        if (!ctl || !ctl->active) return VMValue("");
+        const std::string type = GuiShared::field(*ctl, "buttonType");
+        if (ctl->className == "GuiCheckBoxCtrl" || strcasecmp(type.c_str(), "ToggleButton") == 0)
+            ctl->checked = !ctl->checked;
+        else if (ctl->className == "GuiRadioCtrl" || strcasecmp(type.c_str(), "RadioButton") == 0)
+            ctl->checked = true;
+        if (auto* ts = ScriptEngine::instance().ts())
+            ts->callObjectMethod(ctl->name, "onAction", {});
+        if (ctl->onClick) ctl->onClick();
+        else if (!ctl->command.empty()) Console::instance().execute(ctl->command.c_str());
+        return VMValue("");
+    });
+    // HudWeaponInvBase getters (recordings.cs saves the weapon and inventory
+    // HUDs into a recording with them). Items are the bitmap definitions by
+    // index; slots are the carried items (id and count), in index order.
+    auto weaponHud = [getListCtrl](const auto& args) -> GuiControl* {
+        if (args.empty()) return nullptr;
+        auto* ctl = getListCtrl(args[0].toString());
+        return ctl && EngineClasses::isA(ctl->className, "HudWeaponInvBase") ? ctl : nullptr;
+    };
+    auto hudBitmapField = [weaponHud](const char* field) {
+        return [weaponHud, field](const auto& args) -> VMValue {
+            auto* ctl = weaponHud(args);
+            if (!ctl) return VMValue("");
+            auto it = ctl->fields.find(field);
+            return VMValue(it == ctl->fields.end() ? std::string() : it->second);
+        };
+    };
+    tsInstance->registerNative("HudWeaponInvBase::getBackgroundBitmap", hudBitmapField("backgroundBitmap"));
+    tsInstance->registerNative("HudWeaponInvBase::getHighLightBitmap", hudBitmapField("highlightBitmap"));
+    tsInstance->registerNative("HudWeaponInvBase::getInfiniteBitmap", hudBitmapField("infiniteAmmoBitmap"));
+    tsInstance->registerNative("HudWeaponInvBase::getNumItems", [weaponHud](const auto& args) -> VMValue {
+        auto* ctl = weaponHud(args);
+        return VMValue(ctl ? (int)ctl->hudSlots.size() : 0);
+    });
+    tsInstance->registerNative("HudWeaponInvBase::getItemBitmap", [weaponHud](const auto& args) -> VMValue {
+        auto* ctl = weaponHud(args);
+        const int i = args.size() > 1 ? args[1].toInt() : -1;
+        if (!ctl || i < 0 || i >= (int)ctl->hudSlots.size()) return VMValue("");
+        return VMValue(ctl->hudSlots[(size_t)i].bitmap);
+    });
+    tsInstance->registerNative("HudWeaponInvBase::getActiveItem", [weaponHud](const auto& args) -> VMValue {
+        auto* ctl = weaponHud(args);
+        return VMValue(ctl ? ctl->activeHudSlot : -1);
+    });
+    auto carried = [](const GuiControl& ctl) {
+        std::vector<int> slots;
+        for (size_t i = 0; i < ctl.hudSlots.size(); ++i)
+            if (ctl.hudSlots[i].visible) slots.push_back((int)i);
+        return slots;
+    };
+    tsInstance->registerNative("HudWeaponInvBase::getNumSlots", [weaponHud, carried](const auto& args) -> VMValue {
+        auto* ctl = weaponHud(args);
+        return VMValue(ctl ? (int)carried(*ctl).size() : 0);
+    });
+    tsInstance->registerNative("HudWeaponInvBase::getSlotId", [weaponHud, carried](const auto& args) -> VMValue {
+        auto* ctl = weaponHud(args);
+        if (!ctl) return VMValue(-1);
+        const auto slots = carried(*ctl);
+        const int i = args.size() > 1 ? args[1].toInt() : -1;
+        return VMValue(i >= 0 && i < (int)slots.size() ? slots[(size_t)i] : -1);
+    });
+    tsInstance->registerNative("HudWeaponInvBase::getSlotCount", [weaponHud, carried](const auto& args) -> VMValue {
+        auto* ctl = weaponHud(args);
+        if (!ctl) return VMValue(-1);
+        const auto slots = carried(*ctl);
+        const int i = args.size() > 1 ? args[1].toInt() : -1;
+        return VMValue(i >= 0 && i < (int)slots.size() ? ctl->hudSlots[(size_t)slots[(size_t)i]].amount : -1);
+    });
     tsInstance->registerNative("setInfiniteAmountBitmap", [getListCtrl](const auto& args) -> VMValue {
         if (args.size() >= 2) if (auto* ctl = getListCtrl(args[0].toString())) {
             ctl->fields["infiniteAmountBitmap"] = args[1].toString();
@@ -10978,6 +11085,16 @@ bool ScriptEngine::init() {
             const int i = args.size() > 1 ? args[1].toInt() : -1;
             if (!vector || i < 0 || i >= vector->internals["__memberCount"].toInt()) return VMValue(0);
             return vector->internals[memberKey("Flags", i)];
+        });
+    // ChannelVector::SetMemberNick(i, nick): renames member i; false when i is
+    // out of range.
+    tsInstance->registerNative("ChannelVector::SetMemberNick",
+        [channelVector, memberKey](const auto& args) -> VMValue {
+            auto* vector = channelVector(args);
+            const int i = args.size() > 1 ? args[1].toInt() : -1;
+            if (!vector || i < 0 || i >= vector->internals["__memberCount"].toInt()) return VMValue(0);
+            vector->internals[memberKey("Nick", i)] = args.size() > 2 ? args[2] : VMValue("");
+            return VMValue(1);
         });
     tsInstance->registerNative("ChannelVector::findMember",
         [channelVector, memberIndex](const auto& args) -> VMValue {
@@ -11976,6 +12093,113 @@ bool ScriptEngine::init() {
         else return VMValue(0);
         return VMValue(1);
     });
+    // audio.cc alxGetSource* / alxGetListener*: the values the alx setters
+    // keep; an unknown enum warns and answers 0 as retail does.
+    auto liveSource = [](const std::string& handle) -> SoundSource* {
+        auto it = s_audioSources.find(handle);
+        if (it == s_audioSources.end() || !Engine::instance().audio().isSourceAlive(it->second)) return nullptr;
+        return it->second;
+    };
+    auto triple = [](const Point3F& v) {
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer), "%g %g %g", v.x, v.y, v.z);
+        return VMValue(buffer);
+    };
+    tsInstance->registerNative("alxGetSourcef", [liveSource](const auto& args) -> VMValue {
+        const std::string param = args.size() > 1 ? args[1].toString() : "";
+        SoundSource* src = liveSource(args.empty() ? "" : args[0].toString());
+        float value = 0.0f;
+        if (param == "AL_GAIN" || param == "AL_GAIN_LINEAR") value = src ? src->volume : 0.0f;
+        else if (param == "AL_PITCH") value = src ? src->pitch : 0.0f;
+        else if (param == "AL_REFERENCE_DISTANCE") value = src ? src->referenceDistance : 0.0f;
+        else if (param == "AL_MAX_DISTANCE") value = src ? src->maxDistance : 0.0f;
+        else if (param == "AL_ROLLOFF_FACTOR") value = src ? src->rolloffFactor : 0.0f;
+        else if (param == "AL_SEC_OFFSET") value = src ? src->offsetSeconds : 0.0f;
+        else {
+            Console::instance().printf(LogLevel::Warn, "cAudio_alxGetSourcef: invalid enum name '%s'", param.c_str());
+            return VMValue(0.0f);
+        }
+        return VMValue(value);
+    });
+    tsInstance->registerNative("alxGetSource3f", [liveSource, triple](const auto& args) -> VMValue {
+        const std::string param = args.size() > 1 ? args[1].toString() : "";
+        SoundSource* src = liveSource(args.empty() ? "" : args[0].toString());
+        if (param == "AL_POSITION") return src ? triple(src->position) : VMValue("0 0 0");
+        if (param == "AL_VELOCITY") return src ? triple(src->velocity) : VMValue("0 0 0");
+        Console::instance().printf(LogLevel::Warn, "cAudio_alxGetSource3f: invalid enum name '%s'", param.c_str());
+        return VMValue("0 0 0");
+    });
+    tsInstance->registerNative("alxGetSourcei", [liveSource](const auto& args) -> VMValue {
+        const std::string param = args.size() > 1 ? args[1].toString() : "";
+        SoundSource* src = liveSource(args.empty() ? "" : args[0].toString());
+        if (param == "AL_LOOPING") return VMValue(src && src->looping ? 1 : 0);
+        if (param == "AL_SOURCE_RELATIVE") return VMValue(src && src->relative ? 1 : 0);
+        if (param == "AL_SOURCE_STATE") return VMValue(src && src->isPlaying() ? 0x1012 : 0x1014);
+        Console::instance().printf(LogLevel::Warn, "cAudio_alxGetSourcei: invalid enum name '%s'", param.c_str());
+        return VMValue(0);
+    });
+    tsInstance->registerNative("alxGetListenerf", [](const auto& args) -> VMValue {
+        const std::string param = args.empty() ? "" : args[0].toString();
+        if (param == "AL_GAIN" || param == "AL_GAIN_LINEAR") return VMValue(Engine::instance().audio().listenerGain());
+        Console::instance().printf(LogLevel::Warn, "cAudio_alxGetListenerf: invalid enum name '%s'", param.c_str());
+        return VMValue(0.0f);
+    });
+    tsInstance->registerNative("alxGetListener3f", [triple](const auto& args) -> VMValue {
+        const std::string param = args.empty() ? "" : args[0].toString();
+        if (param == "AL_POSITION") return triple(Engine::instance().audio().listenerPosition());
+        if (param == "AL_VELOCITY") return triple(Engine::instance().audio().listenerVelocity());
+        Console::instance().printf(LogLevel::Warn, "cAudio_alxGetListener3f: invalid enum name '%s'", param.c_str());
+        return VMValue("0 0 0");
+    });
+    tsInstance->registerNative("alxGetListeneri", [](const auto& args) -> VMValue {
+        Console::instance().printf(LogLevel::Warn, "cAudio_alxGetListeneri: invalid enum name '%s'",
+                                   args.empty() ? "" : args[0].toString().c_str());
+        return VMValue(0);
+    });
+    // alxSetEnvironment(AudioEnvironment): its fields become the listener's
+    // environment, as alxEnvironmenti/f set them one at a time.
+    tsInstance->registerNative("alxSetEnvironment", [](const auto& args) -> VMValue {
+        auto& audio = Engine::instance().audio();
+        ScriptObject* env = args.empty() ? nullptr : ScriptEngine::instance().findObject(args[0].toString().c_str());
+        if (!env || strcasecmp(env->className.c_str(), "AudioEnvironment") != 0) {
+            audio.setEnvironmental(false);
+            return VMValue("");
+        }
+        audio.setEnvironmental(true);
+        for (const auto& [field, value] : env->fields) {
+            const std::string text = value.toString();
+            if (text.find('.') == std::string::npos) audio.setEnvironmenti(field, value.toInt());
+            else audio.setEnvironmentf(field, value.toFloat());
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("alxForceMaxDistanceUpdate", [](const auto& args) -> VMValue {
+        Console::instance().setVariable("Torch::forceMaxDistanceUpdate",
+                                        !args.empty() && args[0].toBool() ? "1" : "0");
+        return VMValue("");
+    });
+    tsInstance->registerNative("AudioDestroy", [](const auto&) -> VMValue {
+        auto& audio = Engine::instance().audio();
+        if (audio.isInitialized()) {
+            for (auto& [handle, source] : s_audioSources)
+                if (audio.isSourceAlive(source)) audio.releaseSource(source);
+            s_audioSources.clear();
+            s_audioBuffers.clear();
+            audio.stopAll();
+            audio.shutdown();
+        }
+        return VMValue("");
+    });
+    tsInstance->registerNative("getAudioDriverList", [](const auto&) -> VMValue {
+        std::string list;
+        for (const auto& device : AudioSystem::outputDevices())
+            list += (list.empty() ? "" : "\t") + device.description;
+        return VMValue(list);
+    });
+    tsInstance->registerNative("getAudioDriverInfo", [](const auto&) -> VMValue {
+        if (!Engine::instance().audio().isInitialized()) return VMValue("");
+        return VMValue(Engine::instance().audio().driverInfo());
+    });
     tsInstance->registerNative("alxSource3i", [](const auto& args) -> VMValue {
         if (args.size() < 5) return VMValue(0);
         auto it = s_audioSources.find(args[0].toString());
@@ -12750,12 +12974,9 @@ bool ScriptEngine::init() {
         return VMValue(1);
     });
     tsInstance->registerNative("telnetSetParameters", [](const auto& args) -> VMValue {
-        if (args.size() >= 3) {
-            Console::instance().setVariable("Telnet::listenPort", args[0].toString().c_str());
-            Console::instance().setVariable("Telnet::listenPassword", args[1].toString().c_str());
-            Console::instance().setVariable("Telnet::region", args[2].toString().c_str());
-        }
-        return VMValue(1);
+        if (args.size() >= 3)
+            RemoteDebug::setTelnetParameters(args[0].toInt(), args[1].toString(), args[2].toString());
+        return VMValue("");
     });
     tsInstance->registerNative("addCardProfile", [](const auto& args) -> VMValue {
         if (!args.empty()) {
@@ -13997,6 +14218,7 @@ bool ScriptEngine::init() {
     });
 
     registerSimNatives(*tsInstance);
+    registerConsoleExtras(*tsInstance);
     ensureEngineGroups();
 
     // Copy all TS-registered natives to DSO VM so DSO functions can find them

@@ -1291,6 +1291,9 @@ public:
     void appendLiveBlock(int type, const uint8_t* data, size_t size);
     bool isLiveStream() const { return live_; }
     V12::ObserverDemoRecording& liveRecorder() { return liveRecorder_; }
+    // SimDataBlockEvent::process on a live client: each datablock received
+    // (its index and the total), for clientReceivedDataBlock.
+    std::function<void(uint32_t index, uint32_t total)> onSimDataBlock;
     void setLiveRecordingView(bool firstPerson, float fov) {
         liveRecordingFirstPerson_ = firstPerson;
         liveRecordingFov_ = fov;
@@ -1356,6 +1359,9 @@ private:
     float liveRecordingFov_ = 90.f;
     V12::ObserverDemoRecording liveRecorder_{};
     unsigned liveRecordingNextEvent_ = 0;
+    // Guaranteed events that arrived ahead of a lost packet's (by sequence
+    // number mod 128), counted when the gap fills.
+    std::array<bool, 128> liveRecordingAhead_{};
     size_t decompressedSize{};
     int blockStreamOffset{};
     int blockCount_{ -1 };

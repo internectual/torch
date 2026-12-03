@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdio>
 #include "core/t2_version.h"
 
 #include "net/v12_bitstream.h"
@@ -261,6 +262,10 @@ std::vector<ClientEvent> buildRemoteCommandEvents(NetStringTable& strings,
                                                    const std::string& command,
                                                    const std::vector<std::string>& args = {},
                                                    bool tagFirstArgument = false);
+
+// DNetSetLogging(bool): ConnectionProtocol's console trace of packet headers,
+// sends and acknowledgements (dnet.cc gLogToConsole). Null when off.
+extern void (*gDNetLog)(const char* line);
 
 class ProtocolState {
 public:

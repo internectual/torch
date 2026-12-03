@@ -457,8 +457,14 @@ void shapeBase(Stream& s) {
     const bool firstPersonOnly = s.readFlag();
     if (activeDecoded) activeDecoded->shapeFirstPersonOnly = firstPersonOnly;
     s.readFlag();
-    s.readUnsigned(32);
-    if (s.readFlag()) f32s(s, 3);
+    // shieldEffectLifetimeMS and the T2 shieldEffectScale (unit unless sent).
+    const uint32_t shieldLifetime = s.readUnsigned(32);
+    std::array<float, 3> shieldScale{1.0f, 1.0f, 1.0f};
+    if (s.readFlag()) for (float& v : shieldScale) v = s.readF32();
+    if (activeDecoded) {
+        activeDecoded->shieldEffectLifetimeMS = (int32_t)shieldLifetime;
+        activeDecoded->shieldEffectScale = shieldScale;
+    }
     for (int i = 0; i < 8; ++i) {
         if (!s.readFlag()) continue;
         V12::DecodedDataBlock::HudSlot slot;

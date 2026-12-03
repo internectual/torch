@@ -4367,6 +4367,29 @@ void World::addFootPuff(const Point3F& pos, uint32_t emitterRef, float radius, i
     if (effectEmitters.size() < 4096) effectEmitters.push_back(std::move(emitter));
 }
 
+// A client boolean pref; unset counts as on (the engine default).
+static bool prefEnabled(const char* name) {
+    auto* ts = Engine::instance().script().ts();
+    if (!ts) return true;
+    const std::string value = ts->getGlobal(name).toString();
+    return value.empty() || std::atoi(value.c_str()) != 0 || strcasecmp(value.c_str(), "true") == 0;
+}
+
+// DecalManager prefs (the Graphics tab's decal options): decals drawn at all,
+// how many are kept (the oldest goes first) and how long each lasts, ms.
+struct DecalPrefs { bool on = true; int max = 256; float timeout = 5.0f; };
+static DecalPrefs decalPrefs() {
+    DecalPrefs prefs;
+    auto* ts = Engine::instance().script().ts();
+    if (!ts) return prefs;
+    auto value = [&](const char* name) { return ts->getGlobal(name).toString(); };
+    if (const std::string on = value("$pref::decalsOn"); !on.empty()) prefs.on = std::atoi(on.c_str()) != 0;
+    if (const std::string max = value("$pref::Decal::maxNumDecals"); !max.empty()) prefs.max = std::max(0, std::atoi(max.c_str()));
+    if (const std::string timeout = value("$pref::Decal::decalTimeout"); !timeout.empty())
+        prefs.timeout = std::max(1, std::atoi(timeout.c_str())) / 1000.0f;
+    return prefs;
+}
+
 void World::addFootprint(const Point3F& pos, const Point3F& normal, const Point3F& forward, uint32_t decalRef,
                          const std::map<uint32_t, ParsedDataBlock>& dataBlocks) {
     auto it = dataBlocks.find(decalRef);
@@ -4381,10 +4404,15 @@ void World::addFootprint(const Point3F& pos, const Point3F& normal, const Point3
     decal.up = forward;
     decal.sizeX = std::max(0.001f, std::fabs(data.sizeX));
     decal.sizeY = std::max(0.001f, std::fabs(data.sizeY));
-    decal.lifetime = std::max(0.1f, data.lifetimeMS / 1000.0f);
+    // DecalManager::addDecal: every decal lasts $pref::Decal::decalTimeout;
+    // a full manager drops its oldest; a zero limit keeps none.
+    const DecalPrefs prefs = decalPrefs();
+    if (prefs.max == 0) return;
+    decal.lifetime = prefs.timeout;
     Engine::instance().renderer().loadTextureFrames(data.texture.c_str(), decal.textures, decal.textureDurations);
     if (!decal.textures.empty()) decal.texture = decal.textures.front();
-    if (effectDecals.size() < 4096) effectDecals.push_back(std::move(decal));
+    while ((int)effectDecals.size() >= prefs.max) effectDecals.erase(effectDecals.begin());
+    effectDecals.push_back(std::move(decal));
 }
 
 void World::addSceneEmitter(const Point3F& pos, const Point3F& axis,
@@ -4441,6 +4469,12 @@ void World::render(const Point3F& cameraPos, float dt) {
     glDepthMask(GL_FALSE);
     skyBox.fogColor = fog.color;
     skyBox.visibleDistance = visibleDistance;
+    skyBox.prefSkyOn = prefEnabled("$pref::SkyOn");
+    skyBox.prefCloudsOn = prefEnabled("$pref::CloudsOn");
+    if (auto* ts = Engine::instance().script().ts()) {
+        const std::string layers = ts->getGlobal("$pref::NumCloudLayers").toString();
+        skyBox.prefCloudLayers = layers.empty() ? 3 : std::atoi(layers.c_str());
+    }
     skyBox.fogVolumes.clear();
     for (const auto& volume : fogVolumes)
         skyBox.fogVolumes.push_back({volume.visibleDistance, volume.minHeight,
@@ -5889,15 +5923,17 @@ void World::spawnExplosionEffect(const Point3F& pos,
             decal.up = basis.bitangent;
             decal.sizeX = std::max(0.001f, std::fabs(block->decal.sizeX));
             decal.sizeY = std::max(0.001f, std::fabs(block->decal.sizeY));
-            decal.lifetime = std::max(0.1f, block->decal.lifetimeMS / 1000.0f);
+            const DecalPrefs prefs = decalPrefs();
+            if (prefs.max == 0) break;
+            decal.lifetime = prefs.timeout;
             decal.frameSeed = ref * 2654435761u ^ (uint32_t)std::lround(pos.x * 100.0f) ^
                 (uint32_t)std::lround(pos.y * 100.0f) ^ (uint32_t)std::lround(pos.z * 100.0f);
             if (block->decal.randomize) decal.angle = (decal.frameSeed / 4294967296.0f) * Math::PI * 2.0f;
             Engine::instance().renderer().loadTextureFrames(
                 block->decal.texture.c_str(), decal.textures, decal.textureDurations);
             if (!decal.textures.empty()) decal.texture = decal.textures.front();
-            if (effectDecals.size() < maxEffectInstances)
-                effectDecals.push_back(std::move(decal));
+            while ((int)effectDecals.size() >= prefs.max) effectDecals.erase(effectDecals.begin());
+            effectDecals.push_back(std::move(decal));
         }
         break;
     }
@@ -6638,6 +6674,15 @@ void World::updateParticles(float dt) {
     }
 
     auto random01 = []() { return (float)std::rand() / (float)RAND_MAX; };
+    // ParticleEmitter::emitParticles scales the time it emits over by
+    // 1 / $pref::ParticleDensity (the Graphics tab's particle density slider):
+    // the same as a longer ejection period.
+    float particleDensity = 1.0f;
+    if (auto* ts = Engine::instance().script().ts()) {
+        const std::string value = ts->getGlobal("$pref::ParticleDensity").toString();
+        if (!value.empty()) particleDensity = (float)std::atof(value.c_str());
+    }
+    if (!(particleDensity > 0.01f)) particleDensity = 1.0f;
     for (auto& emitter : effectEmitters) {
         const float previousAge = emitter.age;
         // emitParticles(..., dt * scale): a contrail emits over part of the frame.
@@ -6762,7 +6807,7 @@ void World::updateParticles(float dt) {
                 emitOne(ageOffset, emitter.axis, base);
                 const float period = std::max(0.001f,
                     ((float)emitter.emitter.ejectionPeriodMS +
-                     (random01() * 2.0f - 1.0f) * emitter.emitter.periodVariance) / 1000.0f);
+                     (random01() * 2.0f - 1.0f) * emitter.emitter.periodVariance) / 1000.0f) * particleDensity;
                 emitter.nextEmission += period;
                 if (emitter.nextEmission > emitter.age && previousAge < 0.0f) break;
                 if (emitter.particles.size() >= 4096) break;
@@ -7116,9 +7161,13 @@ void World::renderParticles() {
     std::stable_sort(decalOrder.begin(), decalOrder.end(), [&](size_t a, size_t b) {
         return effectDecals[a].data.renderPriority > effectDecals[b].data.renderPriority;
     });
+    // DecalManager::renderDecal: nothing with decals off; full alpha for three
+    // quarters of the timeout, then a fade over the last quarter.
+    if (!decalPrefs().on) decalOrder.clear();
     for (size_t index : decalOrder) {
         const auto& decal = effectDecals[index];
-        const float alpha = decalAlpha(decal.age, decal.lifetime, decal.data.fadeTimeMS);
+        const float alpha = decal.age <= decal.lifetime * 0.75f ? 1.0f
+            : std::clamp(1.0f - (decal.age - decal.lifetime * 0.75f) / (decal.lifetime * 0.25f), 0.0f, 1.0f);
         size_t frame = decalTextureFrame(decal.textureDurations, decal.textures.size(), decal.age,
                                           decal.lifetime, decal.data.randomize, decal.frameSeed);
         uint32_t texture = decal.textures.empty() ? 0 : decal.textures[frame];
@@ -8376,6 +8425,11 @@ void Game::update(float dt) {
                 demoInterpolationDt = playbackDt;
                 const float shotPrev = demoTime;
                 demoTime = std::min(demoTime + playbackDt, demoTotalTime);
+                // The engine calls demoPlaybackUpdate(ms) after each time
+                // step of a playback (the playback dialog's clock and bar).
+                if (auto* ts = Engine::instance().script().ts(); ts && ts->isFunction("demoPlaybackUpdate") &&
+                    ScriptEngine::instance().findObject("DemoPlayback_CurTime"))
+                    ts->callFunction("demoPlaybackUpdate", {VMValue((int)(demoTime * 1000.0f))});
                 if (const char* shots = getenv("TORCH_SHOT_TIMES")) { // TEMP: screenshots at demo times
                     for (const char* s = shots; *s;) {
                         char* end = nullptr;
@@ -9168,11 +9222,41 @@ static std::optional<MatrixF> demoVehicleSeat(const DTSShape& shape, int mountNo
         shape.upOrientation() * shape.defaultTransforms[node];
 }
 
+void Game::startPanorama(const std::string& basePath, int count) {
+    panoramaBase = basePath;
+    panoramaIndex = 0;
+    panoramaCount = std::max(0, count);
+}
+
 void Game::render(float dt) {
     if (gameState != Playing && gameState != Dead && !testShapeLoaded && !shapeViewerActive) return;
 
     auto& eng = Engine::instance();
     auto& r = eng.renderer();
+    // SceneGraph::renderScene: the Graphics tab's visible distance slider,
+    // $pref::VisibleDistanceMod clamped to 0.5..1, scales the frame's
+    // visible and fog distances. The Sky's own values are restored after.
+    struct VisibleDistanceScope {
+        World* world = nullptr;
+        float visible = 0.0f, fogDistance = 0.0f;
+        ~VisibleDistanceScope() {
+            if (world) { world->visibleDistance = visible; world->fog.distance = fogDistance; }
+        }
+    } visibleScope;
+    if (w) {
+        float mod = 1.0f;
+        if (auto* ts = eng.script().ts()) {
+            const std::string value = ts->getGlobal("$pref::VisibleDistanceMod").toString();
+            if (!value.empty()) mod = (float)std::atof(value.c_str());
+        }
+        if (!(mod <= 1.0f)) mod = 1.0f;
+        if (mod < 0.5f) mod = 0.5f;
+        if (mod < 1.0f) {
+            visibleScope = {w, w->visibleDistance, w->fog.distance};
+            w->visibleDistance *= mod;
+            w->fog.distance *= mod;
+        }
+    }
     if (demoParser&&r.sky) {
         const GhostEntry* skyGhost=nullptr;
         for (int index:demoParser->getGhostTracker().getAllIndices())
@@ -9267,61 +9351,80 @@ void Game::render(float dt) {
             it->second->setPosition(Math::torquePointToYUp({position.x, position.y, position.z}));
         }
     };
+    // ShapeBase's ShieldImpactRenderImage (retail 0x830759c): a hit on a
+    // shielded object glows for shieldEffectLifetimeMS with alpha
+    // (1 + t)(1 - t) x strength, t = age / life. With $pref::useOldShieldEffect
+    // the shape is drawn again, grown from 1.1 to 1.3 times, in the
+    // special/shieldmap texture; otherwise a textured sphere 0.8 times the
+    // shape's radius (times shieldEffectScale) shimmers around it, added on.
     auto drawShieldImpact = [&](int ghostIndex,const GhostEntry& ghost,const MatrixF& model,
-                                const DTSShape& shape,float now) {
+                                DTSShape& shape,float now,const V12::DecodedDataBlock* data,
+                                const std::function<void()>& redraw) {
         if (!ghost.hasShield||!ghost.shieldRevision) return;
         auto& effect=shieldImpactRenderStates[ghostIndex];
         if (effect.revision!=ghost.shieldRevision) {
             effect.revision=ghost.shieldRevision;
             effect.startTime=now;
         }
-        constexpr float lifetime=0.3f;
+        const float lifetime=std::max(0.001f,(data?data->shieldEffectLifetimeMS:300)*0.001f);
         const float age=now-effect.startTime;
         if (age<0.0f||age>=lifetime) return;
-        Point3F normal=Math::torquePointToYUp(
-            {ghost.shieldNormal.x,ghost.shieldNormal.y,ghost.shieldNormal.z});
-        const float normalLength=std::sqrt(normal.x*normal.x+normal.y*normal.y+normal.z*normal.z);
-        if (!(normalLength>1e-6f)) return;
-        normal={normal.x/normalLength,normal.y/normalLength,normal.z/normalLength};
+        const float t=age/lifetime;
+        const float alpha=std::min(1.0f,(1.0f+t)*(1.0f-t)*std::max(0.0f,ghost.shieldLevel));
+        if (!(alpha>0.0f)) return;
+        Texture* shieldMap=r.loadTexture("textures/special/shieldmap.png");
+        if (!shieldMap||!shieldMap->loaded) return;
+        bool oldEffect=false;
+        if (auto* ts=Engine::instance().script().ts())
+            oldEffect=ts->getGlobal("$pref::useOldShieldEffect").toBool();
         const MatrixF shapeModel=model*shape.upOrientation();
-        const Point3F center=shapeModel.transform(shape.boundsCenter());
-        const float baseRadius=std::max(0.2f,shape.boundsRadius());
-        const Point3F hit{center.x+normal.x*baseRadius*0.75f,
-                          center.y+normal.y*baseRadius*0.75f,
-                          center.z+normal.z*baseRadius*0.75f};
-        Point3F reference=std::abs(normal.y)<0.9f?Point3F{0,1,0}:Point3F{1,0,0};
-        Point3F tangent{normal.y*reference.z-normal.z*reference.y,
-                        normal.z*reference.x-normal.x*reference.z,
-                        normal.x*reference.y-normal.y*reference.x};
-        const float tangentLength=std::sqrt(tangent.x*tangent.x+tangent.y*tangent.y+tangent.z*tangent.z);
-        if (!(tangentLength>1e-6f)) return;
-        tangent={tangent.x/tangentLength,tangent.y/tangentLength,tangent.z/tangentLength};
-        Point3F bitangent{normal.y*tangent.z-normal.z*tangent.y,
-                          normal.z*tangent.x-normal.x*tangent.z,
-                          normal.x*tangent.y-normal.y*tangent.x};
-        const float phase=age/lifetime;
-        const float radius=baseRadius*(0.12f+0.18f*phase);
-        const float strength=std::clamp(ghost.shieldLevel,0.0f,1.0f);
-        const ColorF color{0.35f,0.8f,1.0f,(1.0f-phase)*(0.25f+0.75f*strength)};
-        GLboolean blendWasOn=glIsEnabled(GL_BLEND);
-        GLint blendSrc=GL_ONE,blendDst=GL_ZERO;
-        glGetIntegerv(GL_BLEND_SRC_RGB,&blendSrc);
-        glGetIntegerv(GL_BLEND_DST_RGB,&blendDst);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-        constexpr int segments=24;
-        Point3F previous{};
-        for (int i=0;i<=segments;++i) {
-            const float angle=2.0f*Math::PI*(float)i/segments;
-            const float c=std::cos(angle),s=std::sin(angle);
-            const Point3F point{hit.x+radius*(tangent.x*c+bitangent.x*s),
-                                hit.y+radius*(tangent.y*c+bitangent.y*s),
-                                hit.z+radius*(tangent.z*c+bitangent.z*s)};
-            if (i) r.drawLine(previous,point,color);
-            previous=point;
+        if (oldEffect) {
+            const float grow=1.1f+0.2f*t;
+            MatrixF scaled=shapeModel;
+            for (int row=0;row<3;++row)
+                for (int col=0;col<3;++col) scaled.m[row][col]*=grow;
+            r.setModel(scaled);
+            Texture* const savedOverride=shape.cloakTextureOverride;
+            const float savedAlpha=shape.alphaScale;
+            shape.cloakTextureOverride=shieldMap;
+            shape.alphaScale=alpha;
+            redraw();
+            shape.cloakTextureOverride=savedOverride;
+            shape.alphaScale=savedAlpha;
+            r.setModel(shapeModel);
+            return;
         }
-        glBlendFunc((GLenum)blendSrc,(GLenum)blendDst);
-        if (!blendWasOn) glDisable(GL_BLEND);
+        // The effect's sphere: rings of the unit sphere; texture coordinates
+        // twice the base mapping, shimmered by sin waves that drift with age.
+        constexpr int rings=8,segments=16;
+        const std::array<float,3> scale=data?data->shieldEffectScale:std::array<float,3>{1.0f,1.0f,1.0f};
+        const float radius=std::max(0.2f,shape.boundsRadius())*0.8f;
+        const Point3F center=shape.boundsCenter();
+        const float drift=age*0.2f,phase=age*6.0f;
+        auto vertex=[&](int ring,int seg,Point3F& out,float uv[2]) {
+            const float theta=Math::PI*(float)ring/rings,phi=2.0f*Math::PI*(float)seg/segments;
+            const Point3F unit{std::sin(theta)*std::cos(phi),std::sin(theta)*std::sin(phi),std::cos(theta)};
+            out=shapeModel.transform({center.x+unit.x*radius*scale[0],center.y+unit.y*radius*scale[1],
+                                      center.z+unit.z*radius*scale[2]});
+            const float u=(float)seg/segments,v=(float)ring/rings;
+            uv[0]=2.0f*(u+drift+0.02f*std::sin(62.831853f*u+phase));
+            uv[1]=2.0f*(v+drift+0.02f*std::sin(62.831853f*v+phase));
+        };
+        const ColorF colors[3]={{1,1,1,alpha},{1,1,1,alpha},{1,1,1,alpha}};
+        for (int ring=0;ring<rings;++ring)
+            for (int seg=0;seg<segments;++seg) {
+                Point3F a,b,c,d;
+                float ua[2],ub[2],uc[2],ud[2];
+                vertex(ring,seg,a,ua);
+                vertex(ring,seg+1,b,ub);
+                vertex(ring+1,seg+1,c,uc);
+                vertex(ring+1,seg,d,ud);
+                const Point3F first[3]={a,b,c},second[3]={a,c,d};
+                const float firstUV[3][2]={{ua[0],ua[1]},{ub[0],ub[1]},{uc[0],uc[1]}};
+                const float secondUV[3][2]={{ua[0],ua[1]},{uc[0],uc[1]},{ud[0],ud[1]}};
+                r.drawTexturedTriangle(first,firstUV,colors,shieldMap->id,true);
+                r.drawTexturedTriangle(second,secondUV,colors,shieldMap->id,true);
+            }
     };
     r.beginFrame({0.3f, 0.5f, 0.8f, 1.0f});
     DTSShape::advanceCloakShift();
@@ -9794,6 +9897,16 @@ void Game::render(float dt) {
     float savedFov = r.config().fov;
     if (demoPlaying && !viewPassActive_ && !freeCamActive && demoCameraFov > 0 && demoCameraFov < 180) {
         r.config().fov = demoCameraFov;
+    }
+    // panoramaScreenShot: this frame looks yaw = 0.75 x fov x (i - count / 2)
+    // from the normal view, and is saved as <file>-<i>.png.
+    if (panoramaIndex < panoramaCount) {
+        const float yaw = 0.75f * Math::DEG2RAD(r.config().fov) * (float)(panoramaIndex - panoramaCount / 2);
+        const Point3F d{camTarget.x - finalCam.x, camTarget.y - finalCam.y, camTarget.z - finalCam.z};
+        const float c = std::cos(yaw), sn = std::sin(yaw);
+        camTarget = {finalCam.x + d.x * c + d.z * sn, camTarget.y, finalCam.z - d.x * sn + d.z * c};
+        r.queueScreenshot(panoramaBase + "-" + std::to_string(panoramaIndex) + ".png");
+        if (++panoramaIndex >= panoramaCount) panoramaCount = panoramaIndex = 0;
     }
     r.setCamera(finalCam, camTarget, {0, 1, 0});
     if (!demoPlaying && gameState == Dead && isConnected() && eng.audio().config().enabled) {
@@ -11266,7 +11379,9 @@ void Game::render(float dt) {
                 {
                     const auto& blocks = demoParser->getInitialBlock().dataBlocks;
                     auto block = g->hasDatablock ? blocks.find((uint32_t)g->datablockId) : blocks.end();
-                    shape->emapEnabled = block != blocks.end() && block->second.decoded.shapeEmap;
+                    // $pref::environmentMaps (Graphics tab) turns shape environment maps off.
+                    shape->emapEnabled = block != blocks.end() && block->second.decoded.shapeEmap &&
+                                         prefEnabled("$pref::environmentMaps");
                 }
                 // Cached only for consumers that cannot build a pose before drawing.
                 demoBoxCenters[idx] = {g->lifetime,
@@ -11756,7 +11871,21 @@ void Game::render(float dt) {
                                   numOverrides);
                 }
                 shape->cullDraw = false;
-                drawShieldImpact(idx,*g,model,*shape,(float)demoTime);
+                {
+                    const auto& blocks = demoParser->getInitialBlock().dataBlocks;
+                    auto block = g->hasDatablock ? blocks.find((uint32_t)g->datablockId) : blocks.end();
+                    drawShieldImpact(idx,*g,model,*shape,(float)demoTime,
+                        block != blocks.end() ? &block->second.decoded : nullptr, [&]() {
+                            if (animation)
+                                shape->renderAnimationIndex((int)(animation - shape->animations.data()),
+                                    animationPosition * animation->duration,
+                                    numOverrides > 0 ? overrides : nullptr, numOverrides,
+                                    blends + primaryBlend, numBlends - primaryBlend, DTSShape::SelectDetail);
+                            else
+                                shape->render(DTSShape::SelectDetail, numOverrides > 0 ? overrides : nullptr,
+                                              numOverrides);
+                        });
+                }
                 shape->cloakTextureOverride = nullptr;
                 shape->alphaScale = 1.0f;
                 zapDrawCount = shadowDraws.size();
@@ -12284,7 +12413,8 @@ void Game::render(float dt) {
              {
                  auto block = g->hasDatablock ? nativeDatablocks.find((uint32_t)g->datablockId)
                                               : nativeDatablocks.end();
-                 g->shape->emapEnabled = block != nativeDatablocks.end() && block->second.decoded.shapeEmap;
+                 g->shape->emapEnabled = block != nativeDatablocks.end() && block->second.decoded.shapeEmap &&
+                                         prefEnabled("$pref::environmentMaps");
              }
              Texture* cloakTexture = nullptr;
              if (g->cloaked || g->cloakLevel > 0.0f)
@@ -12564,7 +12694,21 @@ void Game::render(float dt) {
                             idx, g->mountObject, g->mountNode, g->actionAnim, animationIndex,
                             animation ? animation->name.c_str() : "-", animationPosition,
                             rp.x, rp.y, rp.z);
-                drawShieldImpact(idx,*g,model,*g->shape,(float)Timer::now());
+                {
+                    auto block = g->hasDatablock ? nativeDatablocks.find((uint32_t)g->datablockId)
+                                                 : nativeDatablocks.end();
+                    drawShieldImpact(idx,*g,model,*g->shape,(float)Timer::now(),
+                        block != nativeDatablocks.end() ? &block->second.decoded : nullptr, [&]() {
+                            if (animationIndex >= 0)
+                                g->shape->renderAnimationIndex(animationIndex,
+                                    animationPosition * animation->duration,
+                                    overrideCount ? overrides : nullptr, overrideCount,
+                                    blends + primaryBlend, numBlends - primaryBlend, DTSShape::SelectDetail);
+                            else
+                                g->shape->render(DTSShape::SelectDetail, overrideCount ? overrides : nullptr,
+                                                 overrideCount);
+                        });
+                }
                 g->shape->cloakTextureOverride = nullptr;
                g->shape->alphaScale = 1.0f;
 
@@ -14392,10 +14536,18 @@ bool Game::playDemo(const char* path) {
     Console::instance().printf(LogLevel::Info, "  Mission: %s", ib.missionName.empty() ? "(unknown)" : ib.missionName.c_str());
 
     // The recording's saved client state (saveDemoSettings' $DemoValue[n])
-    // is available to the scripts as soon as the demo is loaded.
-    if (auto* ts = Engine::instance().script().ts())
+    // is available to the scripts as soon as the demo is loaded. Retail
+    // reports datablock progress as it reads them (0 of total, then each);
+    // Torch has read them all by now.
+    if (auto* ts = Engine::instance().script().ts()) {
+        if (ts->isFunction("demoUpdateDatablockProgress")) {
+            const int total = ib.dataBlockCount;
+            ts->callFunction("demoUpdateDatablockProgress", {VMValue(0), VMValue(total)});
+            if (total > 0) ts->callFunction("demoUpdateDatablockProgress", {VMValue(total), VMValue(total)});
+        }
         for (size_t i = 0; i < ib.demoValues.size(); ++i)
             ts->setGlobal("$DemoValue[" + std::to_string(i) + "]", VMValue(ib.demoValues[i]));
+    }
 
     // A recording starts from a mid-match snapshot, so it may contain player
     // score messages without replaying the original ClientJoin events. Seed
@@ -14601,6 +14753,14 @@ bool Game::canStartNativeRecording() const {
 bool Game::startNativeRecording(const std::string& path) {
     if (!canStartNativeRecording()) return false;
     const double now = Engine::instance().timer().now();
+    // The stock beginDemoRecord has just run saveDemoSettings: $DemoValue0..
+    // hold the HUD, player list, score, chat and gravity state to record.
+    std::vector<std::string> demoValues;
+    if (auto* ts = Engine::instance().script().ts()) {
+        const int count = std::clamp(ts->getGlobal("$DemoValueIdx").toInt(), 0, 4096);
+        for (int i = 0; i < count; ++i)
+            demoValues.push_back(ts->getGlobal("$DemoValue[" + std::to_string(i) + "]").toString());
+    }
     if (demoLive) {
         uint32_t crc = liveConnection->missionCRC();
         if (!crc) crc = demoParser->currentMissionCrc();
@@ -14617,9 +14777,9 @@ bool Game::startNativeRecording(const std::string& path) {
             fprintf(stderr, "RECORD: F3 live name=%s crc=%u ready=%d waiting=%d player=%d\n",
                 liveMissionName.c_str(), crc, demoParser->liveRecorder().ready(),
                 demoParser->liveRecorder().needsSeed(), controlGhostIndex);
-        return demoParser->liveRecorder().start(path, liveMissionName, crc, now);
+        return demoParser->liveRecorder().start(path, liveMissionName, crc, now, demoValues);
     }
-    return activeConn->startDemoRecording(path, getLiveMissionName());
+    return activeConn->startDemoRecording(path, getLiveMissionName(), demoValues);
 }
 
 std::string Game::stopNativeRecording() {
@@ -14637,6 +14797,14 @@ void Game::startLiveClient(GameConnection& connection) {
     if (demoParser) delete demoParser;
     demoParser = new DemoParser;
     demoParser->beginLiveStream(connection.getConnectSequence());
+    // SimDataBlockEvent::process: clientReceivedDataBlock(index, total)
+    // drives the loading screen's datablock progress.
+    demoParser->onSimDataBlock = [](uint32_t index, uint32_t total) {
+        if (auto* ts = Engine::instance().script().ts())
+            if (ts->isFunction("clientReceivedDataBlock"))
+                ts->callFunction("clientReceivedDataBlock", {VMValue((int)index), VMValue((int)total)});
+    };
+    for (bool& tone : lockTones) tone = false;
     demoLive = true;
     demoPlaying = false;
     demoOrbitCam = false;
@@ -15639,6 +15807,26 @@ void Game::applyDemoMoveView(const DemoBlock& block) {
     }
 }
 
+// GameConnection's per-frame lock checks (retail 0x8278a60 / 0x827899c):
+// each state change calls the connection's script callback with "true" or
+// "false". A homing missile's warning takes over from the plain lock warning.
+// The callbacks keep their tone handles on the connection object, so they
+// only run while one exists.
+void Game::updateLockTones(bool lockWarning, bool homing, bool locked, bool tracking) {
+    auto* ts = Engine::instance().script().ts();
+    if (!ts || !ScriptEngine::instance().findObject("ServerConnection")) return;
+    auto send = [&](int index, bool on, const char* callback) {
+        if (lockTones[index] == on) return;
+        lockTones[index] = on;
+        ts->callObjectMethod("ServerConnection", callback, {VMValue(on ? "true" : "false")});
+    };
+    if (!lockWarning) send(0, false, "onLockWarning");
+    else if (!homing) send(0, true, "onLockWarning");
+    send(1, homing, "onHomeWarning");
+    send(2, locked, "onTargetLocked");
+    send(3, tracking, "onTrackingTarget");
+}
+
 // The recorder's control object, view and camera from a packet's GameState.
 void Game::applyDemoPacketView(const PacketData& pd) {
     // Both linear playback and seeks apply a server-forced FOV change.
@@ -15661,6 +15849,11 @@ void Game::applyDemoPacketView(const PacketData& pd) {
             }
         }
     }
+    // The lock and missile warning tones (GameConnection::onLockWarning,
+    // onHomeWarning, onTargetLocked, onTrackingTarget).
+    updateLockTones(pd.gameState.selfLocked, pd.gameState.selfHomed,
+                    pd.gameState.seekerMode == 1 || pd.gameState.seekerMode == 2,
+                    pd.gameState.seekerTracking);
     // From one full rigid state to the next, the unchanged-control packet
     // carries the seated Player's world origin. Convert that seat position
     // back to the vehicle origin using its latest decoded rotation, not a

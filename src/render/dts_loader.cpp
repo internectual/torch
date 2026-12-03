@@ -219,6 +219,7 @@ struct DTSSequenceHeader {
     int32_t numKeyframes = 0;
     float duration = 0.0f;
     int32_t priority = 0;
+    int32_t firstGroundFrame = 0, numGroundFrames = 0;
     int32_t baseRotation = 0, baseTranslation = 0, baseScale = 0, baseObjectState = 0;
     int32_t firstTrigger = 0, numTriggers = 0;
     int version = 0;
@@ -245,8 +246,8 @@ static void readDTSSequenceHeader(DTSPlainReader& r, int ver, bool readNameIndex
         if (cyclic) seq.flags |= 0x10;
     }
     seq.priority = r.s32();
-    capCount(r.s32()); // firstGroundFrame
-    capCount(r.s32()); // numGroundFrames
+    seq.firstGroundFrame = capCount(r.s32());
+    seq.numGroundFrames = capCount(r.s32());
     if (ver > 21) {
         seq.baseRotation = capCount(r.s32());
         seq.baseTranslation = capCount(r.s32());
@@ -282,6 +283,9 @@ struct DTSKeyPools {
     const std::vector<Point3F>* translations;
     const std::vector<float>* uniformScales;
     const std::vector<Point3F>* alignedScales;
+    // TSShape groundTranslations / groundRotations (null when not kept).
+    const std::vector<Point3F>* groundTranslations = nullptr;
+    const std::vector<QuatF>* groundRotations = nullptr;
 };
 
 // Expands a sequence's node keyframes. The r-th member of a matters set owns
@@ -295,6 +299,14 @@ static void buildDTSNodeAnimation(DTSShape::Animation& anim, const DTSSequenceHe
     anim.duration = dur;
     anim.iflMatters = seq.iflMatters;
     anim.toolBegin = seq.toolBegin;
+    // The sequence's ground frames: how the shape's root moves over it.
+    if (pools.groundTranslations && pools.groundRotations)
+        for (int32_t i = 0; i < seq.numGroundFrames; ++i) {
+            const size_t frame = (size_t)(seq.firstGroundFrame + i);
+            if (frame >= pools.groundTranslations->size() || frame >= pools.groundRotations->size()) break;
+            anim.groundTranslations.push_back((*pools.groundTranslations)[frame]);
+            anim.groundRotations.push_back((*pools.groundRotations)[frame]);
+        }
     // TSShape::Sequence flags: Blend=0x08, Cyclic=0x10.
     anim.looping = (seq.flags & 0x10) != 0;
     anim.blend = (seq.flags & 0x8) != 0;
@@ -1304,9 +1316,11 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
     // 8-bit reads (encoded normals, etc.).
     if (ver >= 22) buf.checkGuard(); // 9
     // v > 23: ground transforms stored separately (restores what v22/v23 accidentally dropped)
+    std::vector<Point3F> groundTranslations;
+    std::vector<QuatF> groundRotations;
     if (ver > 23) {
-        for (int i = 0; i < numGroundFrames; i++) buf.readPoint3F(); // groundTranslations
-        for (int i = 0; i < numGroundFrames; i++) buf.readQuat16(); // groundRotations
+        for (int i = 0; i < numGroundFrames; i++) groundTranslations.push_back(buf.readPoint3F());
+        for (int i = 0; i < numGroundFrames; i++) groundRotations.push_back(buf.readQuat16());
         buf.alignS16();
         buf.checkGuard();
     }
@@ -1640,7 +1654,8 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
         std::string s((const char*)post, len); post += len; postRem -= len; return s;
     };
     DTSPlainReader seqReader(post, postRem);
-    const DTSKeyPools pools{&nodeRotations, &nodeTranslations, &nodeUScales, &nodeAScales};
+    const DTSKeyPools pools{&nodeRotations, &nodeTranslations, &nodeUScales, &nodeAScales,
+                            &groundTranslations, &groundRotations};
 
     int32_t numSeqs = capCount(prS32());
     for (int s = 0; s < numSeqs; s++) {
@@ -2164,6 +2179,8 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
     std::vector<Point3F> translations;
     std::vector<float> uniformScales;
     std::vector<Point3F> alignedScales;
+    std::vector<Point3F> groundTranslations;
+    std::vector<QuatF> groundRotations;
     if (ver > 21) {
         int32_t n = capCount(r.s32());
         rotations.resize(n);
@@ -2185,8 +2202,8 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
         for (int32_t i = 0; i < n; i++) r.quat16();
         for (int32_t i = 0; i < n; i++) r.point3F();
         n = capCount(r.s32()); // ground frames: translations, then rotations
-        for (int32_t i = 0; i < n; i++) r.point3F();
-        for (int32_t i = 0; i < n; i++) r.quat16();
+        for (int32_t i = 0; i < n; i++) groundTranslations.push_back(r.point3F());
+        for (int32_t i = 0; i < n; i++) groundRotations.push_back(r.quat16());
     } else {
         const int32_t n = capCount(r.s32());
         rotations.resize(n);
@@ -2199,7 +2216,8 @@ int importDSQ(const uint8_t* data, size_t size, const std::vector<DTSShape::Node
     const int32_t objectStates = capCount(r.s32());
     for (int32_t i = 0; i < objectStates; i++) { r.f32(); r.s32(); r.s32(); }
 
-    const DTSKeyPools pools{&rotations, &translations, &uniformScales, &alignedScales};
+    const DTSKeyPools pools{&rotations, &translations, &uniformScales, &alignedScales,
+                            &groundTranslations, &groundRotations};
     const int32_t numSequences = capCount(r.s32());
     const size_t first = out.size();
     std::vector<std::pair<int32_t, int32_t>> triggerRanges;

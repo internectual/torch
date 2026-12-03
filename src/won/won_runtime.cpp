@@ -148,6 +148,12 @@ bool WonRuntime::dbproxyAddress(std::string& host, int& port) {
 
 void WonRuntime::startLogin(const std::string& username, const std::string& password, bool serverLogin,
                             bool editAcct) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        lastUser_ = username;
+        lastPassword_ = password;
+        lastServerLogin_ = serverLogin;
+    }
     LoginRequest req;
     req.username = serverLogin ? "Tribes2Server" : username;
     req.password = serverLogin ? "Tribes2Server" : password;
@@ -189,6 +195,26 @@ void WonRuntime::startLogin(const std::string& username, const std::string& pass
         }
         return o;
     });
+}
+
+bool WonRuntime::updateCertificate() {
+    if (!enabled() || !lastLogin().ok) return false;
+    std::string user, password;
+    bool serverLogin = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (running_) return false;
+        const auto now = std::chrono::steady_clock::now();
+        certificateUpdates_.erase(std::remove_if(certificateUpdates_.begin(), certificateUpdates_.end(),
+            [&](auto at) { return now - at >= std::chrono::minutes(10); }), certificateUpdates_.end());
+        if (certificateUpdates_.size() >= 4) return false;
+        certificateUpdates_.push_back(now);
+        user = lastUser_;
+        password = lastPassword_;
+        serverLogin = lastServerLogin_;
+    }
+    startLogin(user, password, serverLogin);
+    return true;
 }
 
 void WonRuntime::startUpdateAccount(const std::string& password, const std::string& email, bool sendInfo) {

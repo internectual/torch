@@ -28,6 +28,23 @@ static std::vector<float> floats(const std::string& text) {
 
 bool Context::has(const char* name) const { return field(data, name) != nullptr; }
 
+static int findShapeName(const std::vector<std::string>& names, const std::string& name) {
+    if (name.empty()) return -1;
+    for (size_t i = 0; i < names.size(); ++i)
+        if (strcasecmp(names[i].c_str(), name.c_str()) == 0) return (int)i;
+    return -1;
+}
+
+int Context::findSequence(const std::string& name) const {
+    const ShapeNames* names = shapeNames ? shapeNames(str("shapeFile")) : nullptr;
+    return names ? findShapeName(names->sequences, name) : -1;
+}
+
+int Context::findNode(const std::string& name) const {
+    const ShapeNames* names = shapeNames ? shapeNames(str("shapeFile")) : nullptr;
+    return names ? findShapeName(names->nodes, name) : -1;
+}
+
 std::string Context::str(const char* name, const std::string& fallback) const {
     const VMValue* v = field(data, name);
     return v ? v->toString() : fallback;

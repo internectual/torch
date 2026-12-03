@@ -268,6 +268,12 @@ public:
     void setListenerOrientation(const Point3F& forward, const Point3F& up);
     void setUnderwater(bool underwater);
     void setListenerGain(float gain);
+    // The OpenAL listener's current position and velocity (zero when audio
+    // is not running), and the driver description getAudioDriverInfo gives:
+    // vendor, version, renderer, extensions and the device, tab separated.
+    Point3F listenerPosition() const;
+    Point3F listenerVelocity() const;
+    std::string driverInfo() const;
     float listenerGain() const { return listenerGain_; }
     bool setOutputDevice(const std::string& device);
     bool setInputDevice(const std::string& device);

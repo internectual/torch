@@ -151,6 +151,9 @@ struct DSOFile {
     // Resolved opcodes (stored as 32-bit values, < 0x100 = byte opcode, >= 0x100 = extended)
     std::vector<uint32_t> opcodes;
     std::vector<uint32_t> ipToSlot;  // raw IP -> opcode slot index
+    // Source line of the break line starting at each slot (0: none), for
+    // the remote debugger.
+    std::vector<uint32_t> breakLineAt;
 };
 
 class DSOReader {

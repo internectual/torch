@@ -74,6 +74,13 @@ public:
     float getBlackOut();
     std::string address = "Local";
     std::function<void(const std::vector<uint8_t>&)> deliver;
+    // NetConnection::setSimulatedNetParams: drop this share of outgoing
+    // packets and hold the rest for the delay (debug network simulation).
+    float simulatedPacketLoss = 0.0f;
+    int simulatedDelayMs = 0;
+    std::deque<std::pair<double, std::vector<uint8_t>>> simulatedQueue;
+    // deliver, through the simulated loss and delay.
+    void transmit(const std::vector<uint8_t>& packet);
 
     void postEvent(std::shared_ptr<NetEventOut> event);
     size_t orderedEventCount() const { return orderedQueue.size(); }
@@ -104,6 +111,10 @@ public:
     void objectInScope(const std::string& object);
     // NetObject::scopeToClient: in scope, and kept there.
     void objectLocalScopeAlways(const std::string& object);
+    // NetObject::clearScopeToClient: the hold above ends.
+    void objectLocalClearAlways(const std::string& object);
+    // NetObject::setScopeAlways on an object already in the game.
+    void objectScopeAlways(const std::string& object);
 
     // GameConnection::setControlObject: the object this client's moves
     // drive, and its scope object.
