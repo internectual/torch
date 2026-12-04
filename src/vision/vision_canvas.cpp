@@ -174,7 +174,7 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
         y += lh * 1.6f;
         p.text("Torch is serving the Vision page. Open it in a browser:", cx + pad, y, {0.8f, 0.9f, 0.9f, 1});
         y += lh * 1.5f;
-        p.text(svc.url(), cx + pad, y, {1, 1, 1, 1}, 1.15f);
+        p.text(svc.url(), cx + pad, y, {1, 1, 1, 1});
         y += lh * 1.7f;
         char info[160];
         snprintf(info, sizeof info, "%zu browser%s connected%s%s", svc.clients(), svc.clients() == 1 ? "" : "s",
@@ -206,8 +206,9 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
     const bool haveTerrain = tb && tb->loaded && !tb->heights.empty();
 
     // Fit the view to the mission area when the map changes.
-    if (live && fittedFor != f.map) {
+    if (live && (fittedFor != f.map || (!fittedWithArea && f.area.valid))) {
         fittedFor = f.map;
+        fittedWithArea = f.area.valid;
         if (f.area.valid) {
             centerX = f.area.x + f.area.w * 0.5;
             centerY = f.area.y + f.area.h * 0.5;

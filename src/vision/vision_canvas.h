@@ -41,6 +41,7 @@ private:
     double metersPerPixel = 4.0;       // top-down scale
     double orbitYaw = 0.6, orbitPitch = 0.75, orbitDist = 700;
     std::string fittedFor;             // map the framing was last fitted to
+    bool fittedWithArea = false;       // ... and whether the mission area was known then
     std::string selection;             // player name
     bool prevLeft = false, dragging = false, dragMoved = false;
     float pressX = 0, pressY = 0, lastX = 0, lastY = 0;

@@ -242,6 +242,8 @@ static const DemoPlayerInfo* rosterFor(const std::vector<DemoPlayerInfo>& roster
 }
 
 bool Service::collect(Game& game, Frame& f) {
+    // Nothing to show on the shell or a loading screen: the world is not the mission's yet.
+    if (game.state() != Game::Playing) return false;
     const DemoParser* parser = game.getDemoParser();
     const bool viaParser = parser && (game.isDemoPlaying() || game.isLiveClient());
     const bool viaConnection = !viaParser && game.isConnected();
@@ -286,7 +288,7 @@ bool Service::collect(Game& game, Frame& f) {
         f.name = f.address;
         f.pingMs = (int)conn->ping();
     } else {
-        f.name = "Torch live session";
+        f.name = "Live server (Torch client)";
     }
 
     f.players.clear();
@@ -530,7 +532,8 @@ void Service::buildAssets(Game& game, const std::string& mission) {
     std::lock_guard<std::mutex> lock(assetMutex);
     mapAssets = std::move(a);
     haveAssets = !mapAssets.infoJson.empty();
-    assetsFor = mission;
+    // Not built yet (no terrain during a load): try again on the next tick.
+    assetsFor = haveAssets ? mission : std::string();
 }
 
 void Service::publishFrame(double now, bool forceHello) {
@@ -600,7 +603,19 @@ void Service::update(Game& game, double now) {
         char boot[64];
         snprintf(boot, sizeof boot, "%lld-%d", (long long)unixNow(), sessionCounter);
         current.boot = boot;
-        if (lower(f.map) != lower(assetsFor)) buildAssets(game, f.map);
+    }
+    // The page asks for /map/<name>/... as soon as it sees the map, so the files must exist
+    // before the first message: wait for the terrain to finish loading (a mission without any
+    // terrain publishes after a few seconds with no map files).
+    static double assetsWaitStart = 0;
+    if (lower(f.map) != lower(assetsFor)) {
+        buildAssets(game, f.map);
+        if (lower(f.map) != lower(assetsFor)) {
+            if (assetsWaitStart == 0) assetsWaitStart = now;
+            if (now - assetsWaitStart < 5.0) return;
+            assetsFor = f.map;
+        }
+        assetsWaitStart = 0;
     }
     // A demo that restarts or seeks backwards starts its tallies over.
     static double lastReplayTime = 0;
