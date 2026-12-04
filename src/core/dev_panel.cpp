@@ -576,12 +576,29 @@ void DevPanel::drawEffectsTab(const Rect& area) {
 
     // Preset controls.
     {
-        const float h = pad * 2 + rowH * 4 + 4;
+        const float h = pad * 2 + rowH * 5 + 4;
         group({gx, y, gw, h}, "Preset");
         float ry = y + pad;
         const float rx = gx + pad, rw = gw - pad * 2;
         bool on = options.getBool("postfx.enabled");
         if (checkbox({rx, ry, rw, rowH}, "Apply effects", on)) applyHookOption("postfx.enabled", on ? "1" : "0");
+        ry += rowH;
+        // One-click cel-shade look: installs the bundled effect and preset on first use.
+        {
+            const bool celLoaded = currentName == "Torch-Cel.ini";
+            bool cel = celLoaded && options.getBool("postfx.enabled");
+            if (checkbox({rx, ry, rw, rowH}, "Cel-shade look (client-only)", cel)) {
+                if (cel) {
+                    if (fx.installBundled("Torch-Cel.ini") && fx.loadPreset("Torch-Cel.ini")) {
+                        applyHookOption("postfx.preset", "Torch-Cel.ini");
+                        applyHookOption("postfx.enabled", "1");
+                    }
+                } else if (celLoaded) {
+                    fx.unload();
+                    applyHookOption("postfx.preset", "");
+                }
+            }
+        }
         ry += rowH;
         keyValueRow({rx, ry, rw, rowH}, "Loaded", currentName, false, 90);
         ry += rowH;

@@ -329,6 +329,10 @@ install(FILES README.md LICENSE scripts/upnp_igd.py torque-dso.js
     DESTINATION share/torch)
 install(FILES config/render-modifiers.datablocks.cfg config/render-modifiers.objects.cfg
     DESTINATION share/torch/config)
+install(FILES config/reshade-shaders/Shaders/TorchCel.fx
+    DESTINATION share/torch/config/reshade-shaders/Shaders)
+install(FILES config/reshade-presets/Torch-Cel.ini config/reshade-presets/Torch-Modern.ini
+    DESTINATION share/torch/config/reshade-presets)
 
 set(CPACK_PACKAGE_NAME "torch")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")

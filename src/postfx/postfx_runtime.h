@@ -71,6 +71,11 @@ public:
     // Compile an effect that the preset does not list (its techniques start
     // off). Takes effect on the next frame.
     void addEffect(const std::string& file);
+    // Copy the effect files and presets that ship with torch (config/reshade-shaders,
+    // config/reshade-presets, found next to the working directory or the install) into
+    // the shaders and presets folders, leaving any file already there alone. True if
+    // `file` (a preset name or an effect path) exists afterwards.
+    bool installBundled(const std::string& presetName);
     std::string presetName() const;       // path of the loaded preset, or empty
     std::string presetDirectory() const;  // where presets are listed from
     bool hasPreset() const { return !presetName().empty(); }

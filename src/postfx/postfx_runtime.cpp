@@ -1183,6 +1183,32 @@ std::vector<std::string> Runtime::listPresets() const {
 }
 
 std::string Runtime::presetName() const { return impl_->presetPath; }
+bool Runtime::installBundled(const std::string& presetName) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> roots = {"config"};
+    std::error_code ec;
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) roots.push_back(exe.parent_path().parent_path() / "share/torch/config");
+    for (const auto& root : roots) {
+        if (!fs::is_directory(root / "reshade-presets", ec)) continue;
+        auto copyTree = [&](const fs::path& from, const fs::path& to) {
+            if (!fs::is_directory(from, ec) || to.empty()) return;
+            for (const auto& entry : fs::recursive_directory_iterator(from, ec)) {
+                if (!entry.is_regular_file()) continue;
+                const fs::path dest = to / fs::relative(entry.path(), from, ec);
+                if (fs::exists(dest, ec)) continue;
+                fs::create_directories(dest.parent_path(), ec);
+                fs::copy_file(entry.path(), dest, ec);
+            }
+        };
+        copyTree(root / "reshade-shaders/Shaders",
+                 impl_->shaderDirs.empty() ? fs::path() : fs::path(impl_->shaderDirs.front()));
+        copyTree(root / "reshade-presets", impl_->presetDir);
+        break;
+    }
+    return fs::exists(fs::path(impl_->presetDir) / presetName, ec);
+}
+
 std::string Runtime::presetDirectory() const { return impl_->presetDir; }
 std::string Runtime::lastError() const { return impl_->error; }
 
