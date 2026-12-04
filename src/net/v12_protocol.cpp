@@ -345,7 +345,7 @@ bool ReceiveWindow::accept(uint16_t sequence, bool packetConnectSequenceBit) {
     if (packetConnectSequenceBit != connectSequenceBit) return false;
     if (!haveSequence) {
         highest = sequence;
-        mask = 0;
+        mask = 1;
         haveSequence = true;
         return true;
     }
@@ -353,14 +353,11 @@ bool ReceiveWindow::accept(uint16_t sequence, bool packetConnectSequenceBit) {
     const uint16_t delta = (uint16_t)((sequence - highest) & 0x1ff);
     if (delta == 0 || delta >= 256) return false;
 
+    // Retail mRecvAckMask: bit n is packet (highest - n), bit 0 the newest.
     // ACK masks are serialized as at most four bytes, so retain only the
     // history the peer can represent on the wire.
-    if (delta >= 32) {
-        mask = 0;
-    } else {
-        mask <<= delta;
-        mask |= 1ull << (delta - 1);
-    }
+    mask = delta >= 32 ? 0 : (mask << delta) & 0xffffffffull;
+    mask |= 1u;
     highest = sequence;
     return true;
 }
@@ -656,37 +653,37 @@ std::vector<ClientEvent> buildRemoteCommandEvents(NetStringTable& strings,
 }
 
 ProtocolResult ProtocolState::processReceived(const DnetHeader& header) {
+    // NetConnection::processRawPacket (retail Linux 0x08106618).
     if (header.connectSequenceBit != (connectSequence & 1)) return {};
     if (header.ackByteCount > 4 || header.packetType == PacketType::Invalid) return {};
 
-    int32_t sequenceDelta = (int32_t)((header.sequence - (lastSeqReceived & 0x1ffu)) & 0x1ffu);
-    if (sequenceDelta > (int32_t)(MaxPacketSequence / 2))
-        sequenceDelta -= MaxPacketSequence;
-    if (sequenceDelta > 0x1f || sequenceDelta < -0x1f) return {};
-    const uint32_t sequence = (uint32_t)((int64_t)lastSeqReceived + sequenceDelta);
+    // A sequence below the last one received wraps forward by 0x200 and
+    // falls outside the 32-packet window: a late packet is refused whole,
+    // never acknowledged, so the peer resends what it carried.
+    uint32_t sequence = header.sequence | (lastSeqReceived & 0xfffffe00u);
+    if (sequence < lastSeqReceived) sequence += MaxPacketSequence;
+    if (sequence > lastSeqReceived + 0x1f) return {};
 
     uint32_t ack = header.highestAck | (highestAcked & 0xfffffe00u);
     if (ack < highestAcked) ack += MaxPacketSequence;
     if (ack > lastSentSequence) return {};
 
+    const uint32_t sequenceDelta = sequence - lastSeqReceived;
     if (gDNetLog && sequenceDelta > 0) {
         for (uint32_t missed = lastSeqReceived + 1; missed < sequence; ++missed) dnetLog("Not recv %d", (int)missed);
         dnetLog("Recv %d %s", (int)sequence, dnetPacketTypeName(header.packetType));
     }
-    if (sequenceDelta > 0) {
-        receiveMask = sequenceDelta >= 32 ? 0 : receiveMask << sequenceDelta;
-        if (header.packetType == PacketType::Data && sequenceDelta <= 32)
-            receiveMask |= 1u << (uint32_t)(sequenceDelta - 1);
-    } else if (sequenceDelta < 0 && header.packetType == PacketType::Data) {
-        receiveMask |= 1u << (uint32_t)(-sequenceDelta - 1);
-    }
+    // mRecvAckMask: bit n is packet (highest - n); bit 0 is this packet,
+    // set only for a data packet.
+    receiveMask <<= sequenceDelta;
+    if (header.packetType == PacketType::Data) receiveMask |= 1u;
 
     ProtocolResult result;
     result.accepted = true;
     for (uint32_t sent = highestAcked + 1; sent <= ack; ++sent) {
-        const uint32_t distance = (ack - sent) & 0x1f;
-        const bool acknowledged = distance == 0 ||
-            (distance <= 32 && (header.ackMask & (1u << (distance - 1))) != 0);
+        // Bit (highestAck - sent) of the peer's mask, bit 0 included: a
+        // packet the peer never saw is reported lost, not delivered.
+        const bool acknowledged = ((header.ackMask >> ((ack - sent) & 0x1f)) & 1u) != 0;
         result.acknowledgements.push_back({sent, acknowledged});
         dnetLog("Ack %d %d", (int)sent, acknowledged ? 1 : 0);
         if (acknowledged)
@@ -695,9 +692,8 @@ ProtocolResult ProtocolState::processReceived(const DnetHeader& header) {
     if (sequence > lastReceivedAckAck + 0x20)
         lastReceivedAckAck = sequence - 0x20;
     highestAcked = ack;
-    const bool dispatch = sequenceDelta > 0 && header.packetType == PacketType::Data;
-    if (sequenceDelta > 0) lastSeqReceived = sequence;
-    result.dispatchData = dispatch;
+    result.dispatchData = sequenceDelta > 0 && header.packetType == PacketType::Data;
+    lastSeqReceived = sequence;
     return result;
 }
 

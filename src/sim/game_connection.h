@@ -147,6 +147,10 @@ public:
     // every server packet goes whole to `onServerPacket` (the demo reader
     // decodes it); moves wait in `moves` until the server acknowledges them.
     std::function<void(const std::vector<uint8_t>&)> onServerPacket;
+    // NetConnection::setLastError on the client: set when the server's
+    // stream could not be read; the net interface then drops the connection
+    // as handleConnectionError does ("Connection error: %s.").
+    std::string packetError;
     enum { MaxMoveCount = 30, MaxMoveQueueSize = 45, MaxMovePacketSends = 4 };
     // getNextMove: dropped while MaxMoveQueueSize moves are unacknowledged.
     bool pushMove(const ClientMoveIn& move);

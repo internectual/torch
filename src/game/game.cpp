@@ -8494,6 +8494,12 @@ void Game::update(float dt) {
                     demoParser->onSendPacketTrigger();
                 } else if (block->type == T2Demo::BlockTypePacket) {
                     PacketData pd = demoParser->parsePacket(block->data.data(), block->data.size(), demoBlocksDone - 1);
+                    // GhostConnection::readPacket: a ghost the client cannot read is
+                    // "Invalid packet." and the connection drops (handled by the net
+                    // interface), instead of a frozen world on a desynced stream.
+                    if (demoLive && liveConnection && liveConnection->packetError.empty() &&
+                        !demoParser->getParseFault().empty())
+                        liveConnection->packetError = "Invalid packet.";
                     if (demoLive && getenv("TORCH_NET_TRACE") && !pd.events.empty()) {
                         // The events a server packet carried (by class), to see how far a join's transfer gets.
                         static int traced = 0;
@@ -14832,7 +14838,14 @@ void Game::startLiveClient(GameConnection& connection) {
     };
     auto send = connection.deliver;
     connection.deliver = [this, send](const std::vector<uint8_t>& packet) {
-        if (demoParser && demoLive) demoParser->appendLiveBlock(T2Demo::BlockTypeSendPacket, nullptr, 0);
+        // Retail records a SendPacket block (mLastSendSeq++) for data packets
+        // only; ping and ack datagrams leave the send sequence alone.
+        if (demoParser && demoLive) {
+            V12BitStream stream(packet.data(), packet.size());
+            V12::DnetHeader header;
+            if (V12::readDnetHeader(stream, header) && header.packetType == V12::PacketType::Data)
+                demoParser->appendLiveBlock(T2Demo::BlockTypeSendPacket, nullptr, 0);
+        }
         if (send) send(packet);
     };
 }
@@ -15081,6 +15094,12 @@ void Game::pumpLiveClient() {
         }
         if (block->type != T2Demo::BlockTypePacket) continue;
         PacketData pd = demoParser->parsePacket(block->data.data(), block->data.size(), demoBlocksDone - 1);
+        // GhostConnection::readPacket: a ghost the client cannot read is
+        // "Invalid packet." and the connection drops (handled by the net
+        // interface), instead of a frozen world on a desynced stream.
+        if (demoLive && liveConnection && liveConnection->packetError.empty() &&
+            !demoParser->getParseFault().empty())
+            liveConnection->packetError = "Invalid packet.";
         bool ghostAlwaysDone = false;
         if (getenv("TORCH_NET_TRACE")) {
             // How far the datablock transfer has got: the count read and the server's index/total.

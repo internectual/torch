@@ -1069,6 +1069,26 @@ void checkTimeouts() {
     }
 }
 
+// GameConnection::handleConnectionError (retail Linux 0x0823c104), client
+// side: "Connection error: %s.", onConnectionToServerLost(reason), then the
+// connection is deleted with the reason in its Disconnect packet.
+void checkPacketErrors() {
+    std::vector<GameConnection*> failed;
+    for (auto& link : gLinks)
+        if (link.serverConnection && link.connection && !link.connection->packetError.empty())
+            failed.push_back(link.connection);
+    for (GameConnection* connection : failed) {
+        NetLink* link = findLink(connection);
+        ScriptObject* object = link ? linkObject(*link) : nullptr;
+        if (!object) continue;
+        const std::string reason = connection->packetError;
+        Console::instance().printf(LogLevel::Info, "Connection error: %s.", reason.c_str());
+        object->internals["__disconnectReason"] = VMValue(reason);
+        execute("onConnectionToServerLost", {VMValue(reason)});
+        if ((link = findLink(connection)) && (object = linkObject(*link))) deleteConnection(object);
+    }
+}
+
 // A connection deleted without going through GameConnection::delete (its
 // group went, or C++ deleted it) still issues its Disconnect.
 void sweepRemovedConnections() {
@@ -1097,6 +1117,7 @@ void netInterfaceProcess(double now) {
     sweepRemovedConnections();
     receiveAll(gPortSocket, true);
     receiveAll(gClientSocket, false);
+    checkPacketErrors();
     checkTimeouts();
     sendMasterHeartbeat();
 }

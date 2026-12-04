@@ -296,14 +296,15 @@ int main() {
     assert((window.acknowledgementMask() & 1u) != 0);
     assert(!window.accept(11, false));
     assert(window.accept(13, false));
-    assert((window.acknowledgementMask() & 2u) != 0);
+    // Retail mRecvAckMask: bit n is packet (13 - n); 12 never arrived.
+    assert(window.acknowledgementMask() == 0xdu);
     assert(!window.accept(12, true));
     V12::ReceiveWindow gapWindow(false);
     assert(gapWindow.accept(10, false));
     assert(gapWindow.accept(44, false));
-    assert(gapWindow.acknowledgementMask() == 0);
-    assert(gapWindow.accept(45, false));
     assert(gapWindow.acknowledgementMask() == 1);
+    assert(gapWindow.accept(45, false));
+    assert(gapWindow.acknowledgementMask() == 3);
 
     V12::ProtocolState protocol(2);
     protocol.noteSentDataPacket();
@@ -324,10 +325,25 @@ int main() {
     protocol.noteSentDataPacket();
     received.highestAck = 2;
     received.ackMask = 0;
+    // Bit 0 is the highest acked packet itself (NetConnection::processRawPacket):
+    // clear means the peer never got packet 2, so it is reported lost.
     auto lostResult = protocol.processReceived(received);
     assert(lostResult.accepted && lostResult.acknowledgements.size() == 1 &&
            lostResult.acknowledgements[0].sequence == 2 &&
-           lostResult.acknowledgements[0].acknowledged);
+           !lostResult.acknowledgements[0].acknowledged);
+    V12::ProtocolState gapProtocol(2);
+    for (int i = 0; i < 4; ++i) gapProtocol.noteSentDataPacket();
+    V12::DnetHeader gapHeader = received;
+    gapHeader.highestAck = 2;
+    gapHeader.ackMask = 0x3;
+    assert(gapProtocol.processReceived(gapHeader).acknowledgements.size() == 2);
+    gapHeader.sequence = 8;
+    gapHeader.highestAck = 4;
+    gapHeader.ackMask = 0x2; // 3 arrived, 4 did not
+    auto gapResult = gapProtocol.processReceived(gapHeader);
+    assert(gapResult.accepted && gapResult.acknowledgements.size() == 2 &&
+           gapResult.acknowledgements[0].sequence == 3 && gapResult.acknowledgements[0].acknowledged &&
+           gapResult.acknowledgements[1].sequence == 4 && !gapResult.acknowledgements[1].acknowledged);
     V12::ProtocolState ordering(0);
     V12::DnetHeader ordered = received;
     ordered.highestAck = 0;
@@ -336,10 +352,20 @@ int main() {
     assert(ordering.processReceived(ordered).dispatchData);
     ordered.sequence = 3;
     assert(ordering.processReceived(ordered).dispatchData);
+    // Packet 2 was lost: the mask acks 3 (bit 0) and 1 (bit 2), never 2.
+    assert(ordering.snapshot().receiveAckMask == 0x5u);
     ordered.sequence = 2;
+    // A packet older than the last one received wraps out of the window and
+    // is refused whole, so it is not acknowledged either.
     const auto lateResult = ordering.processReceived(ordered);
-    assert(lateResult.accepted && !lateResult.dispatchData);
-    assert((ordering.snapshot().receiveAckMask & 1u) != 0);
+    assert(!lateResult.accepted && !lateResult.dispatchData);
+    assert(ordering.snapshot().receiveAckMask == 0x5u);
+    // An ack-only packet moves the window without marking itself received.
+    ordered.sequence = 4;
+    ordered.packetType = V12::PacketType::Ack;
+    assert(!ordering.processReceived(ordered).dispatchData);
+    assert(ordering.snapshot().receiveAckMask == 0xau);
+    ordered.packetType = V12::PacketType::Data;
     auto nativePing = protocol.buildPacket(V12::PacketType::Ping);
     V12BitStream nativePingStream(nativePing.data(), nativePing.size());
     V12::DnetHeader nativePingHeader;
