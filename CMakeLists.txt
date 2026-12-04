@@ -621,6 +621,10 @@ add_test(NAME torch_gl_ops_js COMMAND ${CMAKE_SOURCE_DIR}/tools/gen_gl_ops.py --
 # The Vision web page ships next to the executable (assets/vision/web) and is
 # installed under share/torch; Service::locateWebRoot finds either.
 file(COPY assets/vision DESTINATION ${CMAKE_BINARY_DIR}/assets)
+add_custom_target(vision_assets ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets/vision ${CMAKE_BINARY_DIR}/assets/vision
+    COMMENT "Vision page files")
+add_dependencies(torch vision_assets)
 install(DIRECTORY assets/vision/web DESTINATION share/torch/assets/vision)
 
 add_executable(torch_torque_bit_writer_test

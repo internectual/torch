@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -152,9 +153,11 @@ bool readFormat(GLint internal, GLenum& fmt, GLenum& type) {
 struct SnapOut {
     // Snapshot packets go to the clients that asked for one, in chunks.
     std::vector<uint64_t> to;
+    size_t sent = 0;
     void flush() {
         if (gRes.size() == 0) return;
         const std::string msg = pack(gRes.buf);
+        sent += msg.size();
         for (uint64_t c : to) if (gSink.send) gSink.send(c, msg);
         {
             std::lock_guard<std::mutex> lock(gStatsMutex);
@@ -167,6 +170,46 @@ struct SnapOut {
 };
 
 void emitStateDump(Writer& dst);
+
+void emitProgramUniforms(GLuint id) {
+    GLint active = 0, maxLen = 0;
+    glGetProgramiv(id, GL_ACTIVE_UNIFORMS, &active);
+    glGetProgramiv(id, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLen);
+    std::string name((size_t)std::max(maxLen, 2), '\0');
+    for (GLint k = 0; k < active; ++k) {
+        GLsizei nameLen = 0;
+        GLint size = 0;
+        GLenum utype = 0;
+        glGetActiveUniform(id, (GLuint)k, (GLsizei)name.size(), &nameLen, &size, &utype, &name[0]);
+        const std::string base(name.c_str(), (size_t)nameLen);
+        if (base.rfind("gl_", 0) == 0) continue;
+        std::string stem = base;
+        if (stem.size() > 3 && stem.compare(stem.size() - 3, 3, "[0]") == 0) stem.resize(stem.size() - 3);
+        for (GLint el = 0; el < size; ++el) {
+            const std::string full = size > 1 || base != stem ? stem + "[" + std::to_string(el) + "]" : base;
+            const GLint loc = glGetUniformLocation(id, full.c_str());
+            if (loc < 0) continue;
+            E(OpUniformLoc).u(id).i(loc).s(full);
+            float f[16] = {};
+            GLint iv[4] = {};
+            switch (utype) {
+                case GL_FLOAT: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF1).b(f, 4); break;
+                case GL_FLOAT_VEC2: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF2).b(f, 8); break;
+                case GL_FLOAT_VEC3: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF3).b(f, 12); break;
+                case GL_FLOAT_VEC4: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF4).b(f, 16); break;
+                case GL_FLOAT_MAT4: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformMat4).b(f, 64); break;
+                case GL_INT: case GL_SAMPLER_2D: case GL_SAMPLER_CUBE: case GL_SAMPLER_2D_SHADOW: case GL_BOOL:
+                    glGetUniformiv(id, loc, iv); E(OpUniform).u(id).i(loc).i(UniformI1).b(iv, 4); break;
+                default: break;
+            }
+        }
+    }
+}
+
+// GLSL 4.xx sources (the ReShade effects) have no ES 3.00 form.
+bool esCompatible(const std::string& src) { return src.find("#version 4") == std::string::npos; }
+bool supportedShader(GLenum type) { return type == GL_VERTEX_SHADER || type == GL_FRAGMENT_SHADER; }
+std::set<GLuint> gSkippedShaders;   // compute shaders and the like: WebGL2 has none
 
 void snapshot(SnapOut& out) {
     // Enumerate what the driver holds and describe it as resource ops.
@@ -200,10 +243,22 @@ void snapshot(SnapOut& out) {
             E(OpSamplerParameteri).u(id).i(n).i(v);
         }
         GLfloat an = 0;
+        while (glGetError() != GL_NO_ERROR) {}
         glGetSamplerParameterfv(id, 0x84FE, &an);
         if (glGetError() == GL_NO_ERROR && an > 1.0f) E(OpSamplerParameterf).u(id).i(0x84FE).f(an);
         out.check();
     }
+    // WebGL2 keeps a buffer that is ever bound as an element array apart from every other
+    // target, so the upload below must use the right class: find the index buffers first.
+    std::set<GLuint> elementBuffers;
+    for (GLuint id = 1; id < kMaxId; ++id) {
+        if (!glIsVertexArray(id)) continue;
+        glBindVertexArray(id);
+        if (const GLint e = geti(GL_ELEMENT_ARRAY_BUFFER_BINDING)) elementBuffers.insert((GLuint)e);
+    }
+    glBindVertexArray(0);
+    if (const GLint e = geti(GL_ELEMENT_ARRAY_BUFFER_BINDING)) elementBuffers.insert((GLuint)e);
+    glBindVertexArray(savedVao);
     // Buffers (with contents)
     for (GLuint id = 1; id < kMaxId; ++id) {
         if (!glIsBuffer(id)) continue;
@@ -217,7 +272,7 @@ void snapshot(SnapOut& out) {
             data.resize((size_t)size);
             glGetBufferSubData(GL_COPY_READ_BUFFER, 0, size, &data[0]);
         }
-        E(OpBufferData).u(id).i(size).i(usage).b(data.data(), data.size());
+        E(OpBufferData).u(id).i(elementBuffers.count(id) ? GL_ELEMENT_ARRAY_BUFFER : GL_ARRAY_BUFFER).i(size).i(usage).b(data.data(), data.size());
         out.check();
     }
     glBindBuffer(GL_COPY_READ_BUFFER, savedCopyRead);
@@ -271,6 +326,7 @@ void snapshot(SnapOut& out) {
             E(OpTexParameteri).u(id).i(target).i(n).i(v);
         }
         GLfloat an = 0;
+        while (glGetError() != GL_NO_ERROR) {}   // a stale error would hide the answer below
         glGetTexParameterfv(target, 0x84FE, &an);
         if (glGetError() == GL_NO_ERROR && an > 1.0f) E(OpTexParameterf).u(id).i(target).i(0x84FE).f(an);
         while (glGetError() != GL_NO_ERROR) {}
@@ -287,11 +343,14 @@ void snapshot(SnapOut& out) {
         if (!glIsShader(id)) continue;
         GLint type = 0, len = 0;
         glGetShaderiv(id, GL_SHADER_TYPE, &type);
+        if (!supportedShader((GLenum)type)) { gSkippedShaders.insert(id); continue; }
+        gSkippedShaders.erase(id);
         glGetShaderiv(id, GL_SHADER_SOURCE_LENGTH, &len);
         std::string src((size_t)std::max(len, 1), '\0');
         GLsizei got = 0;
         glGetShaderSource(id, (GLsizei)src.size(), &got, &src[0]);
         src.resize((size_t)got);
+        if (!esCompatible(src)) { gSkippedShaders.insert(id); continue; }
         E(OpCreateShader).u(id).i(type);
         E(OpShaderSource).u(id).s(toEs300(src, type == GL_FRAGMENT_SHADER));
         E(OpCompileShader).u(id);
@@ -304,41 +363,13 @@ void snapshot(SnapOut& out) {
         GLuint shaders[16];
         GLsizei count = 0;
         glGetAttachedShaders(id, 16, &count, shaders);
+        bool usable = true;
+        for (GLsizei k = 0; k < count; ++k) if (gSkippedShaders.count(shaders[k])) usable = false;
+        if (!usable) { E(OpDeleteProgram).u(id); continue; }
         for (GLsizei k = 0; k < count; ++k) E(OpAttachShader).u(id).u(shaders[k]);
         if (!linked) continue;
         E(OpLinkProgram).u(id);
-        GLint active = 0, maxLen = 0;
-        glGetProgramiv(id, GL_ACTIVE_UNIFORMS, &active);
-        glGetProgramiv(id, GL_ACTIVE_UNIFORM_MAX_LENGTH, &maxLen);
-        std::string name((size_t)std::max(maxLen, 2), '\0');
-        for (GLint k = 0; k < active; ++k) {
-            GLsizei nameLen = 0;
-            GLint size = 0;
-            GLenum utype = 0;
-            glGetActiveUniform(id, (GLuint)k, (GLsizei)name.size(), &nameLen, &size, &utype, &name[0]);
-            const std::string base(name.c_str(), (size_t)nameLen);
-            if (base.rfind("gl_", 0) == 0) continue;
-            std::string stem = base;
-            if (stem.size() > 3 && stem.compare(stem.size() - 3, 3, "[0]") == 0) stem.resize(stem.size() - 3);
-            for (GLint el = 0; el < size; ++el) {
-                const std::string full = size > 1 || base != stem ? stem + "[" + std::to_string(el) + "]" : base;
-                const GLint loc = glGetUniformLocation(id, full.c_str());
-                if (loc < 0) continue;
-                E(OpUniformLoc).u(id).i(loc).s(full);
-                float f[16] = {};
-                GLint iv[4] = {};
-                switch (utype) {
-                    case GL_FLOAT: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF1).b(f, 4); break;
-                    case GL_FLOAT_VEC2: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF2).b(f, 8); break;
-                    case GL_FLOAT_VEC3: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF3).b(f, 12); break;
-                    case GL_FLOAT_VEC4: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformF4).b(f, 16); break;
-                    case GL_FLOAT_MAT4: glGetUniformfv(id, loc, f); E(OpUniform).u(id).i(loc).i(UniformMat4).b(f, 64); break;
-                    case GL_INT: case GL_SAMPLER_2D: case GL_SAMPLER_CUBE: case GL_SAMPLER_2D_SHADOW: case GL_BOOL:
-                        glGetUniformiv(id, loc, iv); E(OpUniform).u(id).i(loc).i(UniformI1).b(iv, 4); break;
-                    default: break;
-                }
-            }
-        }
+        emitProgramUniforms(id);
         out.check();
     }
     // Vertex array objects
@@ -513,6 +544,7 @@ void beginPacket() {
     if (!fresh.empty()) {
         on = false;
         initTracker();
+        const auto snapStart = std::chrono::steady_clock::now();
         SnapOut out;
         out.to = fresh;
         // The canvas size first, so the page can size its drawing buffer.
@@ -520,6 +552,9 @@ void beginPacket() {
         gRes.i32(gW);
         gRes.i32(gH);
         snapshot(out);
+        Console::instance().printf(LogLevel::Info, "Vision: web player snapshot for %zu client(s): %.1f MB sent in %.0f ms",
+                                   fresh.size(), (double)out.sent / (1024.0 * 1024.0),
+                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapStart).count());
         {
             std::lock_guard<std::mutex> lock(gMutex);
             for (Client& c : gClients)
@@ -740,24 +775,41 @@ void del(int kind, GLsizei n, const GLuint* ids) {
         if (kind == 4 && T.rbo == id) T.rbo = 0;
     }
 }
-void createShader(GLuint id, GLenum type) { if (!ok()) return; E(OpCreateShader).u(id).i(type); }
-void shaderSource(GLuint id, GLsizei count, const GLchar* const* strings, const GLint* lengths) {
+void createShader(GLuint id, GLenum type) {
     if (!ok()) return;
+    if (!supportedShader(type)) { gSkippedShaders.insert(id); return; }
+    gSkippedShaders.erase(id);
+    E(OpCreateShader).u(id).i(type);
+}
+void shaderSource(GLuint id, GLsizei count, const GLchar* const* strings, const GLint* lengths) {
+    if (!ok() || gSkippedShaders.count(id)) return;
     std::string src;
     for (GLsizei k = 0; k < count; ++k) {
         if (!strings[k]) continue;
         if (lengths && lengths[k] >= 0) src.append(strings[k], (size_t)lengths[k]);
         else src += strings[k];
     }
+    if (!esCompatible(src)) {
+        gSkippedShaders.insert(id);
+        E(OpDeleteShader).u(id);
+        return;
+    }
     GLint type = 0;
     glGetShaderiv(id, GL_SHADER_TYPE, &type);
     E(OpShaderSource).u(id).s(toEs300(src, type == GL_FRAGMENT_SHADER));
 }
-void compileShader(GLuint id) { if (!ok()) return; E(OpCompileShader).u(id); }
-void deleteShader(GLuint id) { if (!ok()) return; E(OpDeleteShader).u(id); }
+void compileShader(GLuint id) { if (!ok() || gSkippedShaders.count(id)) return; E(OpCompileShader).u(id); }
+void deleteShader(GLuint id) { if (!ok()) return; if (!gSkippedShaders.erase(id)) E(OpDeleteShader).u(id); }
 void createProgram(GLuint id) { if (!ok()) return; E(OpCreateProgram).u(id); }
-void attachShader(GLuint p, GLuint s) { if (!ok()) return; E(OpAttachShader).u(p).u(s); }
-void linkProgram(GLuint p) { if (!ok()) return; E(OpLinkProgram).u(p); }
+void attachShader(GLuint p, GLuint s) { if (!ok() || gSkippedShaders.count(s)) return; E(OpAttachShader).u(p).u(s); }
+void linkProgram(GLuint p) {
+    if (!ok()) return;
+    E(OpLinkProgram).u(p);
+    // The values torch's shaders give their uniforms (initializers) reach the page here.
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    if (linked) emitProgramUniforms(p);
+}
 void deleteProgram(GLuint p) { if (!ok()) return; E(OpDeleteProgram).u(p); if (T.prog == p) T.prog = 0; }
 void uniformLoc(GLuint prog, GLint loc, const GLchar* name) { if (!ok()) return; E(OpUniformLoc).u(prog).i(loc).s(name ? name : ""); }
 
@@ -844,14 +896,14 @@ void bufferData(GLenum t, GLsizeiptr size, const void* data, GLenum usage) {
     if (!ok()) return;
     const GLuint buf = boundBuffer(t);
     if (!buf) return;
-    E(OpBufferData).u(buf).i((int64_t)size).i(usage).b(data, data ? (size_t)size : 0);
+    E(OpBufferData).u(buf).i(t).i((int64_t)size).i(usage).b(data, data ? (size_t)size : 0);
     maybeFlush();
 }
 void bufferSubData(GLenum t, GLintptr off, GLsizeiptr size, const void* data) {
     if (!ok() || !data) return;
     const GLuint buf = boundBuffer(t);
     if (!buf) return;
-    E(OpBufferSubData).u(buf).i((int64_t)off).b(data, (size_t)size);
+    E(OpBufferSubData).u(buf).i(t).i((int64_t)off).b(data, (size_t)size);
     maybeFlush();
 }
 void vertexAttribPointer(GLuint idx, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void* ptr) {

@@ -45,7 +45,7 @@ const OpInfo kOps[] = {
     {OpFramebufferTexture2D, "FramebufferTexture2D", "iiiii", true},
     {OpFramebufferRenderbuffer, "FramebufferRenderbuffer", "iiii", true},
     {OpDrawBuffers, "DrawBuffers", "iI", true}, {OpReadBufferFbo, "ReadBufferFbo", "ii", true},
-    {OpBufferData, "BufferData", "iiib", true}, {OpBufferSubData, "BufferSubData", "iib", true},
+    {OpBufferData, "BufferData", "iiiib", true}, {OpBufferSubData, "BufferSubData", "iiib", true},
     {OpVertexAttribPointer, "VertexAttribPointer", "iiiiiiii", true},
     {OpEnableVertexAttrib, "EnableVertexAttrib", "ii", true},
     {OpDisableVertexAttrib, "DisableVertexAttrib", "ii", true},
@@ -156,7 +156,50 @@ std::string toEs300(const std::string& src, bool isFragment) {
         out = "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n"
               "precision highp samplerCube;\nprecision highp sampler2DShadow;\n" + out;
     (void)isFragment;
-    return out;
+    // ES 3.00 forbids initializers on uniforms (the value torch's shader gives a uniform
+    // reaches the page as an ordinary uniform op after link) and layout(binding=N).
+    std::string fixed;
+    size_t at = 0;
+    while (at < out.size()) {
+        size_t eol = out.find('\n', at);
+        std::string line = out.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+        at = eol == std::string::npos ? out.size() : eol + 1;
+        size_t first = line.find_first_not_of(" \t");
+        if (first != std::string::npos) {
+            // layout(binding = N) goes; layout(binding = N, other) keeps the rest
+            const size_t lay = line.find("layout");
+            if (lay != std::string::npos) {
+                const size_t open = line.find('(', lay), close = line.find(')', lay);
+                const size_t bind = line.find("binding", lay);
+                if (open != std::string::npos && close != std::string::npos && bind != std::string::npos && bind > open && bind < close) {
+                    std::string inner = line.substr(open + 1, close - open - 1);
+                    std::string kept;
+                    size_t p = 0;
+                    while (p <= inner.size()) {
+                        size_t comma = inner.find(',', p);
+                        std::string part = inner.substr(p, comma == std::string::npos ? std::string::npos : comma - p);
+                        while (!part.empty() && part.front() == ' ') part.erase(part.begin());
+                        while (!part.empty() && part.back() == ' ') part.pop_back();
+                        if (part.find("binding") == std::string::npos && !part.empty()) kept += (kept.empty() ? "" : ", ") + part;
+                        if (comma == std::string::npos) break;
+                        p = comma + 1;
+                    }
+                    std::string rest = line.substr(close + 1);
+                    while (!rest.empty() && rest.front() == ' ') rest.erase(rest.begin());
+                    line = line.substr(0, lay) + (kept.empty() ? "" : "layout(" + kept + ") ") + rest;
+                    first = line.find_first_not_of(" \t");
+                }
+            }
+            if (first != std::string::npos && line.compare(first, 8, "uniform ") == 0) {
+                const size_t eq = line.find('=', first), semi = line.find(';', first);
+                if (eq != std::string::npos && semi != std::string::npos && eq < semi) line = line.substr(0, eq) + line.substr(semi);
+                while (!line.empty() && line.size() > 1 && line[line.size() - 2] == ' ' && line.back() == ';') line.erase(line.size() - 2, 1);
+            }
+        }
+        fixed += line;
+        fixed += '\n';
+    }
+    return fixed;
 }
 
 } // namespace GLS

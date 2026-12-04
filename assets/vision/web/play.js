@@ -7,6 +7,8 @@ const canvas = $('c'), hud = $('hud'), msg = $('msg'), hint = $('hint');
 const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: true, stencil: true, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
 if (!gl) { hud.textContent = 'WebGL2 is not available in this browser'; throw new Error('no WebGL2'); }
 
+const DEBUG = new URLSearchParams(location.search).has('debug');
+let debugBudget = 60;
 const OPS = new Map(GL_OPS.map(([id, name, sig, res]) => [id, { name, sig, res }]));
 const GL = (n) => gl[n];
 const anisotropy = gl.getExtension('EXT_texture_filter_anisotropic');
@@ -17,8 +19,9 @@ gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 const SCRATCH_UNIT = Math.min(31, gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS) - 1);
 
 // ---- the mirror's objects, by the native ids torch uses ---------------------------------
+const texInfo = new Map();
 const tex = new Map(), buf = new Map(), vao = new Map(), fbo = new Map(), rbo = new Map(), smp = new Map(), shd = new Map(), prg = new Map();
-const cur = { unit: 0, vao: null, array: null, drawFbo: null, readFbo: null, program: null, rbo: null };
+const cur = { unit: 0, elem0: null, vao: null, array: null, drawFbo: null, readFbo: null, program: null, rbo: null };
 let suppress = false;
 const warned = new Set();
 const warn = (key, text) => { if (!warned.has(key)) { warned.add(key); console.warn('torch player:', text); } };
@@ -79,6 +82,19 @@ function withFramebuffer(id, fn) {
     fn(f);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, cur.drawFbo);
 }
+function withBufferTarget(target, b, fn) {
+    if (target === gl.ELEMENT_ARRAY_BUFFER) {
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b);
+        fn(gl.ELEMENT_ARRAY_BUFFER);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cur.elem0);
+        gl.bindVertexArray(cur.vao);
+    } else {
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, b);
+        fn(gl.COPY_WRITE_BUFFER);
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
+    }
+}
 function withVao(id, fn) {
     gl.bindVertexArray(obj(vao, id));
     fn();
@@ -129,6 +145,7 @@ const handlers = {
     BindBuffer(t, id) {
         const b = obj(buf, id);
         if (t === 0x8892) cur.array = b;
+        if (t === 0x8893 && !cur.vao) cur.elem0 = b;
         gl.bindBuffer(t, b);
     },
     ActiveTexture(u) { cur.unit = u - 0x84C0; gl.activeTexture(u); },
@@ -175,6 +192,7 @@ const handlers = {
     UniformLoc(p, loc, name) { const P = prg.get(p); if (P) P.locs.set(loc, gl.getUniformLocation(P.prog, name)); },
     TexImage2D(id, target, level, internal, w, h, border, format, type, data) {
         const f = fixFormat(internal, format, type);
+        { let ti = texInfo.get(id); if (!ti) texInfo.set(id, ti = { levels: {} }); ti.levels[target + ':' + level] = [w, h, internal, data.length]; }
         withTexture(id, target, () => gl.texImage2D(target, level, f.internal, w, h, 0, f.format, f.type, pixelArray(data, f.type, type, internal)));
     },
     TexSubImage2D(id, target, level, x, y, w, h, format, type, data) {
@@ -222,17 +240,17 @@ const handlers = {
         gl.readBuffer(mode);
         gl.bindFramebuffer(gl.READ_FRAMEBUFFER, cur.readFbo);
     },
-    BufferData(id, size, usage, data) {
+    // WebGL2 keeps a buffer that has been bound as an ELEMENT_ARRAY_BUFFER apart from all other
+    // targets, so an upload uses the class the game used (a copy target for vertex data; the
+    // element target, with no vertex array attached, for index data).
+    BufferData(id, target, size, usage, data) {
         const b = obj(buf, id);
         if (!b) return;
-        gl.bindBuffer(gl.COPY_WRITE_BUFFER, b);
-        if (data.length) gl.bufferData(gl.COPY_WRITE_BUFFER, data, usage); else gl.bufferData(gl.COPY_WRITE_BUFFER, size, usage);
+        withBufferTarget(target, b, (t) => { if (data.length) gl.bufferData(t, data, usage); else gl.bufferData(t, size, usage); });
     },
-    BufferSubData(id, offset, data) {
+    BufferSubData(id, target, offset, data) {
         const b = obj(buf, id);
-        if (!b) return;
-        gl.bindBuffer(gl.COPY_WRITE_BUFFER, b);
-        gl.bufferSubData(gl.COPY_WRITE_BUFFER, offset, data);
+        if (b) withBufferTarget(target, b, (t) => gl.bufferSubData(t, offset, data));
     },
     VertexAttribPointer(v, idx, size, type, norm, stride, offset, b) {
         withVao(v, () => { gl.bindBuffer(gl.ARRAY_BUFFER, obj(buf, b)); gl.vertexAttribPointer(idx, size, type, !!norm, stride, offset); });
@@ -302,6 +320,11 @@ function replay(u8) {
         if (!h) { warn('op' + id, 'no handler for ' + info.name); continue; }
         try { h(...args); } catch (e) { warn('ex' + info.name, info.name + ' failed: ' + e); }
         stats.ops++;
+        if (DEBUG) {
+            const e = gl.getError();
+            if (e !== gl.NO_ERROR && debugBudget-- > 0)
+                console.log('GLERR 0x' + e.toString(16) + ' after ' + info.name + '(' + args.map((a) => (a && a.length !== undefined && typeof a !== 'string' ? '[' + a.length + ']' : a)).join(', ') + ') vao=' + !!obj(vao, args[0]) + ' buf=' + !!obj(buf, args[1]) + ' arrayBound=' + (gl.getParameter(gl.ARRAY_BUFFER_BINDING) === obj(buf, args[1])) + ' cw=' + (gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING) === obj(buf, args[1])) + ' cr=' + (gl.getParameter(gl.COPY_READ_BUFFER_BINDING) === obj(buf, args[1])) + ' attrib=' + (() => { const b = obj(buf, args[1]); gl.bindVertexArray(obj(vao, args[0])); const r = []; for (let i = 0; i < 8; i++) if (gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === b) r.push(i); gl.bindVertexArray(cur.vao); return r.join('/') || 'none'; })() + ' ubo=' + (gl.getParameter(gl.UNIFORM_BUFFER_BINDING) === obj(buf, args[1])) + ' program=' + (cur.program ? [...prg.entries()].find(([, v]) => v === cur.program)?.[0] : null));
+        }
     }
     const err = gl.getError();
     if (err !== gl.NO_ERROR) { stats.glErrors++; warn('glerr' + err, 'WebGL error 0x' + err.toString(16) + ' after a packet'); while (gl.getError() !== gl.NO_ERROR) {} }
@@ -334,8 +357,11 @@ function connect() {
         const u8 = new Uint8Array(e.data);
         stats.bytes += u8.byteLength;
         chain = chain.then(async () => {
+            const t0 = performance.now();
             const body = u8[0] === 1 ? await inflate(u8.subarray(1)) : u8.subarray(1);
+            const t1 = performance.now();
             replay(body);
+            if (body.byteLength > 1 << 20) console.log('packet ' + (u8.byteLength >> 10) + ' KB -> ' + (body.byteLength >> 10) + ' KB: inflate ' + (t1 - t0).toFixed(0) + ' ms, replay ' + (performance.now() - t1).toFixed(0) + ' ms');
             setMessage('');
         }).catch((err) => console.error('torch player:', err));
     };
@@ -434,5 +460,5 @@ setInterval(() => {
 }, 500);
 
 // Test hooks (the e2e script reads these).
-window.__torchPlayer = { stats, canvas, gl, state: () => ({ control, relative, mode }) };
+window.__torchPlayer = { texInfo, tex, smp, prg, buf, vao, fbo, stats, canvas, gl, state: () => ({ control, relative, mode }) };
 connect();

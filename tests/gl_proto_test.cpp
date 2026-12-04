@@ -142,24 +142,57 @@ static void shaders() {
             CHECK(es.find("void main") != std::string::npos);
             // deterministic
             CHECK(toEs300(src, frag) == es);
-            // nothing but the header and the removed lines changed
+            // every line that is not a uniform/layout line survives unchanged, in order
             const std::string body = es.substr(es.find("sampler2DShadow;\n") + 17);
             const size_t eol = src.find('\n', src.find("#version 330"));
-            std::string expectBody = src.substr(eol + 1);
-            expectBody = std::regex_replace(expectBody, std::regex("[ \t]*#extension[^\n]*\n"), "");
-            if (expectBody.empty() || expectBody.back() != '\n') expectBody += '\n';  // the translator ends every line
-            CHECK(body == expectBody);
+            auto keep = [](const std::string& text) {
+                std::vector<std::string> out;
+                std::stringstream ss(text);
+                std::string line;
+                while (std::getline(ss, line)) {
+                    const size_t f = line.find_first_not_of(" \t");
+                    if (f == std::string::npos) { out.push_back(line); continue; }
+                    if (line.compare(f, 10, "#extension") == 0 || line.compare(f, 8, "uniform ") == 0 || line.find("layout") != std::string::npos) continue;
+                    out.push_back(line);
+                }
+                return out;
+            };
+            CHECK(keep(body) == keep(src.substr(eol + 1)));
         }
     }
     printf("translated %d shaders\n", total);
     CHECK(total >= 12);
     // a source without a #version line still gets one
     CHECK(toEs300("void main(){}", false).rfind("#version 300 es", 0) == 0);
+    // ES 3.00 forbids uniform initializers and layout(binding)
+    {
+        const std::string es = toEs300("#version 330 core\nuniform bool uUse = false;\nuniform vec4 uC[2] = vec4[2](vec4(0), vec4(1));\n"
+                                       "layout(binding = 0) uniform sampler2D s;\nlayout(binding = 1, std140) uniform B { vec4 v; };\nvoid main(){}\n", true);
+        CHECK(es.find("uniform bool uUse;") != std::string::npos);
+        CHECK(es.find("uniform vec4 uC[2];") != std::string::npos);
+        CHECK(es.find("= false") == std::string::npos && es.find("binding") == std::string::npos);
+        CHECK(es.find("uniform sampler2D s;") != std::string::npos);
+        CHECK(es.find("layout(std140) uniform B") != std::string::npos);
+    }
     // a desktop-only extension line is dropped
     CHECK(toEs300("#version 330 core\n#extension GL_ARB_foo : enable\nvoid main(){}\n", true).find("GL_ARB_foo") == std::string::npos);
 }
 
-int main() {
+// --dump-es DIR writes every translated shader (n.vert / n.frag) for a WebGL2 compile check.
+static void dumpEs(const std::string& dir) {
+    const char* files[] = {"src/render/shader.cpp", "src/render/projected_shadows.cpp", "src/core/platform.cpp", "src/game/game.cpp",
+                           "src/render/terrain.cpp", "src/render/gui_renderer.cpp", "src/render/renderer.cpp"};
+    int n = 0;
+    for (const char* file : files)
+        for (const std::string& src : shadersIn(file)) {
+            const bool vertex = src.find("gl_Position") != std::string::npos;
+            std::ofstream(dir + "/" + std::to_string(n++) + (vertex ? ".vert" : ".frag")) << toEs300(src, !vertex);
+        }
+    printf("wrote %d shaders to %s\n", n, dir.c_str());
+}
+
+int main(int argc, char** argv) {
+    if (argc > 2 && std::string(argv[1]) == "--dump-es") { dumpEs(argv[2]); return 0; }
     roundTrip();
     pixels();
     shaders();
