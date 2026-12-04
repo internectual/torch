@@ -154,6 +154,7 @@ set(TORCH_FILESYSTEM_TEST_SOURCES
 )
 
 set(TORCH_ENGINE_SOURCES
+    src/vision/vision_host.cpp
     src/stb_image_impl.cpp
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
@@ -580,6 +581,14 @@ foreach(recording Katabatic_TWL_SH_vs_OHM SES_Divinity ZProtoSS_Katabatic_2002 X
         COMMAND torch_demo_snapshot_test $ENV{HOME}/.torch/base/recordings/${recording}.rec)
     set_tests_properties(torch_demo_24834_${recording} PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
 endforeach()
+
+add_executable(torch_vision_host_test
+    tests/vision_host_test.cpp
+    src/vision/vision_host.cpp
+)
+target_include_directories(torch_vision_host_test PRIVATE src)
+target_link_libraries(torch_vision_host_test PRIVATE Threads::Threads)
+add_test(NAME torch_vision_host COMMAND torch_vision_host_test)
 
 add_executable(torch_torque_bit_writer_test
     tests/torque_bit_writer_test.cpp
