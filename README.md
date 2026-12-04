@@ -197,6 +197,11 @@ no difference.
 `config/reshade-presets/Torch-Modern.ini` is a ready-made post-processing
 preset (SMAA plus mild contrast-adaptive sharpening); see its header for setup.
 
+`config/reshade-presets/Torch-Cel.ini` (with `config/reshade-shaders/Shaders/TorchCel.fx`) is a
+cartoon look: depth-based ink outlines plus colour posterizing. It is screen-space only, so no game
+file changes (safe on crctextures servers), client-only, and it adds no visibility advantage. Its
+header lists the setup; `postfx_enable 0` turns it off.
+
 ## Game data and configuration
 
 Torch needs an existing Tribes 2 installation. Without an override it looks
