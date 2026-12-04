@@ -18,6 +18,17 @@
 #include <cctype>
 #include <algorithm>
 #include <memory>
+
+// Log prefix for the reader's free helpers, which have no parser at hand:
+// "Net" while a live connection's packet is decoded, "Demo" otherwise.
+static thread_local const char* t_logTag = "Demo";
+namespace {
+struct LogTagScope {
+    const char* saved;
+    explicit LogTagScope(const char* tag) : saved(t_logTag) { t_logTag = tag; }
+    ~LogTagScope() { t_logTag = saved; }
+};
+}
 #include <sstream>
 #include <zlib.h>
 
@@ -427,7 +438,7 @@ void GhostTracker::createGhost(int index, int classId, const std::string& cn) {
         ? V12::ghostClassName((size_t)classId) : nullptr;
     if (index >= T2Demo::MaxGhostCount || index < 0 || classId < 0 || classId >= 128) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: rejecting invalid ghost index/class (%d/%d)", index, classId);
+            "%s: rejecting invalid ghost index/class (%d/%d)", t_logTag, index, classId);
         return;
     }
     GhostEntry e;
@@ -868,7 +879,7 @@ void DemoParser::readEventStartBlock(BitStream& bs) {
             // Without a decoder the payload length is unknown; the rest of the
             // start block cannot be read reliably.
             Console::instance().printf(LogLevel::Error,
-                "Demo: unsupported start-block event class=%d at bit=%d",
+                "%s: unsupported start-block event class=%d at bit=%d", logTag(),
                 ev.classId, ev.dataBitsStart);
             bs.fail();
             break;
@@ -900,7 +911,7 @@ bool DemoParser::readGhostStartBlock(BitStream& bs, bool useIBTracker) {
         gu.updateBitsStart = bs.getCurPos();
         if (!readGhostClassData(bs, gu.classId, true, Vec3{}, entry)) {
             Console::instance().printf(LogLevel::Error,
-                "Demo: unsupported initial ghost class %d (%s)",
+                "%s: unsupported initial ghost class %d (%s)", logTag(),
                 gu.classId, cn.c_str());
             return false;
         }
@@ -910,7 +921,7 @@ bool DemoParser::readGhostStartBlock(BitStream& bs, bool useIBTracker) {
     }
     if (bs.isError()) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: ghost loop exhausted at bit %d after %d ghosts (last %d/%d)",
+            "%s: ghost loop exhausted at bit %d after %d ghosts (last %d/%d)", logTag(),
             bs.getCurPos(), created, lastGhostIndex, lastGhostClass);
         return false;
     }
@@ -924,7 +935,7 @@ static bool readInitialControlPacket(BitStream& bs, const GhostEntry& ghost,
                                      float& viewYaw, float& viewPitch, Vec3& compressionPoint) {
     if (ghost.classId != 4 && ghost.classId != 25) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: initial control packet parser missing for class %d (%s)",
+            "%s: initial control packet parser missing for class %d (%s)", t_logTag,
             ghost.classId, ghost.className.c_str());
         return false;
     }
@@ -998,7 +1009,7 @@ bool DemoParser::readSimDataBlockEvent(BitStream& bs) {
         const int mapped = mapLegacyDemoDataBlock(header.classId);
         if (mapped < 0) {
             Console::instance().printf(LogLevel::Error,
-                "Demo: unverified 24834 datablock class %u", header.classId);
+                "%s: unverified 24834 datablock class %u", logTag(), header.classId);
             return false;
         }
         header.classId = static_cast<uint32_t>(mapped);
@@ -1019,7 +1030,7 @@ bool DemoParser::readSimDataBlockEvent(BitStream& bs) {
     if (!V12::readDataBlockPayload(payload, header.classId, &decoded, bs.legacy24834()) || payload.failed()) {
         const char* className = V12::dataBlockClassName(header.classId - T2Demo::DataBlockClassFirst);
         Console::instance().printf(LogLevel::Error,
-            "Demo: unsupported or malformed datablock class %u %s",
+            "%s: unsupported or malformed datablock class %u %s", logTag(),
             header.classId, className ? className : "");
         return false;
     }
@@ -1073,7 +1084,7 @@ bool DemoParser::readDataBlocks(BitStream& bs) {
     while (bs.readFlag()) {
         if (++count > 4096) {
             Console::instance().printf(LogLevel::Error,
-                "Demo: too many initial datablocks");
+                "%s: too many initial datablocks", logTag());
             return false;
         }
         // The outer flag is the event list entry.
@@ -1096,11 +1107,12 @@ const std::string& DemoParser::getPlayerNameForSkin(const std::string& skin) con
 }
 
 bool DemoParser::readInitialBlock(const uint8_t* data, size_t size, uint32_t protocolVersion) {
+    LogTagScope logTagScope(logTag());
     BitStream bs(data, size);
     bs.setLegacy24834(protocolVersion == T2Demo::Legacy24834Tag);
     auto fail = [&](const char* stage) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: initial block parse failed at %s (bit %d/%d)",
+            "%s: initial block parse failed at %s (bit %d/%d)", logTag(),
             stage, bs.getCurPos(), bs.getMaxPos());
         return false;
     };
@@ -1110,13 +1122,13 @@ bool DemoParser::readInitialBlock(const uint8_t* data, size_t size, uint32_t pro
     readTaggedStrings(bs);
     const uint32_t expectedDataBlocks = bs.readU32();
     Console::instance().printf(LogLevel::Debug,
-        "Demo: initial tagged strings=%zu expected datablocks=%u bit=%d",
+        "%s: initial tagged strings=%zu expected datablocks=%u bit=%d", logTag(),
         initialBlock.taggedStrings.size(), expectedDataBlocks, bs.getCurPos());
     if (expectedDataBlocks > 4096) return fail("datablock count");
     if (!readDataBlocks(bs)) return fail("datablocks");
     if ((uint32_t)initialBlock.dataBlockCount != expectedDataBlocks) {
         Console::instance().printf(LogLevel::Warn,
-            "Demo: datablock count header=%u entries=%d",
+            "%s: datablock count header=%u entries=%d", logTag(),
             expectedDataBlocks, initialBlock.dataBlockCount);
     }
 
@@ -2411,8 +2423,8 @@ void DemoParser::readEvents(BitStream& bs, std::vector<NetEventInfo>& outEvents,
             // Event payloads are not length-delimited. Do not consume a guessed
             // base payload or reinterpret its bits as the next event/ghost.
             Console::instance().printf(LogLevel::Error,
-                "Demo: unsupported event payload class=%d name='%s' at bit=%d "
-                "(previous class=%d bits=%d-%d); packet parsing stopped",
+                "%s: unsupported event payload class=%d name='%s' at bit=%d "
+                "(previous class=%d bits=%d-%d); packet parsing stopped", logTag(),
                 ev.classId, ev.eventName.empty() ? "<unknown>" : ev.eventName.c_str(),
                 ev.dataBitsStart,
                 outEvents.empty() ? -1 : (int)outEvents.back().classId,
@@ -4050,7 +4062,7 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial, const
             const int colorCount = bs.readS32();
             if (colorCount < 0 || colorCount > 3) {
                 Console::instance().printf(LogLevel::Error,
-                    "Demo: invalid precipitation color count %d", colorCount);
+                    "%s: invalid precipitation color count %d", t_logTag, colorCount);
                 return false;
             }
             for (int i = 0; i < colorCount; ++i) {
@@ -4140,8 +4152,8 @@ static bool readGhostClassData(BitStream& bs, int classId, bool isInitial, const
 
     if (!known) {
         Console::instance().printf(LogLevel::Warn,
-            "Demo: unsupported ghost payload class=%d name='%s' initial=%d bit=%d; "
-            "payload left unconsumed",
+            "%s: unsupported ghost payload class=%d name='%s' initial=%d bit=%d; "
+            "payload left unconsumed", t_logTag,
             classId, cn.empty() ? "<unknown>" : cn.c_str(), isInitial ? 1 : 0,
             bs.getCurPos());
         return false;
@@ -4169,7 +4181,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
     int idSize = bs.readInt(3) + 3;
     if (bs.isError() || idSize > T2Demo::GhostIdBitSize) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: malformed ghost section seq=%d at bit=%d: invalid id width=%d",
+            "%s: malformed ghost section seq=%d at bit=%d: invalid id width=%d", logTag(),
             seqNumber, bs.getCurPos(), idSize);
         return;
     }
@@ -4196,7 +4208,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
             gu.classId = readDemoGhostClass(bs);
             if (!V12::ghostClassName((size_t)gu.classId))
                 Console::instance().printf(LogLevel::Error,
-                    "Demo: first unknown packet ghost seq=%d index=%d class=%d bit=%d",
+                    "%s: first unknown packet ghost seq=%d index=%d class=%d bit=%d", logTag(),
                     seqNumber, gu.index, gu.classId, bs.getCurPos());
             std::string cn;
             if (const char* name = V12::ghostClassName((size_t)gu.classId)) cn = name;
@@ -4221,8 +4233,8 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
         if (!known) {
             if (isNew) ghostTracker.deleteGhost(gu.index);
             Console::instance().printf(LogLevel::Error,
-                "Demo: stopped ghost section block=%d seq=%d index=%d class=%d at bit=%d "
-                "(previous index=%d class=%d bits=%d-%d); unknown payload boundary",
+                "%s: stopped ghost section block=%d seq=%d index=%d class=%d at bit=%d "
+                "(previous index=%d class=%d bits=%d-%d); unknown payload boundary", logTag(),
                 parsingBlockIndex_, seqNumber, gu.index, gu.classId, gu.updateBitsStart,
                 outGhosts.empty() ? -1 : outGhosts.back().index,
                 outGhosts.empty() ? -1 : outGhosts.back().classId,
@@ -4241,13 +4253,13 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
     if (bs.isError()) {
         const bool known = failIndex >= 0 && failIndex < 1024;
         Console::instance().printf(LogLevel::Error,
-            "Demo: ghost %d history: created at packet %d, deleted at packet %d, reset at packet %d, now packet %d, %d ghosts tracked",
+            "%s: ghost %d history: created at packet %d, deleted at packet %d, reset at packet %d, now packet %d, %d ghosts tracked", logTag(),
             failIndex, known ? ghostCreatedSeq_[failIndex] : -1, known ? ghostDeletedSeq_[failIndex] : -1,
             ghostResetSeq_, packetsSeen_, (int)ghostTracker.getAllIndices().size());
         const char* failName = failClass >= 0 ? V12::ghostClassName((size_t)failClass) : nullptr;
         Console::instance().printf(LogLevel::Error,
-            "Demo: malformed ghost section seq=%d at bit=%d/%d after %zu updates "
-            "(reading index=%d class=%d %s %s from bit %d; previous index=%d class=%d %s bits %d-%d)",
+            "%s: malformed ghost section seq=%d at bit=%d/%d after %zu updates "
+            "(reading index=%d class=%d %s %s from bit %d; previous index=%d class=%d %s bits %d-%d)", logTag(),
             seqNumber, bs.getCurPos(), bs.getMaxPos(), outGhosts.size(), failIndex, failClass,
             failName ? failName : "?", failNew ? "create" : "update", failStart,
             outGhosts.empty() ? -1 : outGhosts.back().index, outGhosts.empty() ? -1 : outGhosts.back().classId,
@@ -4257,7 +4269,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
             outGhosts.empty() ? -1 : outGhosts.back().updateBitsEnd);
     } else if ((int)outGhosts.size() >= maxGhosts) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: ghost section seq=%d exceeded %d updates at bit=%d",
+            "%s: ghost section seq=%d exceeded %d updates at bit=%d", logTag(),
             seqNumber, maxGhosts, bs.getCurPos());
     }
 }
@@ -4301,7 +4313,7 @@ void DemoParser::recordParseFault(const char* stage, int blockIndex) {
     if (!parseFault_.empty()) return;
     parseFault_ = std::string(stage) + " section failed at block " + std::to_string(blockIndex);
     Console::instance().printf(LogLevel::Error,
-        "Demo: parse fault (%s); later packets are dropped", parseFault_.c_str());
+        "%s: parse fault (%s); later packets are dropped", logTag(), parseFault_.c_str());
 }
 
 void DemoParser::applyRecordedCommandHud(const PacketData& packet, double seconds) {
@@ -4351,6 +4363,7 @@ void DemoParser::applyRecordedCommandHud(const PacketData& packet, double second
 }
 
 PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIndex) {
+    LogTagScope logTagScope(logTag());
     parsingBlockIndex_ = blockIndex;
     s_packetTime = blockIndex >= 0 ? playbackEventTime(blockIndex) : 0.0f;
     PacketData pd{};
@@ -4359,7 +4372,7 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
     pd.dnetHeader = readDnetHeader(bs);
     if (bs.isError()) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: malformed packet header at bit=%d/%d (block=%d)",
+            "%s: malformed packet header at bit=%d/%d (block=%d)", logTag(),
             bs.getCurPos(), bs.getMaxPos(), blockIndex);
         return pd;
     }
@@ -4384,7 +4397,7 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         ++packetsSeen_;
     } else if (!applyProtocolHeader(pd.dnetHeader, dispatchData)) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: rejected packet header seq=%d ack=%d type=%d at bit=%d (block=%d)",
+            "%s: rejected packet header seq=%d ack=%d type=%d at bit=%d (block=%d)", logTag(),
             pd.dnetHeader.seqNumber, pd.dnetHeader.highestAck,
             pd.dnetHeader.packetType, bs.getCurPos(), blockIndex);
         return pd;
@@ -4404,7 +4417,7 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         targetVisible_[index & 15] ^= (uint32_t)mask;
     if (bs.isError()) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: malformed packet seq=%d at game state bit=%d/%d (block=%d)",
+            "%s: malformed packet seq=%d at game state bit=%d/%d (block=%d)", logTag(),
             pd.dnetHeader.seqNumber, bs.getCurPos(), bs.getMaxPos(), blockIndex);
         bs.setStringBufferEnabled(false);
         if (live_) liveRecorder_.invalidate();
@@ -4416,7 +4429,7 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
     const int eventsEnd = bs.getCurPos();
     if (bs.isError()) {
         Console::instance().printf(LogLevel::Error,
-            "Demo: malformed or unsupported event section seq=%d at bit=%d/%d (block=%d)",
+            "%s: malformed or unsupported event section seq=%d at bit=%d/%d (block=%d)", logTag(),
             pd.dnetHeader.seqNumber, bs.getCurPos(), bs.getMaxPos(), blockIndex);
         bs.setStringBufferEnabled(false);
         if (live_) liveRecorder_.invalidate();
@@ -4433,7 +4446,7 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         std::string events;
         for (const auto& ev : pd.events) events += " " + std::to_string(ev.classId - T2Demo::NetEventClassFirst);
         Console::instance().printf(LogLevel::Error,
-            "Demo: packet seq=%d game state ended at bit %d, events [%s ] at bits %d-%d",
+            "%s: packet seq=%d game state ended at bit %d, events [%s ] at bits %d-%d", logTag(),
             pd.dnetHeader.seqNumber, gameStateEnd, events.c_str(), gameStateEnd, eventsEnd);
         recordParseFault("ghost", blockIndex);
     } else if (pd.gameState.controlVehicle.present) {

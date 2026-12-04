@@ -1290,6 +1290,8 @@ public:
     void beginLiveStream(uint32_t connectSequence = 0);
     void appendLiveBlock(int type, const uint8_t* data, size_t size);
     bool isLiveStream() const { return live_; }
+    // Log prefix: the reader decodes both recordings and live connections.
+    const char* logTag() const { return live_ ? "Net" : "Demo"; }
     V12::ObserverDemoRecording& liveRecorder() { return liveRecorder_; }
     // SimDataBlockEvent::process on a live client: each datablock received
     // (its index and the total), for clientReceivedDataBlock.

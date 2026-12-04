@@ -14437,7 +14437,7 @@ DTSShape* Game::getOrLoadDemoShape(const std::string& className, const std::stri
     if (!path) {
         demoShapeCache[cacheKey] = DTSShape{};
         Console::instance().printf(LogLevel::Error,
-            "Demo: no native shapeFile datablock for class '%s'", className.c_str());
+            "%s: no native shapeFile datablock for class '%s'", demoLogTag(), className.c_str());
         return nullptr;
     }
 
@@ -14446,7 +14446,7 @@ DTSShape* Game::getOrLoadDemoShape(const std::string& className, const std::stri
     if (data.empty()) {
         demoShapeCache[cacheKey] = DTSShape{};
         Console::instance().printf(LogLevel::Error,
-            "Demo: native shapeFile '%s' could not be loaded for class '%s'",
+            "%s: native shapeFile '%s' could not be loaded for class '%s'", demoLogTag(),
             path, className.c_str());
         return nullptr;
     }
@@ -14456,12 +14456,12 @@ DTSShape* Game::getOrLoadDemoShape(const std::string& className, const std::stri
     if (!shape.load(data.data(), data.size())) {
         demoShapeCache[cacheKey] = DTSShape{};
         Console::instance().printf(LogLevel::Error,
-            "Demo: native DTS failed to load for class '%s' (%s)",
+            "%s: native DTS failed to load for class '%s' (%s)", demoLogTag(),
             className.c_str(), path);
         return nullptr;
     }
 
-    Console::instance().printf(LogLevel::Debug, "Demo: loaded shape for '%s' (%zu meshes)",
+    Console::instance().printf(LogLevel::Debug, "%s: loaded shape for '%s' (%zu meshes)", demoLogTag(),
         path, shape.meshes.size());
 
     // The same streamed constructor defines Player action order in a local
@@ -16245,7 +16245,7 @@ void Game::setDemoMatchEnded(bool ended) {
     for (auto& [ghost, source] : demoVehicleWakeSoundSources) audio.releaseSource(source);
     demoVehicleWakeSoundSources.clear();
     clearProjectileAudio();
-    Console::instance().printf(LogLevel::Info, "Demo: match ended at %.1f s", demoTime);
+    Console::instance().printf(LogLevel::Info, "%s: match ended at %.1f s", demoLogTag(), demoTime);
 }
 
 void Game::resetDemoPresentation() {

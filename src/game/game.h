@@ -1138,6 +1138,8 @@ public:
     void resetDemoPresentation();
     bool tryLoadDemoMission(const std::string& mission, bool resetParserState = true);
     DemoParser* getDemoParser() const { return demoParser; }
+    // Log prefix: "Net" while the parser decodes a live connection.
+    const char* demoLogTag() const { return demoParser && demoParser->isLiveStream() ? "Net" : "Demo"; }
     Menu& menu() { return *mMenu; }
     int getDemoBlocksDone() const { return demoBlocksDone; }
     int getDemoBlocksTotal() const { return demoBlocksTotal; }
