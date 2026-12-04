@@ -27,6 +27,8 @@ namespace Vision {
 
 namespace {
 
+constexpr double kPiService = 3.14159265358979323846;
+
 double unixNow() {
     using namespace std::chrono;
     return duration_cast<duration<double>>(system_clock::now().time_since_epoch()).count();
@@ -84,11 +86,12 @@ std::string objectKind(const GhostEntry& g) {
 }
 
 void yawFromQuat(const Vec4& q, double& yaw) {
-    // Torque: forward is +Y; the quaternion's rotated (0,1,0), then the page's
-    // yaw (0 faces +Y, positive toward +X).
+    // Torque player rotations are about Z. Measured against the velocity of fast
+    // runners in recordings (TORCH_VISION_TRACE), the page's yaw (0 faces +Y,
+    // positive toward +X) is the quaternion's rotation about Z with its sign.
     const double fx = 2.0 * (q.x * q.y - q.w * q.z);
     const double fy = 1.0 - 2.0 * (q.x * q.x + q.z * q.z);
-    yaw = std::atan2(fx, fy);
+    yaw = -std::atan2(fx, fy);
 }
 
 } // namespace
@@ -194,6 +197,12 @@ void Service::shutdown() { stopHost(); }
 
 void Service::onCommand(const std::vector<std::string>& raw) {
     if (!enabled() || !running() || !haveFrame) return;
+    static const bool trace = getenv("TORCH_VISION_TRACE") != nullptr;
+    if (trace && !raw.empty() && (raw[0] == "ServerMessage" || raw[0] == "ChatMessage" || raw[0] == "MissionEnd")) {
+        std::string line = "Vision cmd:";
+        for (const auto& a : raw) line += " [" + a + "]";
+        Console::instance().printf(LogLevel::Info, "%s", line.c_str());
+    }
     std::vector<Event> events;
     std::vector<Chat> chat;
     messages.command(raw, events, chat);
@@ -290,9 +299,9 @@ bool Service::collect(Game& game, Frame& f) {
         if (!g) continue;
         if (ObserverParity::isPlayerClass(g->className)) {
             Player p;
-            p.name = g->playerName;
-            const DemoPlayerInfo* info = rosterFor(roster, *g, p.name);
-            if (p.name.empty() && info) p.name = info->name;
+            p.name = plainName(g->playerName);
+            const DemoPlayerInfo* info = rosterFor(roster, *g, g->playerName);
+            if (p.name.empty() && info) p.name = plainName(info->name);
             if (p.name.empty()) p.name = "Player " + std::to_string(index);
             p.team = info && info->teamId > 0 ? info->teamId : teamFor(*g);
             if (info) {
@@ -315,6 +324,22 @@ bool Service::collect(Game& game, Frame& f) {
             p.speed = std::sqrt((double)g->velocity.x * g->velocity.x + (double)g->velocity.y * g->velocity.y +
                                 (double)g->velocity.z * g->velocity.z);
             p.controlled = index == control;
+            {
+                // TORCH_VISION_TRACE: is the page's yaw (0 = +Y, positive toward +X) the way the
+                // player moves? Compares facing with the velocity heading of fast runners, both signs.
+                static const bool trace = getenv("TORCH_VISION_TRACE") != nullptr;
+                static double sumPlus = 0, sumMinus = 0;
+                static int samples = 0;
+                if (trace && p.hasYaw && p.speed > 12 && std::hypot((double)g->velocity.x, (double)g->velocity.y) > 10) {
+                    const double heading = std::atan2((double)g->velocity.x, (double)g->velocity.y);
+                    sumPlus += std::fabs(std::remainder(heading - p.yaw, 2 * kPiService));
+                    sumMinus += std::fabs(std::remainder(heading + p.yaw, 2 * kPiService));
+                    if (++samples % 400 == 0) {
+                        Console::instance().printf(LogLevel::Info, "Vision yaw check: %d samples, mean error yaw=%.2f rad, -yaw=%.2f rad",
+                                                   samples, sumPlus / samples, sumMinus / samples);
+                    }
+                }
+            }
             int k = 0, d = 0;
             if (messages.kills(p.name, k, d)) { p.hasStats = true; p.kills = k; p.deaths = d; }
             nameOf[index] = p.name;
@@ -334,7 +359,15 @@ bool Service::collect(Game& game, Frame& f) {
                 f.flags.push_back(fl);
                 f.flags.back().carrier = std::to_string(g->mountObject);  // resolved below
             } else {
-                fl.status = g->itemStatic ? "home" : "dropped";
+                // At home when it rests on its authored stand; otherwise it was dropped.
+                bool home = g->itemStatic;
+                if (!home && fl.hasPos)
+                    for (const MapObject& o : missionObjects) {
+                        if ((o.kind != "flagstand" && o.kind != "flag") || (o.team != fl.team && o.team != 0)) continue;
+                        const double dx = o.pos[0] - fl.pos[0], dy = o.pos[1] - fl.pos[1];
+                        if (dx * dx + dy * dy < 12.0 * 12.0) { home = true; break; }
+                    }
+                fl.status = home ? "home" : "dropped";
                 f.flags.push_back(fl);
             }
             continue;
@@ -350,6 +383,32 @@ bool Service::collect(Game& game, Frame& f) {
             o.destroyed = g->damageState >= 2;
             f.objects.push_back(std::move(o));
         }
+    }
+    // A dead player's body stays ghosted next to the respawned player of the same name: one row each.
+    {
+        std::vector<Player> unique;
+        for (Player& pl : f.players) {
+            auto same = std::find_if(unique.begin(), unique.end(), [&](const Player& o) { return o.name == pl.name; });
+            if (same == unique.end()) unique.push_back(std::move(pl));
+            else if ((same->dead && !pl.dead) || (pl.controlled && !same->controlled)) *same = std::move(pl);
+        }
+        f.players = std::move(unique);
+    }
+    // Players the server lists but does not ghost to this client (out of scope): on the
+    // scoreboard with what the roster knows, no position.
+    for (const DemoPlayerInfo& info : roster) {
+        const std::string name = plainName(info.name);
+        if (name.empty() || std::any_of(f.players.begin(), f.players.end(), [&](const Player& o) { return o.name == name; }))
+            continue;
+        Player p;
+        p.name = name;
+        p.team = info.teamId > 0 ? info.teamId : 0;
+        if (info.score) { p.hasScore = true; p.score = *info.score; }
+        if (info.ping > 0) p.ping = info.ping;
+        p.outOfScope = true;
+        int k = 0, d = 0;
+        if (messages.kills(p.name, k, d)) { p.hasStats = true; p.kills = k; p.deaths = d; }
+        f.players.push_back(std::move(p));
     }
     // A carried flag has no position of its own: it moves with the carrier.
     for (Flag& fl : f.flags) {
@@ -423,9 +482,11 @@ void Service::buildAssets(Game& game, const std::string& mission) {
         Area area;
         const auto& ma = game.world().missionArea;
         if (ma.valid) { area.valid = true; area.x = ma.x; area.y = -ma.z; area.w = ma.width; area.h = ma.height; }
-        a.infoJson = buildInfoJson(tb->size, tb->squareSize, tb->worldOffset.x, -tb->worldOffset.z,
-                                   tb->heightScale, area);
-        a.terrainBin = packTerrain(tb->heights, tb->heightScale);
+        // torch keeps heights in metres (the .ter file's 11.5 fixed point divided by 32);
+        // send them back in the file's own 1/32 m steps.
+        const double scale = 1.0 / 32.0 * tb->heightScale;
+        a.infoJson = buildInfoJson(tb->size, tb->squareSize, tb->worldOffset.x, -tb->worldOffset.z, scale, area);
+        a.terrainBin = packTerrain(tb->heights, scale);
         // Mission objects with their teams, from the .mis the mission was built from.
         std::vector<MapObject> objects;
         std::string path, content;

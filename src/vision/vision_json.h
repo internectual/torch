@@ -47,6 +47,14 @@ public:
         s += buf;
         return *this;
     }
+    // Epoch seconds: %.6g would keep six digits (a 1.8e9 timestamp off by hours).
+    Json& time(double v) {
+        sep();
+        char buf[40];
+        snprintf(buf, sizeof buf, "%.3f", v);
+        s += buf;
+        return *this;
+    }
     Json& integer(int64_t v) { sep(); s += std::to_string(v); return *this; }
     Json& boolean(bool v) { sep(); s += v ? "true" : "false"; return *this; }
     Json& null() { sep(); s += "null"; return *this; }

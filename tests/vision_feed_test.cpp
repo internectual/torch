@@ -37,6 +37,7 @@ static Frame sample() {
     b.name = "Bravo";
     b.team = 2;
     b.dead = true;
+    b.outOfScope = true;
     f.players = {a, b};
     Flag fl;
     fl.team = 2; fl.status = "carried"; fl.carrier = "Alpha \"Q\""; fl.hasPos = true;
@@ -63,7 +64,7 @@ static void shapes() {
     HAS(hello, "\"map\":\"Katabatic\"");
     HAS(hello, "\"gametype\":\"CTFGame\"");
     HAS(hello, "\"boot\":\"100-1\"");
-    HAS(hello, "\"t\":1.7e+09");  // %.6g: seconds; the page only needs it to be a number
+    HAS(hello, "\"t\":1700000000.500");  // epoch seconds, not rounded to six digits
 
     const std::string state = stateJson(f, 1700000000.5);
     HAS(state, "\"kind\":\"state\"");
@@ -86,6 +87,7 @@ static void shapes() {
     LACKS(tail, "\"pos\"");
     LACKS(tail, "\"yaw\"");
     LACKS(tail, "\"kills\"");
+    HAS(tail, "\"out_of_scope\":true");
 
     // Without scores the page falls back to kill totals: no team_scores key at all.
     f.hasTeamScores = false;
@@ -133,23 +135,34 @@ static void parsing() {
     Messages m;
     std::vector<Event> ev;
     std::vector<Chat> chat;
-    // defaultGame.cs: %1 victim, %4 killer, %7 damage type, %8 its text.
-    m.command(msg("msgLegitKill", "\x02%4 killed %1 with a %8.",
-                  {"Bravo", "him", "his", "Alpha", "him", "his", "7", "blaster"}), ev, chat);
+    // defaultGame.cs: %1 victim, %4 killer, %7 damage type (build 25034 sends no %8).
+    // Strings arrive as the engine expands tagged ones: "<tag id> <text>".
+    m.command({"ServerMessage", "\001406 MsgHeadshotKill", "\001405 Alpha drills right through Bravo's braincase.",
+               "\001380 Bravo", "\001351 him", "\001350 his", "\001404 Alpha", "\001351 him", "\001350 his", "6"}, ev, chat);
     CHECK(ev.size() == 1);
     CHECK(ev[0].event == "kill" && ev[0].killer == "Alpha" && ev[0].victim == "Bravo");
-    CHECK(ev[0].weapon == "blaster" && ev[0].damageType == "7");
-    CHECK(ev[0].text == "Alpha killed Bravo with a blaster.");
+    CHECK(ev[0].weapon.empty() && ev[0].damageType == "6");
+    CHECK(ev[0].text == "Alpha drills right through Bravo's braincase.");
     int k = -1, d = -1;
     CHECK(m.kills("Alpha", k, d) && k == 1 && d == 0);
     CHECK(m.kills("Bravo", k, d) && k == 0 && d == 1);
-
-    // A suicide has no killer and costs the victim a death, not a kill.
+    // A world kill has an empty killer: a death for the victim only.
     ev.clear();
-    m.command(msg("msgSuicide", "%1 killed %3self.",
-                  {"Bravo", "him", "his", "Bravo", "him", "his", "3", "lava"}), ev, chat);
+    m.command({"ServerMessage", "\001385 msgVehicleKill", "\001384 Bravo is struck down by an empty vehicle.",
+               "\001314 Bravo", "\001351 him", "\001350 his", "", "\001348 her", "\001348 her", "13"}, ev, chat);
     CHECK(ev.size() == 1 && ev[0].killer.empty() && ev[0].who == "Bravo");
     CHECK(m.kills("Bravo", k, d) && k == 0 && d == 2);
+    // Eight arguments (a damage type text) still parse.
+    ev.clear();
+    m.command(msg("msgLegitKill", "\x02%4 killed %1 with a %8.",
+                  {"Bravo", "him", "his", "Alpha", "him", "his", "7", "blaster"}), ev, chat);
+    CHECK(ev.size() == 1 && ev[0].weapon == "blaster" && ev[0].text == "Alpha killed Bravo with a blaster.");
+    CHECK(m.kills("Alpha", k, d) && k == 2);
+    // Messages that merely start with "msg" are not kills.
+    ev.clear();
+    m.command({"ServerMessage", "\001392 msgInvDes", "\001391 You received a 2 point bonus.", "2"}, ev, chat);
+    m.command({"ServerMessage", "\00179 MsgSystemClock", "", "30", "1.7e+06"}, ev, chat);
+    CHECK(ev.empty());
 
     // Flags: %1 name, %2 team name, %3 flag team.
     ev.clear();
@@ -183,6 +196,12 @@ static void parsing() {
     // Chat: [ChatMessage, sender, voice, pitch, template, a1...].
     m.command({"ChatMessage", "1234", "", "1.0", "\x06%1: \x04%2", "Alpha", "gg"}, ev, chat);
     CHECK(chat.size() == 1 && chat[0].from == "Alpha" && chat[0].text == "Alpha: gg");
+    // As a recording delivers it: the template already filled, names tagged and with markup.
+    chat.clear();
+    m.command({"ChatMessage", "1769", "\001312 Male1", "1", "\001" "311 \x10\x0b]|sh|[ \x08" "Cruger\x11: ffs",
+               "\001" "310 \x10\x0b]|sh|[ \x08" "Cruger\x11", "ffs"}, ev, chat);
+    CHECK(chat.size() == 1 && chat[0].from == "]|sh|[ Cruger" && chat[0].text == "]|sh|[ Cruger: ffs");
+    CHECK(plainName("\x10\x0b]|sh|[ \x08S A R i N\x11") == "]|sh|[ S A R i N");
     // An empty message is nothing.
     chat.clear();
     m.command({"ChatMessage", "1234", "", "1.0", "", "Alpha", ""}, ev, chat);

@@ -472,9 +472,9 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
         if (button(p, {x, top, lh * 5.6f, bh}, "Board", showSidebar, clickEdge, mx, my)) showSidebar = !showSidebar;
         x += lh * 5.9f;
         if (button(p, {x, top, lh * 5.6f, bh}, "Close", false, clickEdge, mx, my)) svc.setView("off");
-        const std::string head = live ? (f.map + (f.gametype.empty() ? "" : "  ·  " + f.gametype) +
-                                         (f.replay ? "  ·  " + clockText(f.replayTime) + " / " + clockText(f.replayTotal) : ""))
-                                      : std::string("Vision  ·  waiting for a mission");
+        const std::string head = live ? (f.map + (f.gametype.empty() ? "" : "  -  " + f.gametype) +
+                                         (f.replay ? "  -  " + clockText(f.replayTime) + " / " + clockText(f.replayTotal) : ""))
+                                      : std::string("Vision  -  waiting for a mission");
         p.text(head, pad, top + bh + 3, {0.7f, 0.9f, 0.88f, 0.95f});
         p.text(orbit ? "Orbit: drag to turn, wheel to zoom" : "Command Circuit: drag to pan, wheel to zoom, click a unit",
                pad, top + bh + 3 + lh, {0.5f, 0.7f, 0.68f, 0.8f}, 0.85f);
@@ -485,7 +485,9 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
         std::vector<const Player*> rows;
         for (const Player& pl : f.players) if (!pl.observer) rows.push_back(&pl);
         std::sort(rows.begin(), rows.end(), [](const Player* a, const Player* b) {
-            if (a->team != b->team) return a->team < b->team;
+            const int ta = a->team == 1 || a->team == 2 ? a->team : 3, tb2 = b->team == 1 || b->team == 2 ? b->team : 3;
+            if (ta != tb2) return ta < tb2;
+            if (a->outOfScope != b->outOfScope) return !a->outOfScope;
             if (a->score != b->score) return a->score > b->score;
             if (a->kills != b->kills) return a->kills > b->kills;
             return a->name < b->name;
@@ -529,7 +531,7 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
             if (isSel) p.rect(sideX + 2, y - 1, sideW - 4, rowH, {0.12f, 0.35f, 0.5f, 0.6f});
             const bool carrying = std::any_of(f.flags.begin(), f.flags.end(), [&](const Flag& fl) { return fl.carrier == pl->name; });
             p.text(p.fit((carrying ? "[F] " : "") + pl->name, sideW - pad * 2 - lh * 6), sideX + pad, y,
-                   pl->dead ? ColorF{0.6f, 0.6f, 0.6f, 0.8f} : col(teamRgb(pl->team), 0.95f), 0.9f);
+                   pl->dead ? ColorF{0.6f, 0.6f, 0.6f, 0.8f} : col(teamRgb(pl->team), pl->outOfScope ? 0.55f : 0.95f), 0.9f);
             const std::string kk = pl->hasStats ? std::to_string(pl->kills) : "-";
             const std::string dd = pl->hasStats ? std::to_string(pl->deaths) : "-";
             const std::string ss = pl->hasScore ? std::to_string(pl->score) : "-";

@@ -16,7 +16,7 @@ void header(Json& j, const Frame& f, const char* kind, double t) {
     j.key("src").str("server");
     j.key("id").str(f.id);
     j.key("kind").str(kind);
-    j.key("t").num(t);
+    j.key("t").time(t);
 }
 
 int parseInt(const std::string& s, int fallback = 0) {
@@ -26,12 +26,33 @@ int parseInt(const std::string& s, int fallback = 0) {
     return end == s.c_str() ? fallback : (int)v;
 }
 
+// The engine expands a tagged network string to "\x01<tag id> <text>" ("\x0190 MsgCTFFlagTaken").
+std::string untag(const std::string& s) {
+    if (s.empty() || s[0] != '\x01') return s;
+    size_t i = 1;
+    while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
+    return i > 1 && i < s.size() && s[i] == ' ' ? s.substr(i + 1) : s.substr(1);
+}
+
+bool allDigits(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+}
+
 bool startsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
 
 // "0" or "" stand for "nobody" in the stock flag messages.
 std::string person(const std::string& s) { return s == "0" ? std::string() : s; }
 
 } // namespace
+
+std::string plainName(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s)
+        if (c >= 0x20 && c != 0x7f) out += (char)c;
+    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
 
 std::string mapKey(const std::string& mission) {
     std::string out = mission;
@@ -83,6 +104,7 @@ std::string stateJson(const Frame& f, double t) {
         }
         if (p.ping >= 0) j.key("ping").integer(p.ping);
         if (p.controlled) j.key("controlled").boolean(true);
+        if (p.outOfScope) j.key("out_of_scope").boolean(true);
         j.endObject();
     }
     j.endArray();
@@ -195,9 +217,11 @@ bool Messages::kills(const std::string& name, int& k, int& d) const {
     return false;
 }
 
-void Messages::command(const std::vector<std::string>& raw, std::vector<Event>& events,
+void Messages::command(const std::vector<std::string>& rawIn, std::vector<Event>& events,
                        std::vector<Chat>& chat) {
-    if (raw.empty()) return;
+    if (rawIn.empty()) return;
+    std::vector<std::string> raw = rawIn;
+    for (size_t i = 1; i < raw.size(); ++i) raw[i] = untag(raw[i]);
     const std::string& cmd = raw[0];
     if (cmd == "MissionEnd") {
         over = true;
@@ -210,6 +234,7 @@ void Messages::command(const std::vector<std::string>& raw, std::vector<Event>& 
     if (cmd == "ChatMessage") {
         if (raw.size() < 5) return;
         std::vector<std::string> values(raw.begin() + std::min<size_t>(5, raw.size()), raw.end());
+        for (auto& v : values) v = plainName(v);
         Chat c;
         c.text = formatDemoRemoteText(raw[4], values);
         if (c.text.empty()) return;
@@ -221,12 +246,16 @@ void Messages::command(const std::vector<std::string>& raw, std::vector<Event>& 
     }
     if (cmd != "ServerMessage" || raw.size() < 3) return;
     const std::string& type = raw[1];
-    const std::vector<std::string> values(raw.begin() + 3, raw.end());
+    std::vector<std::string> values(raw.begin() + 3, raw.end());
+    for (auto& v : values) v = plainName(v);
     auto a = [&](size_t n) -> std::string { return n >= 1 && n <= values.size() ? values[n - 1] : std::string(); };
     const std::string text = formatDemoRemoteText(raw[2], values);
 
-    if (startsWith(type, "msg") && values.size() >= 8) {
-        // defaultGame.cs displayDeathMessages: %1 victim, %4 killer, %7 damage type, %8 its text.
+    // defaultGame.cs displayDeathMessages: msg*Kill/Suicide/Crash... with %1 victim, %4 killer
+    // (empty for the world), %7 the damage type id and, on some builds, %8 its text.
+    const bool deathMessage = (startsWith(type, "msg") || startsWith(type, "Msg")) && values.size() >= 7 &&
+                              allDigits(a(7)) && !a(1).empty();
+    if (deathMessage) {
         Event e;
         e.event = "kill";
         e.victim = a(1);
@@ -234,7 +263,7 @@ void Messages::command(const std::vector<std::string>& raw, std::vector<Event>& 
         e.damageType = a(7);
         e.weapon = a(8);
         e.who = e.killer.empty() ? e.victim : e.killer;
-        e.text = text;
+        e.text = !text.empty() ? text : e.killer.empty() ? e.victim + " died" : e.killer + " killed " + e.victim;
         if (!e.victim.empty()) tally(e.victim).deaths++;
         if (!e.killer.empty()) tally(e.killer).kills++;
         events.push_back(std::move(e));

@@ -33,6 +33,7 @@ struct Player {
     bool hasStats = false;        // kills/deaths known
     int ping = -1;
     bool controlled = false;      // the player this client plays or follows
+    bool outOfScope = false;      // on the roster but not ghosted to this client: no position
 };
 
 struct Flag {
@@ -144,6 +145,11 @@ std::string buildInfoJson(int size, double square, double originX, double origin
 std::string buildObjectsJson(const Area& area, const std::vector<MapObject>& objects);
 // terrain.bin: little-endian uint16 heights, row-major, raw = height / heightScale.
 std::string packTerrain(const std::vector<float>& heights, double heightScale);
+
+// Tribes names carry colour and font markup in control characters (clan-tag
+// brackets, font switches). Everything the page and the canvas show, and every
+// name used to match players, goes through this.
+std::string plainName(const std::string& s);
 
 // "Katabatic" style display forms are lowercase in /map/<name>/ requests.
 std::string mapKey(const std::string& mission);
