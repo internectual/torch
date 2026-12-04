@@ -7,9 +7,11 @@
 #include "vision/vision_feed.h"
 #include "vision/vision_host.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -58,6 +60,12 @@ public:
     // The mission's authored objects (game thread only).
     const std::vector<MapObject>& mapObjects() const { return missionObjects; }
 
+    // The web player: /play streams the game canvas (GL command stream) to a browser.
+    std::string playUrl() const;
+    std::string playMode() const;     // off | view | control
+    size_t playClients() const;
+    std::string playToken() const { return activeToken; }
+
     // Directory holding index.html: hook.vision.web_root, else assets/vision/web
     // next to the executable, in its parent directories (build tree) or the cwd.
     static std::string locateWebRoot(const std::string& configured);
@@ -71,6 +79,14 @@ private:
     void buildAssets(Game& game, const std::string& mission);
     void publishFrame(double now, bool forceHello);
 
+    void handlePlayInput(uint64_t id, const std::string& message);
+    void sendPlayState(bool force);
+    std::string activeToken;
+    mutable std::mutex playMutex;
+    std::set<uint64_t> playIds;
+    std::string lastPlayState;
+    std::atomic<bool> forcePlayState{false};
+    bool postfxSuppressed = false;
     std::unique_ptr<Host> host;
     std::string activeRoot;
     std::string error;

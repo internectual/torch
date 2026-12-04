@@ -24,6 +24,22 @@ public:
         bool loopbackOnly = true;  // false: also reachable from other machines
         std::string webRoot;       // directory with index.html and friends
     };
+    // A WebSocket endpoint (RFC 6455) on the same port, for the GL stream player: the
+    // page upgrades /ws/play, receives binary frames and sends input back. Cross-site
+    // pages are refused (the Origin must be this host), then `authorize` sees the query
+    // string (the access token). Callbacks run on the host thread, outside its lock.
+    struct WebSocketHandler {
+        std::function<bool(const std::string& query)> authorize;
+        std::function<void(uint64_t id)> onOpen;
+        std::function<void(uint64_t id, const std::string& message, bool binary)> onMessage;
+        std::function<void(uint64_t id)> onClose;
+    };
+    void setWebSocket(const std::string& path, WebSocketHandler handler);
+    // Queue one message for a client (false when it is gone). Thread-safe.
+    bool wsSend(uint64_t id, const std::string& payload, bool binary = true);
+    size_t wsBacklog(uint64_t id) const;  // bytes queued and not yet written
+    size_t wsClientCount() const;
+
     // Fills `body` and `mime` for /map/<map>/<what>; false answers 404.
     using MapProvider = std::function<bool(const std::string& map, const std::string& what,
                                            std::string& body, std::string& mime)>;

@@ -9,6 +9,8 @@
 #include "game/mission_discovery.h"
 #include "game/mission_parser.h"
 #include "game/observer_parity.h"
+#include "postfx/postfx_runtime.h"
+#include "vision/gl_stream.h"
 #include "vision/vision_json.h"
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <unistd.h>
 
 #ifndef TORCH_SOURCE_DIR
@@ -32,6 +35,32 @@ constexpr double kPiService = 3.14159265358979323846;
 double unixNow() {
     using namespace std::chrono;
     return duration_cast<duration<double>>(system_clock::now().time_since_epoch()).count();
+}
+
+// Fields of the page's flat input messages ({"t":"key","sc":4,"down":1}). The page is
+// the only author, but anything on the socket may be hostile: no allocation by
+// claimed length, every read bounded.
+bool jsonField(const std::string& m, const char* name, std::string& out) {
+    const std::string key = std::string("\"") + name + "\":";
+    const size_t at = m.find(key);
+    if (at == std::string::npos) return false;
+    size_t i = at + key.size();
+    if (i >= m.size()) return false;
+    if (m[i] == '"') {
+        const size_t end = m.find('"', i + 1);
+        if (end == std::string::npos) return false;
+        out = m.substr(i + 1, end - i - 1);
+        return true;
+    }
+    size_t j = i;
+    while (j < m.size() && (std::isdigit((unsigned char)m[j]) || m[j] == '-' || m[j] == '.' || m[j] == 'e' || m[j] == 'E' || m[j] == '+')) ++j;
+    if (j == i) return false;
+    out = m.substr(i, j - i);
+    return true;
+}
+double jsonNum(const std::string& m, const char* name, double fallback = 0) {
+    std::string v;
+    return jsonField(m, name, v) ? atof(v.c_str()) : fallback;
 }
 
 std::string lower(std::string s) {
@@ -114,6 +143,75 @@ std::string Service::view() const {
 void Service::setEnabled(bool on) { HookOptions::instance().set("vision.enable", on ? "1" : "0"); }
 void Service::setView(const std::string& v) { HookOptions::instance().set("vision.view", v); }
 
+std::string Service::playMode() const {
+    const std::string v = lower(HookOptions::instance().get("vision.play"));
+    return v == "off" || v == "control" ? v : "view";
+}
+std::string Service::playUrl() const {
+    if (!running()) return "";
+    std::string u = "http://127.0.0.1:" + std::to_string(host->port()) + "/play.html";
+    if (!activeToken.empty()) u += "?token=" + activeToken;
+    return u;
+}
+size_t Service::playClients() const {
+    std::lock_guard<std::mutex> lock(playMutex);
+    return playIds.size();
+}
+
+void Service::handlePlayInput(uint64_t, const std::string& m) {
+    if (playMode() != "control" || !Engine::instance().hasPlatform()) return;
+    std::string t;
+    if (!jsonField(m, "t", t)) return;
+    Platform::RemoteInput in;
+    if (t == "key") {
+        in.kind = Platform::RemoteInput::Key;
+        in.code = (int)jsonNum(m, "sc");
+        in.down = jsonNum(m, "down") != 0;
+    } else if (t == "mb") {
+        in.kind = Platform::RemoteInput::Button;
+        in.code = (int)jsonNum(m, "b");
+        in.down = jsonNum(m, "down") != 0;
+    } else if (t == "mm") {
+        in.kind = Platform::RemoteInput::Motion;
+        std::string v;
+        if (jsonField(m, "fx", v)) { in.hasPosition = true; in.fx = atof(v.c_str()); in.fy = jsonNum(m, "fy"); }
+        in.dx = std::clamp(jsonNum(m, "dx"), -4000.0, 4000.0);
+        in.dy = std::clamp(jsonNum(m, "dy"), -4000.0, 4000.0);
+    } else if (t == "wheel") {
+        in.kind = Platform::RemoteInput::Wheel;
+        in.dy = std::clamp(jsonNum(m, "dy"), -100.0, 100.0);
+    } else if (t == "text") {
+        in.kind = Platform::RemoteInput::Text;
+        std::string s;
+        if (!jsonField(m, "s", s) || s.size() > 64) return;
+        for (char c : s) if ((unsigned char)c >= 0x20 && (unsigned char)c < 0x7f) in.text += c;
+        if (in.text.empty()) return;
+    } else {
+        return;
+    }
+    Engine::instance().platform().injectRemoteInput(in);
+}
+
+// What the page needs to behave like the game's own window: whether the game has
+// captured the pointer (mouse-look), and the canvas size.
+void Service::sendPlayState(bool force) {
+    if (!host || !Engine::instance().hasPlatform()) return;
+    auto& plat = Engine::instance().platform();
+    char buf[200];
+    snprintf(buf, sizeof buf, "{\"t\":\"state\",\"relative\":%d,\"cursor\":%d,\"w\":%d,\"h\":%d,\"control\":%d}",
+             plat.relativeMouseWanted() ? 1 : 0, plat.mouseVisibleWanted() ? 1 : 0, plat.width(), plat.height(),
+             playMode() == "control" ? 1 : 0);
+    const std::string state = buf;
+    if (!force && state == lastPlayState) return;
+    lastPlayState = state;
+    std::vector<uint64_t> ids;
+    {
+        std::lock_guard<std::mutex> lock(playMutex);
+        ids.assign(playIds.begin(), playIds.end());
+    }
+    for (uint64_t id : ids) host->wsSend(id, state, false);
+}
+
 std::string Service::url() const {
     if (!running()) return "";
     return "http://127.0.0.1:" + std::to_string(host->port()) + "/";
@@ -162,6 +260,57 @@ void Service::startHost() {
         else return false;
         return true;
     });
+    // The web player's endpoint. With the page reachable from other machines it needs the token.
+    activeToken = options.get("vision.token");
+    if (activeBindAll && activeToken.empty()) {
+        static const char* hex = "0123456789abcdef";
+        std::random_device rd;
+        for (int i = 0; i < 24; ++i) activeToken += hex[rd() & 15];
+    }
+    {
+        Host::WebSocketHandler h;
+        h.authorize = [this](const std::string& query) {
+            if (!activeBindAll) return true;
+            const std::string want = "token=" + activeToken;
+            size_t at = 0;
+            while (at <= query.size()) {
+                size_t end = query.find('&', at);
+                const std::string part = query.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                if (part.size() == want.size()) {
+                    unsigned diff = 0;
+                    for (size_t i = 0; i < part.size(); ++i) diff |= (unsigned)(part[i] ^ want[i]);
+                    if (!diff) return true;
+                }
+                if (end == std::string::npos) break;
+                at = end + 1;
+            }
+            return false;
+        };
+        h.onOpen = [this](uint64_t id) {
+            const std::string mode = playMode();
+            host->wsSend(id, std::string("{\"t\":\"hello\",\"mode\":\"") + mode + "\"}", false);
+            if (mode == "off") return;
+            {
+                std::lock_guard<std::mutex> lock(playMutex);
+                playIds.insert(id);
+            }
+            forcePlayState = true;
+            GLS::Stream::get().addClient(id);
+        };
+        h.onMessage = [this](uint64_t id, const std::string& m, bool) { handlePlayInput(id, m); };
+        h.onClose = [this](uint64_t id) {
+            {
+                std::lock_guard<std::mutex> lock(playMutex);
+                playIds.erase(id);
+            }
+            GLS::Stream::get().removeClient(id);
+        };
+        host->setWebSocket("/ws/play", std::move(h));
+        GLS::Sink sink;
+        sink.send = [this](uint64_t id, const std::string& msg) { return host && host->wsSend(id, msg, true); };
+        sink.backlog = [this](uint64_t id) { return host ? host->wsBacklog(id) : (size_t)0; };
+        GLS::Stream::get().setSink(std::move(sink));
+    }
     std::string err;
     if (!host->start(o, &err)) {
         error = err.empty() ? "could not start" : err;
@@ -184,7 +333,13 @@ void Service::startHost() {
 }
 
 void Service::stopHost() {
+    {
+        std::lock_guard<std::mutex> lock(playMutex);
+        for (uint64_t id : playIds) GLS::Stream::get().removeClient(id);
+        playIds.clear();
+    }
     if (host) {
+        GLS::Stream::get().setSink(GLS::Sink{});
         host->stop();
         host.reset();
         Console::instance().printf(LogLevel::Info, "Vision: stopped");
@@ -572,6 +727,17 @@ void Service::update(Game& game, double now) {
             startHost();
             if (!host) return;
         }
+    }
+    {
+        // While a page watches the canvas, ReShade effects (compute shaders, uniform buffers)
+        // are off: the stream mirrors the plain pipeline, so the picture matches what it shows.
+        const bool streaming = GLS::Stream::get().clientCount() > 0;
+        if (streaming && !postfxSuppressed) { PostFx::Runtime::instance().setEnabled(false); postfxSuppressed = true; }
+        else if (!streaming && postfxSuppressed) {
+            PostFx::Runtime::instance().setEnabled(HookOptions::instance().getBool("postfx.enabled"));
+            postfxSuppressed = false;
+        }
+        if (streaming) sendPlayState(forcePlayState.exchange(false));
     }
     if (now - lastTick < 0.1) return;
     lastTick = now;

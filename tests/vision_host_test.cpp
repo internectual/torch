@@ -14,7 +14,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
@@ -144,6 +146,109 @@ int main() {
     // JSON escaping.
     Json j; j.beginObject().key("t").str("a\"b\\c\n\x01").key("n").num(NAN).endObject();
     CHECK(j.text() == "{\"t\":\"a\\\"b\\\\c\\n\\u0001\",\"n\":null}");
+
+
+    // ---- WebSocket (the GL stream player's endpoint) ----
+    {
+        std::mutex mu;
+        std::vector<std::string> messages;
+        std::vector<uint64_t> opened, closed;
+        std::string wantToken = "s3cret";
+        Vision::Host::WebSocketHandler h;
+        h.authorize = [&](const std::string& q) { return q == "token=" + wantToken; };
+        h.onOpen = [&](uint64_t id) { std::lock_guard<std::mutex> l(mu); opened.push_back(id); };
+        h.onMessage = [&](uint64_t, const std::string& m, bool bin) { std::lock_guard<std::mutex> l(mu); messages.push_back((bin ? "B:" : "T:") + m); };
+        h.onClose = [&](uint64_t id) { std::lock_guard<std::mutex> l(mu); closed.push_back(id); };
+        host.setWebSocket("/ws/play", h);
+        auto upgrade = [&](const std::string& path, const std::string& origin) {
+            int fd = connectTo(port);
+            std::string rq = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                             "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" + (origin.empty() ? "" : "Origin: " + origin + "\r\n") + "\r\n";
+            (void)!write(fd, rq.data(), rq.size());
+            return fd;
+        };
+        auto maskedFrame = [](uint8_t opcode, const std::string& payload, bool mask = true) {
+            std::string f;
+            f.push_back((char)(0x80 | opcode));
+            const uint8_t m = mask ? 0x80 : 0;
+            if (payload.size() < 126) f.push_back((char)(m | payload.size()));
+            else { f.push_back((char)(m | 126)); f.push_back((char)(payload.size() >> 8)); f.push_back((char)(payload.size() & 0xff)); }
+            const uint8_t key[4] = {0x37, 0xfa, 0x21, 0x3d};
+            if (mask) f.append((const char*)key, 4);
+            for (size_t i = 0; i < payload.size(); ++i) f.push_back(mask ? (char)(payload[i] ^ key[i & 3]) : payload[i]);
+            return f;
+        };
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port);
+        // Refusals: no token, wrong token, cross-site page, no Origin at all.
+        CHECK(readFor(upgrade("/ws/play", origin), 1500, "401").find("401") != std::string::npos);
+        CHECK(readFor(upgrade("/ws/play?token=nope", origin), 1500, "401").find("401") != std::string::npos);
+        CHECK(readFor(upgrade("/ws/play?token=s3cret", "http://evil.example"), 1500, "403").find("403") != std::string::npos);
+        CHECK(readFor(upgrade("/ws/play?token=s3cret", ""), 1500, "403").find("403") != std::string::npos);
+        // The RFC 6455 example key/accept pair.
+        int fd = upgrade("/ws/play?token=s3cret", origin);
+        std::string rsp = readFor(fd, 1500, "\r\n\r\n");
+        CHECK(rsp.find("101 Switching Protocols") != std::string::npos);
+        CHECK(rsp.find("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+        for (int i = 0; i < 40; ++i) { { std::lock_guard<std::mutex> l(mu); if (!opened.empty()) break; } std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        uint64_t id = 0;
+        { std::lock_guard<std::mutex> l(mu); CHECK(opened.size() == 1); if (!opened.empty()) id = opened[0]; }
+        CHECK(host.wsClientCount() == 1);
+        // Client -> server: a masked text frame, a masked binary frame, a fragmented message, a 300-byte message.
+        std::string wire = maskedFrame(0x1, "hello") + maskedFrame(0x2, std::string("\x00\x01", 2));
+        std::string frag1 = maskedFrame(0x1, "ab"); frag1[0] = 0x01;   // FIN clear
+        wire += frag1 + maskedFrame(0x0, "cd");
+        const std::string big(300, 'x');
+        wire += maskedFrame(0x1, big);
+        (void)!write(fd, wire.data(), wire.size());
+        for (int i = 0; i < 60; ++i) { { std::lock_guard<std::mutex> l(mu); if (messages.size() >= 4) break; } std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        {
+            std::lock_guard<std::mutex> l(mu);
+            CHECK(messages.size() == 4);
+            if (messages.size() == 4) {
+                CHECK(messages[0] == "T:hello");
+                CHECK(messages[1] == std::string("B:\x00\x01", 4));
+                CHECK(messages[2] == "T:abcd");
+                CHECK(messages[3] == "T:" + big);
+            }
+        }
+        // Ping -> pong with the same payload.
+        std::string ping = maskedFrame(0x9, "pp");
+        (void)!write(fd, ping.data(), ping.size());
+        std::string pong = readFor(fd, 1500, "pp");
+        CHECK(pong.size() >= 4 && (uint8_t)pong[0] == 0x8A && pong.compare(2, 2, "pp") == 0);
+        // Server -> client: small, medium (16-bit length) and large (64-bit length), binary and text.
+        CHECK(host.wsSend(id, "hi", false));
+        const std::string mid(1000, 'm'), large(70000, 'L');
+        CHECK(host.wsSend(id, mid, true));
+        CHECK(host.wsSend(id, large, true));
+        std::string in;
+        for (int i = 0; i < 80 && in.size() < 2 + 2 + 4 + 1000 + 10 + 70000; ++i) in += readFor(fd, 100);
+        CHECK(in.size() == 4 + 4 + 1000 + 10 + 70000);
+        if (in.size() == 4 + 4 + 1000 + 10 + 70000) {
+            CHECK((uint8_t)in[0] == 0x81 && in[1] == 2 && in.substr(2, 2) == "hi");
+            CHECK((uint8_t)in[4] == 0x82 && (uint8_t)in[5] == 126 && (((uint8_t)in[6] << 8) | (uint8_t)in[7]) == 1000);
+            CHECK((uint8_t)in[1008] == 0x82 && (uint8_t)in[1009] == 127 && in.compare(1018, 70000, large) == 0);
+        }
+        CHECK(host.wsBacklog(id) == 0);
+        // An unmasked client frame is a protocol error: the server closes.
+        std::string bad = maskedFrame(0x1, "x", false);
+        (void)!write(fd, bad.data(), bad.size());
+        std::string closing = readFor(fd, 1500, "\x88");
+        CHECK(!closing.empty() && (uint8_t)closing[0] == 0x88);
+        close(fd);
+        for (int i = 0; i < 60; ++i) { { std::lock_guard<std::mutex> l(mu); if (!closed.empty()) break; } std::this_thread::sleep_for(std::chrono::milliseconds(25)); }
+        { std::lock_guard<std::mutex> l(mu); CHECK(closed.size() == 1); }
+        CHECK(host.wsClientCount() == 0);
+        CHECK(!host.wsSend(id, "gone", true));
+        // A normal close frame from the client ends the session politely.
+        fd = upgrade("/ws/play?token=s3cret", origin);
+        readFor(fd, 1500, "\r\n\r\n");
+        std::string closeFrame = maskedFrame(0x8, "");
+        (void)!write(fd, closeFrame.data(), closeFrame.size());
+        CHECK(!readFor(fd, 1500, "\x88").empty());
+        close(fd);
+    }
 
     host.stop();
     CHECK(!host.running());

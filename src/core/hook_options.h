@@ -48,6 +48,8 @@ public:
             {"vision.port", "Vision", "Vision HTTP port", HookOptionInfo::Float, "28998", 1024.0f, 65535.0f},
             {"vision.bind_all", "Vision", "Reachable from other machines (default: this machine only)", HookOptionInfo::Bool, "0", 0, 0},
             {"vision.view", "Vision", "In-window view: off, web (status card) or canvas (native Vision)", HookOptionInfo::Text, "off", 0, 0},
+            {"vision.play", "Vision", "Web player (/play) for the game canvas: off, view (watch only) or control (keyboard and mouse from the browser)", HookOptionInfo::Text, "view", 0, 0},
+            {"vision.token", "Vision", "Access token for the web player when reachable from other machines (blank: made at start)", HookOptionInfo::Text, "", 0, 0},
             {"vision.web_root", "Vision", "Folder with the Vision page (blank: find assets/vision/web)", HookOptionInfo::Text, "", 0, 0},
             {"postfx.enabled", "Post-processing", "ReShade-compatible effects", HookOptionInfo::Bool, "1", 0, 0},
             {"postfx.preset", "Post-processing", "Preset (name or path)", HookOptionInfo::Text, "", 0, 0},

@@ -8,7 +8,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <functional>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -63,11 +65,89 @@ bool unsafeSegment(const std::string& seg) {
            seg.find('\0') != std::string::npos;
 }
 
+
+// SHA-1 and base64 for the WebSocket handshake (RFC 6455 section 4.2.2).
+std::string sha1(const std::string& data) {
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    std::string msg = data;
+    const uint64_t bits = (uint64_t)data.size() * 8;
+    msg.push_back((char)0x80);
+    while (msg.size() % 64 != 56) msg.push_back(0);
+    for (int i = 7; i >= 0; --i) msg.push_back((char)((bits >> (i * 8)) & 0xff));
+    auto rol = [](uint32_t v, int n) { return (v << n) | (v >> (32 - n)); };
+    for (size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)(uint8_t)msg[off + i * 4] << 24) | ((uint32_t)(uint8_t)msg[off + i * 4 + 1] << 16) |
+                   ((uint32_t)(uint8_t)msg[off + i * 4 + 2] << 8) | (uint32_t)(uint8_t)msg[off + i * 4 + 3];
+        for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999u; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1u; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6u; }
+            const uint32_t t = rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol(b, 30); b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    std::string out;
+    for (uint32_t v : h)
+        for (int i = 3; i >= 0; --i) out.push_back((char)((v >> (i * 8)) & 0xff));
+    return out;
+}
+
+std::string base64(const std::string& in) {
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    size_t i = 0;
+    for (; i + 2 < in.size(); i += 3) {
+        const uint32_t v = ((uint8_t)in[i] << 16) | ((uint8_t)in[i + 1] << 8) | (uint8_t)in[i + 2];
+        out += t[v >> 18]; out += t[(v >> 12) & 63]; out += t[(v >> 6) & 63]; out += t[v & 63];
+    }
+    if (i + 1 == in.size()) {
+        const uint32_t v = (uint8_t)in[i] << 16;
+        out += t[v >> 18]; out += t[(v >> 12) & 63]; out += "==";
+    } else if (i + 2 == in.size()) {
+        const uint32_t v = ((uint8_t)in[i] << 16) | ((uint8_t)in[i + 1] << 8);
+        out += t[v >> 18]; out += t[(v >> 12) & 63]; out += t[(v >> 6) & 63]; out += '=';
+    }
+    return out;
+}
+
+std::string lowerCopy(std::string s) {
+    for (auto& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// Value of a request header (case-insensitive name), trimmed; empty when absent.
+std::string headerValue(const std::string& head, const std::string& name) {
+    const std::string lhead = lowerCopy(head);
+    const std::string key = "\r\n" + lowerCopy(name) + ":";
+    size_t at = lhead.find(key);
+    if (at == std::string::npos) return "";
+    at += key.size();
+    size_t end = head.find("\r\n", at);
+    std::string v = head.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r')) v.pop_back();
+    return v;
+}
+
+constexpr size_t kMaxWsMessage = 1u << 20;   // messages from the page are input events: small
+
 struct Conn {
     int fd = -1;
     std::string in;
     std::string out;
     bool sse = false;
+    bool ws = false;
+    uint64_t wsId = 0;
+    std::string wsIn;         // undecoded bytes from the client
+    std::string wsMessage;    // fragmented message being assembled
+    bool wsMessageBinary = false;
     bool closeAfterWrite = false;
     std::chrono::steady_clock::time_point lastWrite = std::chrono::steady_clock::now();
 };
@@ -83,6 +163,11 @@ struct Host::Impl {
     std::thread thread;
     std::atomic<bool> stopFlag{false};
     std::atomic<bool> up{false};
+
+    std::string wsPath;
+    WebSocketHandler wsHandler;
+    uint64_t nextWsId = 1;
+    std::vector<std::function<void()>> deferred;  // callbacks to run outside the lock
 
     mutable std::mutex mutex;  // guards everything below
     std::vector<Conn> conns;
@@ -191,6 +276,36 @@ struct Host::Impl {
         std::string method, target, version;
         line >> method >> target >> version;
         Conn* c = &conns[idx];
+        {
+            // WebSocket upgrade of the play endpoint.
+            std::string upath = target.substr(0, target.find('?'));
+            if (!wsPath.empty() && upath == wsPath && method == "GET" &&
+                lowerCopy(headerValue(conns[idx].in, "Upgrade")) == "websocket") {
+                const std::string key = headerValue(conns[idx].in, "Sec-WebSocket-Key");
+                const std::string origin = headerValue(conns[idx].in, "Origin");
+                const std::string host = headerValue(conns[idx].in, "Host");
+                const size_t q = target.find('?');
+                const std::string query = q == std::string::npos ? "" : target.substr(q + 1);
+                // A page from another site must not drive the game: the Origin has to be this host.
+                const bool sameOrigin = origin.empty() ? false : origin == "http://" + host;
+                if (key.empty() || !sameOrigin) {
+                    respond(*c, 403, "Forbidden", "text/plain", "cross-site WebSocket refused");
+                    return;
+                }
+                if (wsHandler.authorize && !wsHandler.authorize(query)) {
+                    respond(*c, 401, "Unauthorized", "text/plain", "access token required");
+                    return;
+                }
+                c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: " + base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) + "\r\n\r\n";
+                c->ws = true;
+                c->wsId = nextWsId++;
+                c->in.clear();
+                const uint64_t id = c->wsId;
+                if (wsHandler.onOpen) { auto cb = wsHandler.onOpen; deferred.push_back([cb, id] { cb(id); }); }
+                return;
+            }
+        }
         if (method != "GET" && method != "HEAD") {
             respond(*c, 405, "Method Not Allowed", "text/plain",
                     "Vision in torch is view-only: orders are not supported");
@@ -216,6 +331,60 @@ struct Host::Impl {
             return (void)fd;
         }
         serveStatic(*c, path);
+    }
+
+    static std::string wsFrame(const std::string& payload, uint8_t opcode) {
+        std::string f;
+        f.push_back((char)(0x80 | opcode));
+        if (payload.size() < 126) f.push_back((char)payload.size());
+        else if (payload.size() < 65536) { f.push_back(126); f.push_back((char)(payload.size() >> 8)); f.push_back((char)(payload.size() & 0xff)); }
+        else { f.push_back(127); for (int i = 7; i >= 0; --i) f.push_back((char)(((uint64_t)payload.size() >> (i * 8)) & 0xff)); }
+        f += payload;
+        return f;
+    }
+
+    // Consumes complete frames from c.wsIn; queues messages/pongs/close.
+    void parseWs(Conn& c) {
+        for (;;) {
+            const std::string& b = c.wsIn;
+            if (b.size() < 2) return;
+            const uint8_t b0 = (uint8_t)b[0], b1 = (uint8_t)b[1];
+            const bool fin = b0 & 0x80;
+            const uint8_t opcode = b0 & 0x0f;
+            const bool masked = b1 & 0x80;
+            uint64_t len = b1 & 0x7f;
+            size_t pos = 2;
+            if (len == 126) { if (b.size() < 4) return; len = ((uint64_t)(uint8_t)b[2] << 8) | (uint8_t)b[3]; pos = 4; }
+            else if (len == 127) {
+                if (b.size() < 10) return;
+                len = 0;
+                for (int i = 0; i < 8; ++i) len = (len << 8) | (uint8_t)b[2 + i];
+                pos = 10;
+            }
+            if (!masked || len > kMaxWsMessage) { c.closeAfterWrite = true; c.out += wsFrame("", 0x8); return; }  // clients must mask
+            if (b.size() < pos + 4 + len) return;
+            const uint8_t* mask = (const uint8_t*)b.data() + pos;
+            std::string payload(b.data() + pos + 4, (size_t)len);
+            for (size_t i = 0; i < payload.size(); ++i) payload[i] ^= (char)mask[i & 3];
+            c.wsIn.erase(0, pos + 4 + (size_t)len);
+            if (opcode == 0x8) { c.out += wsFrame("", 0x8); c.closeAfterWrite = true; return; }
+            if (opcode == 0x9) { c.out += wsFrame(payload, 0xA); continue; }
+            if (opcode == 0xA) continue;
+            if (opcode == 0x1 || opcode == 0x2) { c.wsMessage = payload; c.wsMessageBinary = opcode == 0x2; }
+            else if (opcode == 0x0) c.wsMessage += payload;
+            else continue;
+            if (c.wsMessage.size() > kMaxWsMessage) { c.closeAfterWrite = true; return; }
+            if (fin) {
+                if (wsHandler.onMessage) {
+                    auto cb = wsHandler.onMessage;
+                    const uint64_t id = c.wsId;
+                    std::string m = std::move(c.wsMessage);
+                    const bool bin = c.wsMessageBinary;
+                    deferred.push_back([cb, id, m = std::move(m), bin] { cb(id, m, bin); });
+                }
+                c.wsMessage.clear();
+            }
+        }
     }
 
     void flushPendingLocked() {
@@ -273,10 +442,17 @@ struct Host::Impl {
                     char buf[4096];
                     for (;;) {
                         ssize_t r = recv(c.fd, buf, sizeof buf, 0);
+                        if (r > 0 && c.ws) {
+                            c.wsIn.append(buf, (size_t)r);
+                            parseWs(c);
+                            if (c.closeAfterWrite) break;
+                            continue;
+                        }
                         if (r > 0) {
                             if (!c.sse && !c.closeAfterWrite) c.in.append(buf, (size_t)r);
                             if (c.in.size() > kMaxRequest) { c.closeAfterWrite = true; c.out.clear(); break; }
                         } else if (r == 0) {
+                            if (c.ws) { c.closeAfterWrite = true; c.out.clear(); break; }
                             if (!c.sse || c.out.empty()) c.closeAfterWrite = true;
                             c.sse = false;
                             c.out.clear();
@@ -306,11 +482,18 @@ struct Host::Impl {
             for (size_t i = 0; i < conns.size();) {
                 Conn& c = conns[i];
                 if (c.closeAfterWrite && c.out.empty()) {
+                    if (c.ws && wsHandler.onClose) { auto cb = wsHandler.onClose; const uint64_t id = c.wsId; deferred.push_back([cb, id] { cb(id); }); }
                     close(c.fd);
                     conns.erase(conns.begin() + (long)i);
                 } else {
                     ++i;
                 }
+            }
+            if (!deferred.empty()) {
+                std::vector<std::function<void()>> run;
+                run.swap(deferred);
+                lock.unlock();
+                for (auto& f : run) f();
             }
         }
         std::lock_guard<std::mutex> lock(mutex);
@@ -370,6 +553,39 @@ void Host::stop() {
 
 bool Host::running() const { return impl->up; }
 uint16_t Host::port() const { return impl->boundPort; }
+
+void Host::setWebSocket(const std::string& path, WebSocketHandler handler) {
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    impl->wsPath = path;
+    impl->wsHandler = std::move(handler);
+}
+
+bool Host::wsSend(uint64_t id, const std::string& payload, bool binary) {
+    {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        Conn* found = nullptr;
+        for (Conn& c : impl->conns)
+            if (c.ws && c.wsId == id && !c.closeAfterWrite) { found = &c; break; }
+        if (!found) return false;
+        found->out += Impl::wsFrame(payload, binary ? 0x2 : 0x1);
+    }
+    impl->wake();
+    return true;
+}
+
+size_t Host::wsBacklog(uint64_t id) const {
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    for (const Conn& c : impl->conns)
+        if (c.ws && c.wsId == id) return c.out.size();
+    return 0;
+}
+
+size_t Host::wsClientCount() const {
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    size_t n = 0;
+    for (const Conn& c : impl->conns) n += c.ws && !c.closeAfterWrite ? 1 : 0;
+    return n;
+}
 
 size_t Host::clientCount() const {
     std::lock_guard<std::mutex> lock(impl->mutex);

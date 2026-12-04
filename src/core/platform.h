@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "core/joystick_input.h"
@@ -145,6 +146,22 @@ public:
 
     InputState& input() { return inputState; }
 
+    // Input from the Vision player page (a remote browser), delivered into the
+    // same InputState as local events on the next processEvents(). Thread-safe.
+    struct RemoteInput {
+        enum Kind { Key, Button, Motion, Wheel, Text } kind = Key;
+        int code = 0;            // Key: SDL scancode; Button: 1 left 2 middle 3 right
+        bool down = false;       // Key/Button
+        bool hasPosition = false;
+        double fx = 0, fy = 0;   // Motion: pointer position as a fraction of the canvas
+        double dx = 0, dy = 0;   // Motion: relative movement (window units); Wheel: dy
+        std::string text;        // Text
+    };
+    void injectRemoteInput(const RemoteInput& in);
+    // The game wants the pointer captured (mouse-look); a remote page mirrors that.
+    bool relativeMouseWanted() const { return relativeWanted; }
+    bool mouseVisibleWanted() const { return mouseWanted; }
+
     // The size the game renders at: the whole window, or the upper-left
     // region left over while the developer panel is shown.
     int32_t width() const;
@@ -198,6 +215,10 @@ private:
     void ensureSceneTarget();
     void bindSceneTarget();
     bool mouseEnabled = true;
+    bool textInputActive = false;
+    std::vector<RemoteInput> remoteQueue;
+    std::mutex remoteMutex;
+    void drainRemoteInput();
     bool mouseWanted = true, softwareCursor = false;
 };
 
