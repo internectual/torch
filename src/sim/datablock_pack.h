@@ -65,6 +65,8 @@ public:
     // (case-insensitive, -1 when absent or the shape is unavailable).
     int findSequence(const std::string& name) const;
     int findNode(const std::string& name) const;
+    // findSequence on the shape a field names; -2 when that shape is unavailable.
+    int findSequenceIn(const char* shapeField, const std::string& name) const;
 
     // if (writeFlag(id)) writeRangedU32(id, DataBlockObjectIdFirst, DataBlockObjectIdLast)
     void writeRef(uint32_t id);

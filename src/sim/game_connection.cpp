@@ -679,11 +679,14 @@ bool GameConnection::pushMove(const ClientMoveIn& move) {
 
 // NetConnection::eventWritePacket.
 void GameConnection::writeEvents(TorqueBitWriter& w, std::vector<std::shared_ptr<NetEventOut>>& sent) {
+    const bool trace = isServer && std::getenv("TORCH_NET_TRACE") != nullptr;
     while (!unorderedQueue.empty() && w.bitPosition() <= packetBudgetBits()) {
         auto event = unorderedQueue.front();
         unorderedQueue.pop_front();
         w.writeFlag(true);
         w.writeInt(event->classIndex, NetEventClassBits);
+        if (trace) Console::instance().printf(LogLevel::Info, "NET event unordered class %d at %zu",
+                                              event->classIndex, w.bitPosition());
         if (event->pack) event->pack(w);
         sent.push_back(event);
     }
@@ -697,10 +700,15 @@ void GameConnection::writeEvents(TorqueBitWriter& w, std::vector<std::shared_ptr
         if (!w.writeFlag(event->sequence == prevSeq + 1)) w.writeInt(event->sequence & 0x7f, 7);
         prevSeq = event->sequence;
         w.writeInt(event->classIndex, NetEventClassBits);
+        const size_t start = w.bitPosition();
         if (event->pack) event->pack(w);
+        if (trace)
+            Console::instance().printf(LogLevel::Info, "NET event seq %d class %d bits %zu-%zu",
+                                       event->sequence, event->classIndex, start, w.bitPosition());
         sent.push_back(event);
     }
     w.writeFlag(false);
+    if (trace) Console::instance().printf(LogLevel::Info, "NET events end at %zu", w.bitPosition());
 }
 
 void GameConnection::checkPacketSend(double now) {
@@ -741,6 +749,9 @@ void GameConnection::checkPacketSend(double now) {
         writeClientPacket(w, sent);
     }
     inFlight[protocol.lastSent()] = std::move(sent);
+    if (std::getenv("TORCH_NET_TRACE") && !refs.empty())
+        Console::instance().printf(LogLevel::Info, "NET packet seq %u carried %zu ghost entries, %zu bytes",
+                                   (unsigned)protocol.lastSent(), refs.size(), w.data().size());
     ghostsInFlight[protocol.lastSent()] = std::move(refs);
     sendTimeInFlight[protocol.lastSent()] = Timer::now() * 1000.0;
     transmit(w.data());
@@ -796,6 +807,9 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
             controlKeyInFlight.erase(it);
         }
         if (auto it = ghostsInFlight.find(ack.sequence); it != ghostsInFlight.end()) {
+            if (std::getenv("TORCH_NET_TRACE"))
+                Console::instance().printf(LogLevel::Info, "NET packet seq %u %s", (unsigned)ack.sequence,
+                                           ack.acknowledged ? "acked" : "dropped");
             if (ack.acknowledged) ghostPacketReceived(it->second);
             else ghostPacketDropped(it->second);
             ghostsInFlight.erase(it);
@@ -1165,6 +1179,16 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
     std::vector<GhostInfo*> updates;
     for (auto& ghost : ghosts) {
         if (ghost.index < 0) continue;
+        // NetConnection::ghostWritePacket: a ghost killed before the client
+        // ever got it (a projectile that hit something right away) is freed
+        // without a kill; the client has no object to delete, and the
+        // retail client crashes deleting the missing ghost.
+        if ((ghost.flags & GhostInfo::KillGhost) && (ghost.flags & GhostInfo::NotYetGhosted)) {
+            if (std::getenv("TORCH_NET_TRACE"))
+                Console::instance().printf(LogLevel::Info, "NET ghost %d freed before it was sent", ghost.index);
+            ghost = GhostInfo{};
+            continue;
+        }
         maxIndex = std::max(maxIndex, ghost.index);
         if (!ghost.updateMask || (ghost.flags & (GhostInfo::KillingGhost | GhostInfo::Ghosting))) continue;
         updates.push_back(&ghost);
@@ -1183,8 +1207,10 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
     for (int m = maxIndex; m >>= 1;) ++sendSize;
     if (sendSize < 3) sendSize = 3;
     w.writeInt(sendSize - 3, 3);
+    const bool traceEntries = std::getenv("TORCH_NET_TRACE") != nullptr;
     for (GhostInfo* ghost : updates) {
         if (w.bitPosition() > packetBudgetBits()) break;
+        const size_t entryStart = w.bitPosition();
         w.writeFlag(true);
         w.writeInt(ghost->index, sendSize);
         const uint32_t updateMask = ghost->updateMask;
@@ -1194,6 +1220,8 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
             ghost->updateMask = 0;
             ref.flags = GhostInfo::KillingGhost;
             w.writeFlag(true);
+            if (std::getenv("TORCH_NET_TRACE"))
+                Console::instance().printf(LogLevel::Info, "NET ghost %d kill (%s)", ghost->index, ghost->object.c_str());
         } else {
             w.writeFlag(false);
             NetObject* net = netObjectFor(ghost->object);
@@ -1201,6 +1229,12 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
                 ghost->flags = (ghost->flags & ~GhostInfo::NotYetGhosted) | GhostInfo::Ghosting;
                 ref.flags = GhostInfo::Ghosting;
                 w.writeInt(net->netClassId(), 7);
+                if (std::getenv("TORCH_NET_TRACE")) {
+                    ScriptObject* so = ScriptEngine::instance().findObject(ghost->object.c_str());
+                    Console::instance().printf(LogLevel::Info, "NET ghost %d create %s (%s) datablock %s",
+                        ghost->index, so ? so->className.c_str() : "?", ghost->object.c_str(),
+                        so ? Fields::string(so, "dataBlock").c_str() : "");
+                }
             }
             const uint32_t retMask = net->packUpdate(*this, updateMask, w);
             ghost->updateMask = retMask;
@@ -1208,6 +1242,11 @@ void GameConnection::writeGhosts(TorqueBitWriter& w, std::vector<GhostRef>& refs
         }
         ghost->updateSkipCount = 0;
         refs.push_back(ref);
+        if (traceEntries) {
+            ScriptObject* so = ScriptEngine::instance().findObject(ghost->object.c_str());
+            Console::instance().printf(LogLevel::Info, "NET entry idx %d %s mask 0x%x bits %zu-%zu",
+                ghost->index, so ? so->className.c_str() : "?", ref.mask, entryStart, w.bitPosition());
+        }
     }
     w.writeFlag(false);
 }

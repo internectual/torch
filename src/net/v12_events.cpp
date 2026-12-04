@@ -234,8 +234,10 @@ bool readServerEvents(V12BitStream& stream, NetStringTable& strings,
         } else if (header.classId == 20) {
             event.hasAudio = true;
             event.audioTargetId = (uint16_t)stream.readUnsigned(9);
-            stream.readUnsigned(12); // file tag
-            event.audioProfileId = (int)stream.readRange(3, 1026);
+            // SimTargetAudioEvent::unpack: a 10-bit string id, then the
+            // description's 11-bit id behind a flag.
+            stream.readUnsigned(10); // file tag
+            event.audioProfileId = stream.readFlag() ? (int)stream.readUnsigned(11) : -1;
             if (stream.readFlag()) {
                 event.audioPosition = stream.readCompressedPoint(compressionPoint, 0.5f);
                 event.audioHasPosition = true;

@@ -2554,8 +2554,10 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
             bs.readU16(); // file tag
             if (bs.readFlag()) bs.readInt(11); // audio description ID
         } else {
-            bs.readInt(12); // file tag
-            bs.readRangedU32(3, 1026); // audio description ID
+            // SimTargetAudioEvent::unpack: a 10-bit string id, then the
+            // description's 11-bit id behind a flag.
+            bs.readInt(10); // file tag
+            if (bs.readFlag()) bs.readInt(11); // audio description ID
         }
         if (bs.readFlag()) {
             const Vec3 position = bs.readCompressedPoint(compressionPoint, 0.5f);

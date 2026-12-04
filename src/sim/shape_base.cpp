@@ -1362,6 +1362,17 @@ void ShapeBase::processShapeTick() {
             fading = false;
         }
     }
+    // ShapeBase::processTick: the damage flash and white-out fade by
+    // $SB::DFDec and $SB::WODec (0.007) a tick.
+    if (damageFlash > 0.0f || whiteOut > 0.0f) {
+        TorqueScript* ts = ScriptEngine::exists() ? ScriptEngine::instance().ts() : nullptr;
+        auto decrement = [ts](const char* name) {
+            const std::string text = ts ? ts->getGlobal(name).toString() : std::string();
+            return text.empty() ? 0.007f : std::strtof(text.c_str(), nullptr);
+        };
+        if (damageFlash > 0.0f) damageFlash = std::max(0.0f, damageFlash - decrement("$SB::DFDec"));
+        if (whiteOut > 0.0f) whiteOut = std::max(0.0f, whiteOut - decrement("$SB::WODec"));
+    }
     // Energy management
     if (damageState == Enabled && !dataBool("inheritEnergyFromMount", false))
         energy = std::clamp(energy + rechargeRate, 0.0f, std::max(0.0f, maxEnergy()));

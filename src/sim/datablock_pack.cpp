@@ -40,6 +40,11 @@ int Context::findSequence(const std::string& name) const {
     return names ? findShapeName(names->sequences, name) : -1;
 }
 
+int Context::findSequenceIn(const char* shapeField, const std::string& name) const {
+    const ShapeNames* names = shapeNames ? shapeNames(str(shapeField)) : nullptr;
+    return names ? findShapeName(names->sequences, name) : -2;
+}
+
 int Context::findNode(const std::string& name) const {
     const ShapeNames* names = shapeNames ? shapeNames(str("shapeFile")) : nullptr;
     return names ? findShapeName(names->nodes, name) : -1;
@@ -105,7 +110,7 @@ static uint32_t declaredRef(const ScriptObject* data, uint32_t id) {
     if (!data || !id || data->id <= 0) return id;
     int newest = data->id - 1;
     if (auto it = data->internals.find("__dbRedeclaredAt"); it != data->internals.end())
-        newest = std::max(newest, it->second.toInt());
+        newest = std::max(newest, std::atoi(it->second.toString().c_str()));
     return (int)id > newest && (int)id != data->id ? 0 : id;
 }
 

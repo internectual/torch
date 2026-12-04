@@ -33,7 +33,10 @@ constexpr uint32_t DataBlockIdFirst = 3, DataBlockIdLast = 2050;
 // SimTargetAudioEvent's description range and file tag width, as the
 // client's readers (DemoParser, V12::readServerEvents) decode them.
 constexpr uint32_t AudioDescriptionIdLast = 1026;
-constexpr int AudioFileTagBits = 12;
+// SimTargetAudioEvent (retail pack/unpack): a 10-bit string id, and an 11-bit
+// description id (getBinLog2(getNextPow2(0x800))).
+constexpr int AudioFileTagBits = 10;
+constexpr int AudioDescriptionIdBits = 11;
 constexpr int StringIdBitSize = 10;
 constexpr int NetStringEventClass = 7;
 
@@ -1030,9 +1033,12 @@ void registerTargetManagerNatives(TorqueScript& ts) {
                     checkString(*connection, fileTag);
                     post(*connection, SimTargetAudioEvent,
                          [target, fileTag, descriptionId, sendPos, pos, update](TorqueBitWriter& w) {
+                             // SimTargetAudioEvent::pack (retail): the target, the
+                             // file tag as a 10-bit string id, then the description's
+                             // id in 11 bits behind a flag.
                              w.writeInt(target, TargetIdBitSize);
                              w.writeInt((int32_t)fileTag, AudioFileTagBits);
-                             w.writeRangedU32((uint32_t)descriptionId, DataBlockIdFirst, AudioDescriptionIdLast);
+                             if (w.writeFlag(descriptionId != -1)) w.writeInt(descriptionId, AudioDescriptionIdBits);
                              if (w.writeFlag(sendPos)) w.writeCompressedPoint(pos, 0.5f);
                              w.writeFlag(update);
                          });

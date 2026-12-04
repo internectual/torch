@@ -99,6 +99,13 @@ void packLinear(Context& c) {
     else fizzleUnderwaterMS = tickRound(fizzleUnderwaterMS);
     int32_t activateDelayMS = c.s32("activateDelayMS", -1);
     if (activateDelayMS < 0 || activateDelayMS > lifetimeMS) activateDelayMS = -1;
+    // LinearProjectileData::load (run on the server too): a delay needs the
+    // projectile shape's activate and maintain sequences.
+    if (activateDelayMS != -1 && !c.str("projectileShapeName").empty()) {
+        const int activate = c.findSequenceIn("projectileShapeName", "activate");
+        const int maintain = c.findSequenceIn("projectileShapeName", "maintain");
+        if (activate == -1 || maintain == -1) activateDelayMS = -1;
+    }
     lifetimeMS = tickRound(lifetimeMS);
     fizzleTimeMS = tickRound(fizzleTimeMS);
 
@@ -141,7 +148,9 @@ void packGrenade(Context& c) {
 void packSeeker(Context& c) {
     packProjectile(c);
     auto& w = c.w;
-    const int32_t lifetimeMS = tickRound(std::clamp(c.s32("lifetimeMS", 3000), 500, 30000));
+    // SeekerProjectileData::onAdd clamps to [500, 30000]; rounding up to a
+    // whole tick could leave that range, so it stays as clamped.
+    const int32_t lifetimeMS = std::clamp(c.s32("lifetimeMS", 3000), 500, 30000);
     const float muzzleVelocity = std::max(c.f32("muzzleVelocity", 100.0f), 0.1f);
     const float turningSpeed = std::clamp(c.f32("turningSpeed", 180.0f), 0.0f, 2000.0f);
     const float avoidSpeed = std::clamp(c.f32("terrainAvoidanceSpeed", 180.0f), 0.0f, 2000.0f);
