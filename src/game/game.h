@@ -1017,6 +1017,9 @@ public:
 
     uint32_t moveSeq = 0;
     void dispatchClientCommand(const std::vector<std::string>& raw, const std::vector<bool>& tagged);
+    // Sees every server command the client receives (name, tag, template,
+    // arguments..., tags expanded) before the scripts do. Vision's feed listens here.
+    void setCommandTap(std::function<void(const std::vector<std::string>&)> tap) { commandTap = std::move(tap); }
     void resetLiveMissionState();
     void clearMissionAudio();
     void clearProjectileAudio();
@@ -1473,6 +1476,7 @@ private:
     // Projectile trail system
 
     // Live network ghost tracking
+    std::function<void(const std::vector<std::string>&)> commandTap;
     GhostTracker liveGhosts;
     std::map<uint16_t, std::string> nativeDatablockShapes;
     std::map<uint32_t, ParsedDataBlock> nativeDatablocks;

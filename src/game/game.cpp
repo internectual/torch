@@ -13233,6 +13233,7 @@ void Game::dispatchClientCommand(const std::vector<std::string>& raw, const std:
     // function clientCmd<name> with its arguments, tags expanded.
     const std::vector<std::string> args = RemoteCommand::scriptArguments(raw, tagged);
     if (args.empty()) return;
+    if (commandTap) commandTap(args);
     if (auto* ts = Engine::instance().script().ts()) {
         if (!ts->dispatchClientCommand(args))
             Console::instance().printf(LogLevel::Warn,

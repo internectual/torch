@@ -3,6 +3,8 @@
 #include "core/hook_options.h"
 #include "postfx/postfx_runtime.h"
 #include "core/engine.h"
+#include "vision/vision_service.h"
+#include "vision/vision_canvas.h"
 #include "script/mem_patch.h"
 #include "core/t2_version.h"
 #include "won/won_runtime.h"
@@ -2817,6 +2819,7 @@ void Engine::run() {
             devPanel.setStats(st);
             devPanel.update(*plat);
         }
+        Vision::Service::instance().update(*g, Timer::now());
 
         // M key toggles minimap
         {
@@ -3636,7 +3639,7 @@ void Engine::run() {
                     }
                 }
                 static bool wasInMenu = true;
-                if (g->state() == Game::Playing && wasInMenu) { plat->setRelativeMouse(true); plat->showMouse(false); wasInMenu = false; }
+                if (g->state() == Game::Playing && wasInMenu && !Vision::Canvas::instance().wantsPointer(*g)) { plat->setRelativeMouse(true); plat->showMouse(false); wasInMenu = false; }
                 if (g->state() != Game::Playing) wasInMenu = true;
                 if (!g->targetFinderOpen()) g->applyInput(input);
                 else g->applyInput(Game::InputMove{});
@@ -3658,7 +3661,12 @@ void Engine::run() {
                     if (g->isDemoPlaying()) telemetry.view(g->getDemoTime(), g->telemetryViewYaw());
                 }
                 const bool cursorOn = gui && gui->isCursorOn();
-                if (LiveMovePolicy::shouldCaptureMouse(
+                const bool visionPointer = Vision::Canvas::instance().wantsPointer(*g);
+                if (visionPointer) {
+                    // Vision's canvas or card owns the pointer: it clicks, drags and scrolls.
+                    plat->setRelativeMouse(false);
+                    plat->showMouse(true);
+                } else if (LiveMovePolicy::shouldCaptureMouse(
                         g->state() == Game::Playing, g->targetFinderOpen(), cursorOn)) {
                     plat->setRelativeMouse(true);
                     plat->showMouse(false);
@@ -3792,6 +3800,7 @@ void Engine::run() {
         if (isPlaying) {
             g->menu().setActive(false);
             if (gui) gui->render();
+            Vision::Canvas::instance().draw(*ren, *plat, *g);
             ren->flushQueuedScreenshots(); plat->swapBuffers();
             continue;
         }
@@ -3893,6 +3902,7 @@ void Engine::run() {
 }
 
 void Engine::shutdown() {
+    Vision::Service::instance().shutdown();
     netInterfaceShutdown();
     won::WonRuntime::instance().shutdown();
     if (!plat && !filesys && !ren && !aud && !scr && !net && !g && !gui && !tim)

@@ -155,6 +155,9 @@ set(TORCH_FILESYSTEM_TEST_SOURCES
 
 set(TORCH_ENGINE_SOURCES
     src/vision/vision_host.cpp
+    src/vision/vision_feed.cpp
+    src/vision/vision_service.cpp
+    src/vision/vision_canvas.cpp
     src/stb_image_impl.cpp
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
@@ -256,7 +259,7 @@ target_include_directories(torch PRIVATE src ${GSM_INCLUDE_DIR})
 
 torch_link_engine_dependencies(torch)
 
-target_compile_definitions(torch PRIVATE GLEW_STATIC)
+target_compile_definitions(torch PRIVATE GLEW_STATIC TORCH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 torch_set_version_definitions(torch)
 
 # Dedicated server runtime; it shares the engine source set but runs headless.
@@ -272,6 +275,7 @@ torch_link_engine_dependencies(torch_server)
 
 target_compile_definitions(torch_server PRIVATE
     TORCH_DEDICATED
+    TORCH_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
 torch_set_version_definitions(torch_server)
 
@@ -589,6 +593,19 @@ add_executable(torch_vision_host_test
 target_include_directories(torch_vision_host_test PRIVATE src)
 target_link_libraries(torch_vision_host_test PRIVATE Threads::Threads)
 add_test(NAME torch_vision_host COMMAND torch_vision_host_test)
+
+# Vision feed: the JSON shapes, message parsing and map-file builders (no engine).
+add_executable(torch_vision_feed_test
+    tests/vision_feed_test.cpp
+    src/vision/vision_feed.cpp
+)
+target_include_directories(torch_vision_feed_test PRIVATE src)
+add_test(NAME torch_vision_feed COMMAND torch_vision_feed_test)
+
+# The Vision web page ships next to the executable (assets/vision/web) and is
+# installed under share/torch; Service::locateWebRoot finds either.
+file(COPY assets/vision DESTINATION ${CMAKE_BINARY_DIR}/assets)
+install(DIRECTORY assets/vision/web DESTINATION share/torch/assets/vision)
 
 add_executable(torch_torque_bit_writer_test
     tests/torque_bit_writer_test.cpp

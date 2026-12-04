@@ -129,6 +129,28 @@ while the lease is active, unless a manual address is configured via
 what the server browser's master observes. A mapping exposes your game port to the Internet
 but cannot bypass CGNAT, an upstream NAT or firewall, or a local firewall.
 
+## Shazbot Vision
+
+Torch can host the Shazbot Vision page (a live top-down tactical map, 3D orbit
+view, scoreboard, events and chat) for whatever it is showing: a joined server or
+a recording. It is view-only; there are no orders. Turn it on in the dev panel
+(Pause key, Vision tab) or in `torch.cfg`:
+
+```
+hook.vision.enable = 1
+hook.vision.port = 28998        # not a WON port (15104-15108)
+hook.vision.bind_all = 0        # 1: reachable from other machines
+hook.vision.view = off          # off | web | canvas
+hook.vision.web_root =          # blank: assets/vision/web next to the executable or source tree
+```
+
+Open `http://127.0.0.1:28998/` in a browser. With `view = web` the game canvas
+shows a card with that address and an Open button; with `view = canvas` the
+canvas draws Vision itself (top-down Command Circuit with terrain relief, a
+100 m grid, orbit camera, scoreboard, events and chat) from the same data the
+page gets. The page is vendored under `assets/vision/web` (three.js and its
+license included).
+
 ## Render modifiers
 
 The default rule files are `config/render-modifiers.datablocks.cfg` and

@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shazbot Vision</title>
+<link rel="stylesheet" href="./scoreboard.css">
+<style>
+  :root { --bg:#02070a; --fg:#9ff; --dim:#4a7a80; --a:#19f5c6; --b:#ff3da8; --c:#ffc24a; --panel:rgba(3,14,18,.62); --line:rgba(25,245,198,.28); --bottom-h:150px; }
+  * { box-sizing:border-box; }
+  html, body { scrollbar-color:rgba(25,245,198,.35) transparent; margin:0; height:100%; background:var(--bg); color:var(--fg); font:12px/1.35 ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", monospace; overflow:hidden; }
+  canvas#scene, canvas#rain { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  canvas#rain { pointer-events:none; mix-blend-mode:screen; }
+  canvas#cmd { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; display:none; }
+  body.command canvas#cmd { display:block; } body.command canvas#rain { display:none; }
+  #orders { display:none; } body.command #orders { display:block; } body.command #actions, body.command #voice { display:none; }
+  #orders button { background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:2px 7px; font:inherit; cursor:pointer; margin:0 4px 4px 0; }
+  #orders button:disabled { opacity:.35; cursor:default; } #orders button.on { background:var(--c); color:#001; border-color:var(--c); }
+  #orders .who { color:var(--c); margin-bottom:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* The HUD is one grid: left column, the open scene in the middle, right column, and a bottom row of fixed height. Nothing is placed by a
+     hard-coded offset, so no panel can move another: a column's last panel takes what is left and scrolls inside itself. */
+  #hud { position:fixed; inset:0; pointer-events:none; display:grid; grid-template-columns:clamp(320px,24vw,420px) minmax(0,1fr) 270px; grid-template-rows:minmax(0,1fr) auto var(--bottom-h) auto; gap:10px; padding:12px 14px; }
+  .col, .panel { scrollbar-color:rgba(25,245,198,.35) transparent; }
+  .col { display:flex; flex-direction:column; gap:10px; min-height:0; min-width:0; }
+  #colL { grid-column:1; grid-row:1; min-width:320px; overflow-y:auto; overflow-x:hidden; scrollbar-width:thin; pointer-events:none; }
+  #colR { grid-column:3; grid-row:1; overflow-y:auto; overflow-x:hidden; scrollbar-width:thin; pointer-events:none; }
+  #colR .pane-toggle { display:flex; min-height:18px; align-items:center; justify-content:space-between; gap:10px; color:var(--a); font-weight:600; font-size:12px; letter-spacing:.18em; text-transform:uppercase; cursor:pointer; list-style:none; border-radius:2px; }
+  #colR .pane-toggle::-webkit-details-marker { display:none; }
+  #colR .pane-toggle:hover { background:rgba(25,245,198,.08); }
+  #colR .pane-toggle:focus-visible { outline:2px solid var(--a); outline-offset:3px; }
+  #colR .pane-toggle::after { content:""; width:5px; height:5px; margin-right:3px; border-right:1px solid currentColor; border-bottom:1px solid currentColor; transform:rotate(-45deg); }
+  #colR details[open] > .pane-toggle { margin-bottom:6px; }
+  #colR details[open] > .pane-toggle::after { transform:rotate(45deg); }
+  #bottom { grid-column:1 / 4; grid-row:3; display:grid; grid-template-columns:minmax(0,1fr) 380px; gap:10px; min-height:0; }
+  .panel { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:8px 10px; backdrop-filter:blur(6px); pointer-events:auto; box-shadow:0 0 18px rgba(25,245,198,.08); min-width:0; flex:0 0 auto; }
+  .panel.fill { flex:1 1 0; min-height:70px; overflow:auto; scrollbar-width:thin; }
+  .panel h3 { margin:0 0 6px; font:600 10px/1 inherit; letter-spacing:.18em; text-transform:uppercase; color:var(--a); }
+  .k { color:var(--dim); }
+  .row { display:flex; justify-content:space-between; gap:8px; min-width:0; }
+  .row > span:last-child { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:right; }
+  .row > span:first-child { flex:0 0 auto; }
+
+  /* An unframed row between the scene and the bottom panels: the source buttons (client, server, player) on the left, the live indicator on the right. The buttons wrap. */
+  #srcrow { grid-column:1 / 4; grid-row:2; display:flex; align-items:flex-end; justify-content:space-between; gap:12px; height:52px; pointer-events:none; }
+  #tabs { flex:0 1 70%; min-width:0; max-height:52px; overflow-y:auto; scrollbar-width:thin; display:flex; flex-wrap:wrap; align-content:flex-end; gap:4px; pointer-events:auto; }
+  .tab { border:1px solid var(--line); border-radius:3px; padding:2px 7px; cursor:pointer; color:var(--dim); white-space:normal; overflow-wrap:anywhere; flex:0 1 auto; min-height:20px; }
+  .tab.on { color:#001; background:var(--a); border-color:var(--a); }
+  .tab .dot { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:5px; }
+  #think canvas.mini { height:50px; }
+  #think .k { color:var(--dim); }
+  #mode { font-size:13px; color:var(--c); text-shadow:0 0 10px var(--c); letter-spacing:.12em; text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; } .panel h3.split { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; }
+  .bar { height:6px; background:rgba(255,255,255,.08); border-radius:3px; overflow:hidden; margin:2px 0 6px; }
+  .bar > i { display:block; height:100%; width:0; background:linear-gradient(90deg,var(--a),#7cf); }
+  .bar.warn > i { background:linear-gradient(90deg,var(--b),var(--c)); }
+  #targetlist { min-height:0; }
+  #learning { display:none; position:absolute; left:calc(24px + var(--left-w, 320px)); right:290px; top:12px; bottom:calc(var(--bottom-h) + 110px); flex-direction:column; gap:8px; overflow:auto; background:rgba(2,10,14,.82); }
+  #learning .lhead { display:flex; justify-content:space-between; align-items:center; }
+  #learning .lgrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:8px; }
+  .lcard { border:1px solid var(--line); border-radius:5px; padding:6px 8px; background:rgba(25,245,198,.04); }
+  .lcard .lh { display:flex; justify-content:space-between; color:var(--dim); font-size:11px; }
+  .lcard .lextras { display:flex; align-items:center; gap:5px; }
+  #learning .lhelp { padding:0 4px; font-size:10px; min-width:17px; }
+  #learning .lhelp:focus-visible { outline:2px solid #7cf; }
+  #learning-tip { position:fixed; z-index:100; max-width:min(290px,calc(100vw - 16px)); box-sizing:border-box; pointer-events:none; padding:8px 10px; color:#e8fffa; background:#081a20; border:1px solid #629299; border-radius:5px; box-shadow:0 4px 14px #0009; font:12px/1.45 system-ui,sans-serif; }
+  .lcard .lv { font-size:18px; color:#fff; height:24px; }
+  .lcard canvas { width:100%; height:38px; display:block; }
+  #benchmark-history { border:1px solid var(--line); border-radius:5px; padding:8px; background:#081820; }
+  #benchmark-history .bench-filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:5px 0; }
+  #benchmark-history svg { display:block; width:100%; max-height:138px; min-height:70px; }
+  #benchmark-history svg text { font-size:10px; fill:#acc7d9; }
+  #benchmark-history .bench-grid { stroke:#40616b; stroke-width:1; }
+  #benchmark-history .bench-dot { fill:#5cddc5; }
+  #benchmark-history .bench-dot:focus { fill:#fff; }
+  #benchmark-history .bench-scroll { overflow:auto; }
+  #benchmark-history table { border-collapse:collapse; width:100%; font-size:11px; }
+  #benchmark-history th, #benchmark-history td { text-align:left; padding:3px 4px; border-bottom:1px solid #173741; }
+  #learning .sec { color:var(--dim); font-size:10px; letter-spacing:.14em; text-transform:uppercase; margin-top:4px; }
+  #learning button { background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:1px 8px; font:inherit; cursor:pointer; }
+  .trow { display:grid; grid-template-columns:10px minmax(0,1fr) 34px 64px; gap:6px; align-items:center; padding:2px 0; cursor:pointer; border-bottom:1px solid rgba(25,245,198,.08); height:38px; }
+  .trow:hover, .trow.on { background:rgba(25,245,198,.10); }
+  .trow .dot { width:8px; height:8px; border-radius:50%; }
+  .trow .nm { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .trow .st { color:var(--dim); font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .trow .st.dead { color:var(--b); } .trow .st.flag { color:var(--c); }
+  .trow .st.recorder { color:#ffd36a; font-weight:bold; text-transform:uppercase; }
+  .trow .talk { color:var(--a); }
+  .mbar { height:4px; background:rgba(255,255,255,.1); border-radius:2px; overflow:hidden; margin-top:2px; } .mbar i { display:block; height:100%; background:var(--a); }
+  .mbar.h i { background:linear-gradient(90deg,var(--b),var(--c)); }
+  #labels { position:fixed; inset:0; pointer-events:none; overflow:hidden; }
+  .label { position:absolute; transform:translate(-50%,-100%); text-align:center; font-size:11px; white-space:nowrap; text-shadow:0 0 6px #000, 0 0 3px #000; }
+  .label .nm { color:#fff; } .label .lb { width:60px; height:4px; margin:2px auto 0; background:rgba(0,0,0,.6); border:1px solid rgba(255,255,255,.25); } .label .lb i { display:block; height:100%; background:#3f9; }
+  .label.dead { opacity:.45; }
+  body.command .label, body.command .compass { display:none; }
+  .compass { position:absolute; transform:translate(-50%,-50%); font:700 20px/1 inherit; letter-spacing:.1em; color:var(--a); text-shadow:0 0 10px var(--a), 0 0 3px #000; }
+  .compass.n { color:var(--c); text-shadow:0 0 12px var(--c), 0 0 3px #000; font-size:26px; }
+
+  #actions[open] { height:262px; }
+  .act { display:grid; grid-template-columns:78px 1fr; align-items:center; gap:6px; margin:1px 0; height:20px; }
+  .act .bar { margin:0; }
+  .act .n { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #controls label { display:flex; align-items:center; gap:6px; margin:2px 0; cursor:pointer; }
+  #controls select, #controls button { background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:2px 6px; font:inherit; }
+  #controls .presets { display:flex; gap:4px; margin-top:6px; flex-wrap:wrap; }
+
+  #bottom .panel { height:100%; overflow:hidden; display:flex; flex-direction:column; min-height:0; }
+  #bottom .body { flex:1 1 0; min-height:0; overflow:hidden; }
+  #scorep #scorebody { overflow-y:auto; scrollbar-width:thin; }
+  .ev { height:17px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; color:var(--dim); }
+  .ev b { color:var(--c); font-weight:600; }
+  .ev.new { color:#fff; }
+  .ev .kw { color:var(--c); } .ev .arrow { color:var(--dim); }
+  #evtabs { display:flex; gap:12px; } #evtabs .pane { cursor:pointer; opacity:.5; } #evtabs .pane.on { opacity:1; border-bottom:1px solid var(--a); }
+  #bottom #chatbox { overflow-y:auto; scrollbar-width:thin; } #chatlog .cl { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-height:15px; }
+  #chatlog .cl .tm { color:var(--dim); } #chatlog .cl .ch { color:var(--dim); font-size:10px; } #chatlog .cl.team .ch { color:#7dffb0; }
+  #chatsend { display:flex; gap:4px; margin-top:4px; flex:0 0 auto; } #chatsend input { flex:1 1 auto; min-width:0; background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:2px 6px; font:inherit; }
+  #chatsend select, #chatsend button { background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:1px 6px; font:inherit; } #chatsend button:disabled, #chatsend input:disabled { opacity:.45; }
+  #serverp { height:214px; overflow:hidden; } #serverinfo { height:166px; overflow:hidden; } #serverinfo .row { height:16px; } #serverinfo .row > span:last-child { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  #serverinfo a { color:var(--fg); text-decoration:underline dotted; } #serverp h3 { display:flex; justify-content:space-between; align-items:center; height:14px; } #serverp .nav { letter-spacing:0; } #serverp .nav button { background:none; border:0; color:var(--a); font:inherit; cursor:pointer; padding:0 6px; }
+  #netg { display:flex; align-items:center; gap:5px; margin:0 auto 0 12px; font-size:10px; letter-spacing:0; text-transform:none; color:var(--dim); } #netg canvas { width:64px; height:16px; display:block; } #pnow { color:var(--fg); }
+  #tip { position:fixed; display:none; z-index:50; max-width:360px; padding:6px 8px; background:#041419; border:1px solid var(--line); border-radius:4px; color:var(--fg); white-space:normal; overflow-wrap:anywhere; pointer-events:none; }
+  .line { height:17px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  canvas.mini { width:100%; height:100%; display:block; }
+  #think canvas.mini { height:50px; }
+
+  #voice[open] { flex:1 1 0; min-height:96px; overflow:auto; scrollbar-width:thin; }
+  #voice select { background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:2px 6px; font:inherit; max-width:100%; }
+  #ptt.live { background:var(--b); color:#fff; border-color:var(--b); box-shadow:0 0 12px var(--b); }
+  #voice button { background:#041419; color:var(--fg); border:1px solid var(--line); border-radius:3px; padding:2px 8px; font:inherit; cursor:pointer; }
+  #voice button.on { background:var(--a); color:#001; }
+  #voice .vrow { display:grid; grid-template-columns:14px 1fr 70px; gap:6px; align-items:center; margin:2px 0; }
+  #voice .vrow.talk .nm { color:#fff; text-shadow:0 0 8px var(--a); }
+  #voice .vrow .mbar { height:6px; }
+  #legend { display:none; position:absolute; right:300px; top:12px; width:260px; max-height:70vh; overflow:auto; }
+  #hints { grid-column:1 / 4; grid-row:4; color:var(--dim); font-size:10px; letter-spacing:.08em; text-align:center; pointer-events:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #role-plan { margin-bottom:5px; border-bottom:1px solid var(--line); padding:0 0 5px; }
+  #role-plan summary { color:var(--c); cursor:pointer; }
+  #role-plan > div { margin-top:4px; overflow-wrap:anywhere; }
+  #ld-planned { max-width:100%; }
+  #loadout .wrow { display:flex; justify-content:space-between; gap:8px; padding:1px 0; min-width:0; color:var(--dim); }
+  #loadout .wrow.on { color:var(--c); text-shadow:0 0 8px var(--c); }
+  #loadout .wrow .wa { flex:0 0 auto; }
+  #loadout #ld-weapon { color:var(--c); max-width:60%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-transform:none; letter-spacing:.04em; }
+  #hints b { color:var(--a); font-weight:600; }
+  /* the voice menu, where the game draws it: lower left, one line per key */
+  #vmenu { display:none; position:fixed; left:232px; top:50%; transform:translateY(-50%); z-index:30; min-width:200px; max-height:92vh; overflow:auto; padding:6px 10px 8px; background:rgba(3,14,18,.92); border:1px solid var(--a); font-size:12px; line-height:17px; }
+  #vmenu .vtitle { color:var(--c); font-weight:600; margin-bottom:2px; }
+  #vmenu .vline { cursor:pointer; white-space:nowrap; }
+  #vmenu .vsub { color:var(--a); }
+  #vmenu .vsay { color:var(--fg); padding-left:8px; }
+  #vmenu .vline:hover { background:rgba(25,245,198,.14); }
+  #vmenu .vwho { color:var(--dim); font-size:10px; margin-top:4px; }
+  #vnote { display:none; position:fixed; left:50%; bottom:64px; transform:translateX(-50%); z-index:31; padding:4px 12px; background:rgba(3,14,18,.92); border:1px solid var(--a); color:var(--fg); font-size:12px; }
+  #players .prow { display:flex; justify-content:space-between; gap:8px; padding:1px 0; min-width:0; }
+  #players .prow .pn { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  #players .prow .pk { flex:0 0 auto; color:var(--dim); }
+  #conn { flex:0 0 auto; padding:0 4px; color:var(--dim); text-align:right; pointer-events:none; white-space:nowrap; }
+  #conn.live { color:var(--a); }
+  .tag { display:inline-block; border:1px solid var(--line); border-radius:3px; padding:0 5px; margin-right:4px; color:var(--a); white-space:nowrap; }
+  body.hidehud #hud { display:none; }
+</style>
+<script type="importmap">{ "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }</script>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<canvas id="rain"></canvas>
+<div id="labels"></div>
+<canvas id="cmd"></canvas>
+<div id="hud">
+  <div class="col" id="colL">
+    <div class="panel" id="serverp" style="display:none"></div>
+    <div class="panel" id="think">
+      <h3 class="split">Thinking<span id="mode">—</span></h3>
+      <div class="row"><span class="k">pos</span><span id="pos">—</span></div>
+      <div class="row"><span class="k">speed</span><span id="speed">—</span></div>
+      <div class="row"><span class="k">target</span><span id="target">—</span></div>
+      <div class="row"><span class="k">carrying</span><span id="carry">—</span></div>
+      <div class="row"><span class="k">k / d</span><span id="kd">—</span></div>
+      <div class="row"><span class="k">sensor group</span><span id="sg">—</span></div>
+      <div class="row"><span class="k">status</span><span id="status">—</span></div>
+      <div class="row"><span class="k">armor</span><span id="armor">—</span></div>
+      <div class="k">value estimate</div><canvas class="mini" id="valuechart" width="560" height="100"></canvas>
+    </div>
+    <div class="panel" id="loadout">
+      <h3 class="split">Loadout<span id="ld-weapon" class="k">—</span></h3>
+      <details id="role-plan">
+        <summary title="What the selected bot is trying to do, and the loadout it will request">Role: <span id="ld-role">—</span></summary>
+        <div id="ld-role-goal" class="k"></div>
+        <div id="ld-role-phase"></div>
+        <div class="k">Planned loadout (not equipped)</div>
+        <div id="ld-planned">—</div>
+        <div class="k">The server decides what the station grants. Role is set at launch.</div>
+      </details>
+      <div id="ld-weapons"></div>
+      <div class="row"><span class="k">pack</span><span id="ld-pack">—</span></div>
+      <div class="row"><span class="k">items</span><span id="ld-items">—</span></div>
+    </div>
+    <div class="panel fill" id="targets"><h3>Targets</h3><div id="targetlist"></div></div>
+  </div>
+  <div class="col" id="colR">
+    <details class="panel" id="actions" data-vision-pane open><summary class="pane-toggle">Policy output</summary><div id="actlist"></div><div class="row" style="margin-top:6px"><span class="k">entropy / V</span><span id="entropy">—</span></div></details>
+    <details class="panel" id="controls" data-vision-pane open>
+      <summary class="pane-toggle">Layers</summary>
+      <label><input type="checkbox" id="l-world" checked> world</label>
+      <label><input type="checkbox" id="l-trails" checked> trails</label>
+      <label><input type="checkbox" id="l-area" checked> area block <span class="k">(ceiling)</span></label>
+      <label><input type="checkbox" id="l-sensors" checked> sensor radius <span class="k">(command view)</span></label>
+      <label><input type="checkbox" id="l-heat" checked> heat</label>
+      <label><input type="checkbox" id="l-rain" checked> glyph rain</label>
+      <label><input type="checkbox" id="l-bloom" checked> bloom <input type="range" id="l-glow" min="0" max="100" value="25" style="width:90px;vertical-align:middle" title="glow strength"></label>
+      <label>terrain <select id="terrain"><option value="solid">solid</option><option value="wire">wire</option><option value="off">off</option></select></label>
+      <label>heat <select id="heatch"><option value="occupancy">where it was</option><option value="speed">speed</option><option value="deaths">deaths &amp; kills</option><option value="gaze">gaze</option></select></label>
+      <label>camera <select id="cam"><option value="orbit">orbit</option><option value="follow">follow</option><option value="chase">chase</option><option value="freeview">freeview</option><option value="observer">observer view</option><option value="command">command circuit</option></select></label>
+      <div id="matrix-environment" class="k" hidden style="margin:8px 0;line-height:1.4;overflow-wrap:anywhere"></div>
+      <div class="presets"><button data-preset="cinema">cinematic</button><button data-preset="analyst">analyst</button><button data-preset="void">void</button></div>
+    </details>
+    <details class="panel" id="orders" data-vision-pane open>
+      <summary class="pane-toggle">Orders</summary>
+      <div class="who" id="ord-who">select a unit on the map</div>
+      <button id="ord-goto">go here</button><button id="ord-hunt">hunt</button><button id="ord-ctf">capture flag</button><button id="ord-attack">attack obj.</button><button id="ord-defend">defend obj.</button><button id="ord-follow">follow</button><button id="ord-idle">stop</button>
+      <div class="k" style="margin-top:4px">right-click = go here · Esc cancels · C toggles the view</div>
+    </details>
+    <details class="panel" id="voice" data-vision-pane open>
+      <summary class="pane-toggle">Voice</summary>
+      <div class="row"><button id="vlisten">🔊 listen</button><label><input type="checkbox" id="vin" checked> in</label><label><input type="checkbox" id="vout" checked> out</label></div>
+      <div class="row" style="margin-top:4px"><select id="speakas" style="flex:1"></select></div>
+      <div class="row" style="margin-top:3px"><button id="ptt">🎙 hold to talk (F12)</button><span id="mic" class="k"></span></div>
+      <div id="talkers"></div><div class="k" id="notalk" style="margin-top:6px">no one is talking</div>
+    </details>
+  </div>
+  <div id="srcrow"><div id="tabs"></div><div id="conn">connecting…</div></div>
+  <div class="panel" id="learning">
+    <div class="lhead"><h3 style="margin:0">Learning</h3><span class="k" id="lsum">no rounds yet</span><button id="learning-close">close</button></div>
+    <section id="benchmark-history" aria-labelledby="bench-title">
+      <div class="sec" id="bench-title">Match &amp; drill history</div>
+      <div class="bench-filters">
+        <label>Compare <select id="bench-cohort" aria-label="Run group"></select></label>
+        <label>Graph <select id="bench-metric" aria-label="Match metric"></select></label>
+      </div>
+      <div class="k" id="bench-metric-help"></div>
+      <div id="bench-plot"></div>
+      <div id="bench-summary"></div>
+      <div class="bench-scroll"><table aria-label="Completed runs"><thead><tr id="bench-head"></tr></thead><tbody id="bench-rows"></tbody></table></div>
+      <div class="k" id="bench-count"></div>
+    </section>
+    <div class="sec" title="The bot adjusts lead using current delay and its own projectile launch data. Confirmed hits are counted separately.">live aim calibration</div>
+    <div class="k" id="live-aim-calibration">Selected client has not reported calibration data.</div>
+    <div class="sec" title="The colored arrows show recent movement, not whether Shazbot won a match.">training signals · not match results</div><div class="lgrid" id="limp"></div>
+    <div id="lfidbox" style="display:none"><div class="sec">movement simulator vs real clients</div><div class="lgrid" id="lfid"></div></div>
+    <div class="sec">diagnostics</div><div class="lgrid" id="ldiag"></div>
+  </div>
+  <div id="learning-tip" role="tooltip" hidden></div>
+  <div class="panel" id="legend"><h3>Glyph legend</h3><div id="legendbody"></div></div>
+  <div id="bottom">
+    <div class="panel" id="ticker"><h3 id="evtabs"><span class="pane on" data-pane="events">Events</span><span class="pane" data-pane="chat">Chat</span></h3>
+      <div class="body" id="events"></div>
+      <div class="body" id="chatbox" style="display:none"><div id="chatlog"></div></div>
+      <div id="chatsend" style="display:none"><select id="chatchan"><option value="global">all</option><option value="team">team</option></select><input id="chattext" maxlength="200" placeholder="select a Shazbot bot to talk" disabled autocomplete="off"><button id="chatgo" disabled>say</button></div></div>
+    <div class="panel" id="scorep"><h3 class="split">Score<button type="button" id="scoreboard-toggle" aria-haspopup="dialog" aria-controls="scoreboard" aria-expanded="false">F2 · Scoreboard</button></h3><div class="body" id="scorebody"><div class="line" id="score">—</div><div class="line k" id="matchline"></div><div id="players"></div></div></div>
+  </div>
+  <div id="hints"><b>H</b> hide HUD · <b>L</b> learning panel · <b>F1</b> glyph legend · <b>F2</b> scoreboard · <b>C</b> command view · <b>V</b> voice menu · <b>F12</b> hold to talk</div>
+</div>
+<dialog id="scoreboard" aria-labelledby="scoreboard-title">
+  <header class="sb-header">
+    <div><p class="sb-kicker">SHAZBOT VISION / SCORE</p><h2 id="scoreboard-title">Match scoreboard</h2><p id="scoreboard-meta"></p></div>
+    <button id="scoreboard-close" type="button" autofocus>Close · Esc</button>
+  </header>
+  <div id="scoreboard-roster"></div>
+  <footer class="sb-footer"><p id="scoreboard-status"></p><p id="scoreboard-spectators" hidden></p></footer>
+</dialog>
+<script type="module" src="./app.js"></script>
+<script type="module" src="./panes.js"></script>
+</body>
+</html>
