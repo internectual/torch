@@ -152,6 +152,9 @@ private:
     void applyHookOption(const std::string& key, const std::string& value);
     // WON emulator, targeted release, service status and the CD key tools.
     void drawWonTab(const Rect& area);
+    // Shazbot Vision: serve the page, show its address and clients, pick the in-window view.
+    void drawVisionTab(const Rect& area);
+    std::string visionPort;
     struct WonUi;
     std::unique_ptr<WonUi> won;
     void drawConsoleTab(const Rect& area);

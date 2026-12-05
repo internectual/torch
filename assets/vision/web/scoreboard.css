@@ -1,0 +1,48 @@
+#scoreboard-toggle, #scoreboard-close {
+  background:linear-gradient(#113039,#08171d); border:1px solid var(--line); border-radius:3px;
+  color:var(--fg); font:inherit; cursor:pointer; padding:.24rem .5rem;
+}
+#scoreboard-toggle { margin:-4px 0 0 auto; white-space:nowrap; }
+#scoreboard-toggle:hover, #scoreboard-close:hover { color:#fff; border-color:var(--a); }
+#scoreboard-toggle:focus-visible, #scoreboard-close:focus-visible { outline:2px solid var(--a); outline-offset:3px; }
+#scoreboard {
+  width:min(960px, calc(100% - 28px)); max-height:min(82vh, 760px); padding:0;
+  border:1px solid #3f9d98; border-radius:8px; color:var(--fg);
+  background:linear-gradient(140deg,#10262f,#07151c 55%); box-shadow:0 10px 46px #000a;
+}
+#scoreboard[open] { display:flex; flex-direction:column; }
+#scoreboard::backdrop { background:rgba(0,6,11,.56); }
+#scoreboard .sb-header { display:flex; justify-content:space-between; align-items:start; gap:14px; padding:16px 20px 12px; border-bottom:1px solid var(--line); }
+#scoreboard .sb-kicker { color:var(--a); font-size:10px; font-weight:bold; letter-spacing:.19em; margin:0; }
+#scoreboard h2 { margin:2px 0 0; color:#e1fffd; font-size:clamp(16px,3vw,24px); letter-spacing:.05em; text-transform:uppercase; }
+#scoreboard-meta { margin:3px 0 0; color:#a8cbcc; overflow-wrap:anywhere; }
+#scoreboard-meta:empty { display:none; }
+#scoreboard-close { flex:none; }
+#scoreboard-roster {
+  overflow:auto; min-height:0; scrollbar-width:thin; padding:16px 20px;
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); align-items:start; gap:12px;
+}
+#scoreboard .sb-team { --team:#78d9cf; background:#07171d; border:1px solid #285659; border-radius:5px; overflow:hidden; }
+#scoreboard .sb-team-1 { --team:#ffc24a; }
+#scoreboard .sb-team-2 { --team:#ff729d; }
+#scoreboard .sb-team h3 { margin:0; min-height:42px; display:flex; gap:8px; align-items:center; color:var(--team); border-left:3px solid var(--team); padding:5px 8px; background:#162733; font-size:14px; }
+#scoreboard .sb-team h3 strong { margin-left:auto; font-size:20px; }
+#scoreboard .sb-count { font-size:10px; color:#b3cccc; font-weight:normal; }
+#scoreboard table { border-collapse:collapse; width:100%; table-layout:fixed; font-variant-numeric:tabular-nums; }
+#scoreboard th, #scoreboard td { padding:5px 7px; text-align:right; border-bottom:1px solid #1b393d; }
+#scoreboard thead th { text-transform:uppercase; font-size:10px; color:#a9c8ca; background:#0d2028; }
+#scoreboard th:first-child { text-align:left; overflow-wrap:anywhere; }
+#scoreboard thead th:not(:first-child) { width:clamp(36px,8vw,63px); }
+#scoreboard tbody th { font-weight:normal; }
+#scoreboard tbody tr:nth-child(even) { background:#10232a; }
+#scoreboard tbody tr:last-child > * { border-bottom:0; }
+#scoreboard tbody small { font-size:8px; letter-spacing:.06em; color:var(--c); border:1px solid #8a682c; border-radius:2px; padding:0 3px; margin-left:6px; white-space:nowrap; }
+#scoreboard .sb-empty { margin:.65rem; color:#a8cbcc; }
+#scoreboard .sb-footer { flex:none; border-top:1px solid var(--line); padding:9px 20px; color:#abc9cc; }
+#scoreboard .sb-footer p { margin:0 0 3px; overflow-wrap:anywhere; }
+#scoreboard-spectators { max-height:3rem; overflow:auto; color:#8ee2f5; }
+
+#scoreboard tr[data-chase] { cursor:pointer; }
+#scoreboard tr[data-chase]:hover, #scoreboard tr[data-chase]:focus-within { background:#20414a; }
+#scoreboard .sb-chase { padding:0; border:0; background:none; color:var(--team); font:inherit; cursor:pointer; text-align:left; text-decoration:underline; text-underline-offset:2px; }
+#scoreboard .sb-chase:focus-visible { outline:2px solid var(--team); outline-offset:2px; }

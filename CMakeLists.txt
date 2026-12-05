@@ -154,6 +154,12 @@ set(TORCH_FILESYSTEM_TEST_SOURCES
 )
 
 set(TORCH_ENGINE_SOURCES
+    src/vision/vision_host.cpp
+    src/vision/vision_feed.cpp
+    src/vision/vision_service.cpp
+    src/vision/vision_canvas.cpp
+    src/vision/gl_proto.cpp
+    src/vision/gl_stream.cpp
     src/stb_image_impl.cpp
     src/stb_image_write_impl.cpp
     src/core/engine.cpp
@@ -255,7 +261,9 @@ target_include_directories(torch PRIVATE src ${GSM_INCLUDE_DIR})
 
 torch_link_engine_dependencies(torch)
 
-target_compile_definitions(torch PRIVATE GLEW_STATIC)
+target_compile_definitions(torch PRIVATE GLEW_STATIC TORCH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# Every engine source sees the GL wrappers that feed the web player (src/render/gl_wrap.h).
+target_compile_options(torch PRIVATE -include ${CMAKE_SOURCE_DIR}/src/render/gl_wrap.h)
 torch_set_version_definitions(torch)
 
 # Dedicated server runtime; it shares the engine source set but runs headless.
@@ -271,7 +279,9 @@ torch_link_engine_dependencies(torch_server)
 
 target_compile_definitions(torch_server PRIVATE
     TORCH_DEDICATED
+    TORCH_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
 )
+target_compile_options(torch_server PRIVATE -include ${CMAKE_SOURCE_DIR}/src/render/gl_wrap.h)
 torch_set_version_definitions(torch_server)
 
 if(BUILD_TESTING)
@@ -580,6 +590,42 @@ foreach(recording Katabatic_TWL_SH_vs_OHM SES_Divinity ZProtoSS_Katabatic_2002 X
         COMMAND torch_demo_snapshot_test $ENV{HOME}/.torch/base/recordings/${recording}.rec)
     set_tests_properties(torch_demo_24834_${recording} PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
 endforeach()
+
+add_executable(torch_vision_host_test
+    tests/vision_host_test.cpp
+    src/vision/vision_host.cpp
+)
+target_include_directories(torch_vision_host_test PRIVATE src)
+target_link_libraries(torch_vision_host_test PRIVATE Threads::Threads)
+add_test(NAME torch_vision_host COMMAND torch_vision_host_test)
+
+# Vision feed: the JSON shapes, message parsing and map-file builders (no engine).
+add_executable(torch_vision_feed_test
+    tests/vision_feed_test.cpp
+    src/vision/vision_feed.cpp
+)
+target_include_directories(torch_vision_feed_test PRIVATE src)
+add_test(NAME torch_vision_feed COMMAND torch_vision_feed_test)
+
+# GL command stream wire format and shader translator (no GL).
+add_executable(torch_gl_proto_test
+    tests/gl_proto_test.cpp
+    src/vision/gl_proto.cpp
+)
+target_include_directories(torch_gl_proto_test PRIVATE src)
+target_compile_definitions(torch_gl_proto_test PRIVATE TORCH_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME torch_gl_proto COMMAND torch_gl_proto_test)
+# The player page's op table is generated from the C++ one.
+add_test(NAME torch_gl_ops_js COMMAND ${CMAKE_SOURCE_DIR}/tools/gen_gl_ops.py --check)
+
+# The Vision web page ships next to the executable (assets/vision/web) and is
+# installed under share/torch; Service::locateWebRoot finds either.
+file(COPY assets/vision DESTINATION ${CMAKE_BINARY_DIR}/assets)
+add_custom_target(vision_assets ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets/vision ${CMAKE_BINARY_DIR}/assets/vision
+    COMMENT "Vision page files")
+add_dependencies(torch vision_assets)
+install(DIRECTORY assets/vision/web DESTINATION share/torch/assets/vision)
 
 add_executable(torch_torque_bit_writer_test
     tests/torque_bit_writer_test.cpp

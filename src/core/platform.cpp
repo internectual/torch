@@ -1,4 +1,5 @@
 #include "core/platform.h"
+#include "vision/gl_stream.h"
 #include "core/input_parity.h"
 #include "core/frame_telemetry.h"
 #include "core/timer.h"
@@ -292,8 +293,59 @@ bool Platform::processEvents() {
             if (inputState.joystickHat == SDL_HAT_CENTERED) inputState.consumedJoystickHat = false;
         }
     }
+    drainRemoteInput();
     impl->frameCount++;
     return true;
+}
+
+void Platform::injectRemoteInput(const RemoteInput& in) {
+    std::lock_guard<std::mutex> lock(remoteMutex);
+    if (remoteQueue.size() < 4096) remoteQueue.push_back(in);
+}
+
+void Platform::drainRemoteInput() {
+    std::vector<RemoteInput> events;
+    {
+        std::lock_guard<std::mutex> lock(remoteMutex);
+        events.swap(remoteQueue);
+    }
+    for (const RemoteInput& e : events) {
+        switch (e.kind) {
+            case RemoteInput::Key:
+                if (e.code > 0 && e.code < 512) {
+                    if (e.down) {
+                        const bool wasDown = inputState.keysDown[e.code];
+                        inputState.keysDown[e.code] = true;
+                        if (!wasDown) inputState.keyPressQueue.push_back(e.code);
+                    } else {
+                        inputState.keysDown[e.code] = false;
+                        inputState.consumedSc[e.code] = false;
+                    }
+                }
+                break;
+            case RemoteInput::Button:
+                if (e.code > 0 && e.code < 8) {
+                    inputState.mouseButtons[e.code] = e.down;
+                    inputState.physicalMouseButtons[e.code] = e.down;
+                    if (!e.down) inputState.consumedMouse[e.code] = false;
+                }
+                break;
+            case RemoteInput::Motion:
+                if (e.hasPosition) {
+                    inputState.mouseX = (int32_t)std::lround(std::clamp(e.fx, 0.0, 1.0) * (double)std::max(width() - 1, 0));
+                    inputState.mouseY = (int32_t)std::lround(std::clamp(e.fy, 0.0, 1.0) * (double)std::max(height() - 1, 0));
+                }
+                inputState.mouseDeltaX += (int32_t)std::lround(e.dx);
+                inputState.mouseDeltaY += (int32_t)std::lround(e.dy);
+                break;
+            case RemoteInput::Wheel:
+                inputState.mouseWheel += (int32_t)std::lround(e.dy);
+                break;
+            case RemoteInput::Text:
+                if (textInputActive) inputState.textInput += e.text;
+                break;
+        }
+    }
 }
 
 // Gamma ramp for the finished frame: the back buffer is copied to a texture
@@ -369,6 +421,9 @@ static void applyGammaPass(int width, int height, float gamma) {
 void Platform::swapBuffers() {
     int winPxW = 0, winPxH = 0;
     if (impl->window) SDL_GetWindowSizeInPixels(impl->window, &winPxW, &winPxH);
+    // The web player mirrors the canvas only: it ends here, before the dev panel.
+    if (devPanelOn && sceneFbo && !renderFront) GLS::Stream::get().frameEnd(sceneFbo, sceneW, sceneH);
+    else GLS::Stream::get().frameEnd(0, winPxW, winPxH);
     if (devPanelOn && sceneFbo && !renderFront) {
         // Copy the frame to the window's upper-left, then draw the panel
         // around it in window space.
@@ -400,6 +455,7 @@ void Platform::swapBuffers() {
         const double swapEnd = Timer::now();
         telemetry.frameEnd(swapEnd, (swapEnd - swapStart) * 1000.0);
     }
+    GLS::Stream::get().frameStart();
     if (devPanelOn) bindSceneTarget();
 }
 std::pair<int, int> Platform::desktopSize() const {
@@ -628,5 +684,5 @@ void* Platform::nativeGLContext() { return impl->glContext; }
 
 void Platform::setResizeCallback(ResizeCallback cb) { impl->resizeCb = std::move(cb); }
 
-void Platform::startTextInput() { SDL_StartTextInput(impl->window); }
-void Platform::stopTextInput() { SDL_StopTextInput(impl->window); }
+void Platform::startTextInput() { textInputActive = true; SDL_StartTextInput(impl->window); }
+void Platform::stopTextInput() { textInputActive = false; SDL_StopTextInput(impl->window); }

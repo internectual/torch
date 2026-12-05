@@ -224,9 +224,9 @@ vec3 applyAuthoredFog(vec3 color, float distance) {
 
 float shadowPCF(vec4 shadowCoord) {
     vec3 sc = shadowCoord.xyz / shadowCoord.w;
-    if (sc.x < 0 || sc.x > 1 || sc.y < 0 || sc.y > 1 || sc.z < 0 || sc.z > 1) return 1.0;
+    if (sc.x < 0.0 || sc.x > 1.0 || sc.y < 0.0 || sc.y > 1.0 || sc.z < 0.0 || sc.z > 1.0) return 1.0;
     float s = 0.0;
-    vec2 texelSize = 1.0 / textureSize(uShadowMap, 0);
+    vec2 texelSize = 1.0 / vec2(textureSize(uShadowMap, 0));
     for (int x = -1; x <= 1; x++) {
         for (int y = -1; y <= 1; y++) {
             s += texture(uShadowMap, vec3(sc.xy + vec2(x, y) * texelSize, sc.z - 0.002));
@@ -258,7 +258,7 @@ void main() {
     if (uDebugTexColor) {
         vec4 texColor = uUseTexture ? texture(uTexture, vUV) : vec4(1.0);
         if (uUseTexture) {
-            vec2 ts = textureSize(uTexture, 0);
+            vec2 ts = vec2(textureSize(uTexture, 0));
             // Encode: R = fract(UV.x)*255/256, G = fract(UV.y)*255/256, B = texColor.r
             FragColor = vec4(fract(vUV.x), fract(vUV.y), texColor.r, 1.0);
         } else

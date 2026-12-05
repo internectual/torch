@@ -12,6 +12,7 @@
 #include "won/cd_key.h"
 #include "won/won_irc.h"
 #include "won/won_runtime.h"
+#include "vision/vision_service.h"
 #include <GL/glew.h>
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -546,6 +547,84 @@ void DevPanel::drawSessionTab(const Rect& area) {
     }
 }
 
+// ─── Vision tab ──────────────────────────────────────────────────────────────
+
+void DevPanel::drawVisionTab(const Rect& area) {
+    auto& svc = Vision::Service::instance();
+    auto& options = HookOptions::instance();
+    const float gx = area.x + pad, gw = area.w - pad * 2;
+    float y = area.y + pad * 2;
+    const float fieldH = rowH + 2;
+
+    // Serving
+    {
+        const float h = pad * 2 + rowH * 5 + 4;
+        group({gx, y, gw, h}, "Shazbot Vision");
+        const float rx = gx + pad, rw = gw - pad * 2;
+        float ry = y + pad + 2;
+        bool on = options.getBool("vision.enable");
+        if (checkbox({rx, ry, rw, rowH}, "Serve the Vision page and publish this session", on))
+            applyHookOption("vision.enable", on ? "1" : "0");
+        ry += rowH;
+        bool all = options.getBool("vision.bind_all");
+        if (checkbox({rx, ry, rw, rowH}, "Reachable from other machines (default: this machine only)", all))
+            applyHookOption("vision.bind_all", all ? "1" : "0");
+        ry += rowH;
+        const float labelW = textWidth(ui, "Port") + 12;
+        text(ui, "Port", rx, ry + (fieldH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
+        if (focusId != idOf("vision-port")) visionPort = options.get("vision.port");
+        if (textField({rx + labelW, ry, 90, fieldH}, "vision-port", visionPort, "28998") && !visionPort.empty())
+            applyHookOption("vision.port", visionPort);
+        ry += fieldH + 2;
+        const std::string url = svc.url();
+        const float bw = 120;
+        if (button({rx, ry, bw, rowH + 2}, "Open in browser", svc.running()))
+            if (system(("xdg-open '" + url + "' >/dev/null 2>&1 &").c_str()) != 0) {}
+        if (button({rx + bw + 6, ry, bw, rowH + 2}, "Copy address", svc.running()) && hooks.copyText) hooks.copyText(url);
+        y += h + pad;
+    }
+
+    // View chooser
+    {
+        const float h = pad * 2 + rowH * 4;
+        group({gx, y, gw, h}, "In-window view");
+        const float rx = gx + pad, rw = gw - pad * 2;
+        float ry = y + pad + 2;
+        const std::string current = svc.view();
+        int mode = current == "web" ? 1 : current == "canvas" ? 2 : 0;
+        const int before = mode;
+        radio({rx, ry, rw, rowH}, "Off: play as usual", mode, 0);
+        ry += rowH;
+        radio({rx, ry, rw, rowH}, "Web: the canvas shows the page's address and an Open button", mode, 1);
+        ry += rowH;
+        radio({rx, ry, rw, rowH}, "Canvas: draw Vision here (top-down map, orbit, scoreboard)", mode, 2);
+        if (mode != before) applyHookOption("vision.view", mode == 1 ? "web" : mode == 2 ? "canvas" : "off");
+        y += h + pad;
+    }
+
+    // Status
+    {
+        std::vector<std::pair<std::string, std::string>> items;
+        items.push_back({"State", svc.running() ? "serving" : svc.enabled() ? (svc.lastError().empty() ? "starting" : "failed") : "off"});
+        if (!svc.lastError().empty()) items.push_back({"Error", svc.lastError()});
+        items.push_back({"Address", svc.running() ? svc.url() : "-"});
+        items.push_back({"Browsers", std::to_string(svc.clients())});
+        items.push_back({"Source", svc.hasFrame() ? svc.frame().map + (svc.frame().replay ? "  (recording)" : "  (live)") : "none: join a server or play a demo"});
+        if (svc.hasFrame()) items.push_back({"Players", std::to_string(svc.frame().players.size())});
+        items.push_back({"Page files", svc.hasWebRoot() ? svc.webRoot() : "not found (hook.vision.web_root)"});
+        const float h = pad * 2 + rowH * (float)items.size();
+        group({gx, y, gw, h}, "Status");
+        float ry = y + pad;
+        bool stripe = false;
+        const float keyW = std::min(100.0f, area.w * 0.3f);
+        for (auto& kv : items) {
+            keyValueRow({gx + 1, ry, gw - 2, rowH}, kv.first, kv.second, stripe, keyW);
+            ry += rowH;
+            stripe = !stripe;
+        }
+    }
+}
+
 void DevPanel::applyHookOption(const std::string& key, const std::string& value) {
     auto& options = HookOptions::instance();
     if (!options.set(key, value)) return;
@@ -1043,8 +1122,8 @@ void DevPanel::drawRight(const Rect& area) {
     const Rect tabArea{area.x, area.y, area.w, barH};
     switch (bottomTab) {
         case 0:
-            rightTab = std::clamp(rightTab, 0, 3);
-            rightTab = tabBar(tabArea, {"Session", "Settings", "Effects", "WON"}, rightTab);
+            rightTab = std::clamp(rightTab, 0, 4);
+            rightTab = tabBar(tabArea, {"Session", "Settings", "Effects", "WON", "Vision"}, rightTab);
             break;
         case 1: tabBar(tabArea, {"Objects"}, 0); break;
         case 2: tabBar(tabArea, {"Telnet"}, 0); break;
@@ -1057,7 +1136,8 @@ void DevPanel::drawRight(const Rect& area) {
             if (rightTab == 0) drawSessionTab(body);
             else if (rightTab == 1) drawSettingsTab(body);
             else if (rightTab == 2) drawEffectsTab(body);
-            else drawWonTab(body);
+            else if (rightTab == 3) drawWonTab(body);
+            else drawVisionTab(body);
             break;
         case 1: drawObjectsTab(body); break;
         case 2: drawLinkOptions(body, 0); break;
@@ -1070,7 +1150,7 @@ void DevPanel::drawRight(const Rect& area) {
     const bool pressed = in.pressed;
     in.pressed = false;
     switch (bottomTab) {
-        case 0: tabBar(tabArea, {"Session", "Settings", "Effects", "WON"}, rightTab); break;
+        case 0: tabBar(tabArea, {"Session", "Settings", "Effects", "WON", "Vision"}, rightTab); break;
         case 1: tabBar(tabArea, {"Objects"}, 0); break;
         case 2: tabBar(tabArea, {"Telnet"}, 0); break;
         default: tabBar(tabArea, {"Debugger"}, 0); break;

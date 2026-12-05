@@ -129,6 +129,60 @@ while the lease is active, unless a manual address is configured via
 what the server browser's master observes. A mapping exposes your game port to the Internet
 but cannot bypass CGNAT, an upstream NAT or firewall, or a local firewall.
 
+## Shazbot Vision
+
+Torch can host the Shazbot Vision page (a live top-down tactical map, 3D orbit
+view, scoreboard, events and chat) for whatever it is showing: a joined server or
+a recording. It is view-only; there are no orders. Turn it on in the dev panel
+(Pause key, Vision tab) or in `torch.cfg`:
+
+```
+hook.vision.enable = 1
+hook.vision.port = 28998        # not a WON port (15104-15108)
+hook.vision.bind_all = 0        # 1: reachable from other machines
+hook.vision.view = off          # off | web | canvas
+hook.vision.web_root =          # blank: assets/vision/web next to the executable or source tree
+```
+
+Open `http://127.0.0.1:28998/` in a browser. With `view = web` the game canvas
+shows a card with that address and an Open button; with `view = canvas` the
+canvas draws Vision itself (top-down Command Circuit with terrain relief, a
+100 m grid, orbit camera, scoreboard, events and chat) from the same data the
+page gets. The page is vendored under `assets/vision/web` (three.js and its
+license included).
+
+### Web player (the game canvas in a browser)
+
+With Vision on, `http://127.0.0.1:28998/play.html` shows torch's own picture in a
+browser, mirrored from the running game: the in-game view, the command circuit, the
+lobby and menus, loading screens and every GUI, but not the developer panel. Torch keeps
+playing in its own window as usual; the page is an extra viewer.
+
+How it works: every OpenGL call that draws the canvas is also written to a compact
+binary stream (`src/vision/gl_proto.h`) that the page replays on WebGL2 (`play.js`).
+Native GL still executes everything, so nothing the game reads back from the driver
+needs the browser. A page that joins late is brought up to date from the driver's own
+objects (textures, buffers, shaders, vertex arrays, framebuffers): about 115 MB at
+one mission's start. Shaders are rewritten from GLSL 3.30 to ES 3.00 on the way.
+
+```
+hook.vision.play = view      # off | view (watch only, default) | control (keyboard + mouse from the browser)
+hook.vision.token =          # blank: made at start when bind_all is on; printed in the /play URL
+```
+
+**Controls and security.** `control` lets whoever is on the page type and click in your
+game. On this machine only (the default) the socket accepts only pages served by torch
+itself (the Origin must match), so another website cannot drive it. With `bind_all = 1`
+the page needs the access token, and the link carries your keystrokes and screen over
+plain HTTP: use it only on a network you trust.
+
+**Differences from the native window** (the stream is not a video, it is the same
+draw calls on another GL implementation): ReShade effects are switched off while a
+page is connected (they need compute shaders); `glPolygonMode` wireframe and
+`CLAMP_TO_BORDER` have no WebGL2 form (drawn filled / clamped to the edge); wide
+lines draw one pixel wide; the page cannot resize torch's canvas, it scales the
+picture to fit; and colour/filtering differ slightly between GL implementations.
+
 ## Render modifiers
 
 The default rule files are `config/render-modifiers.datablocks.cfg` and
