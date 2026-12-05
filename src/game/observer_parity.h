@@ -6,8 +6,33 @@
 #include <cstdint>
 #include <array>
 #include <cmath>
+#include <vector>
 
 namespace ObserverParity {
+// Ghost ID order is used for spectator selection, not drawing. A rider
+// must consume its parent's current render frame even when its ID is lower.
+template <std::size_t MaxGhosts, typename ParentFor>
+void orderMountParentsFirst(std::vector<int>& indices, ParentFor parentFor) {
+    std::array<bool, MaxGhosts> present{}, visited{};
+    for (int i : indices)
+        if (i >= 0 && static_cast<std::size_t>(i) < MaxGhosts) present[i] = true;
+    const auto known = [&](int i) {
+        return i >= 0 && static_cast<std::size_t>(i) < MaxGhosts && present[i];
+    };
+    std::vector<int> ordered;
+    ordered.reserve(indices.size());
+    const auto append = [&](const auto& self, int i) -> void {
+        if (!known(i)) { ordered.push_back(i); return; }
+        if (visited[i]) return;
+        visited[i] = true;
+        const int parent = parentFor(i);
+        if (known(parent)) self(self, parent);
+        ordered.push_back(i);
+    };
+    for (int i : indices) append(append, i);
+    indices.swap(ordered);
+}
+
 // Same object-space direction as Turret::getMuzzleVector. Angles are
 // radians; the caller rotates the resulting direction into world space.
 inline std::array<float,3> turretDirection(int primaryAxis,float phi,float theta) {

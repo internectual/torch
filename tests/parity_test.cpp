@@ -267,6 +267,16 @@ static void testObserverTargetParity() {
     assert(!ObserverParity::isPlayerTarget("Player", 0, false));
     assert(ObserverParity::isVisiblePlayerTarget("Player", 0, true));
     assert(!ObserverParity::isVisiblePlayerTarget("Player", 0, false));
+    {
+        std::vector<int> drawOrder{1, 2, 3, 4, 5, 6};
+        const std::array<int, 7> parent{-1, 5, 5, 1, -1, -1, 99};
+        ObserverParity::orderMountParentsFirst<16>(drawOrder, [&](int i) { return parent[i]; });
+        assert((drawOrder == std::vector<int>{5, 1, 2, 3, 4, 6}));
+        // Corrupt/partial cycles must not recurse forever or draw a ghost twice.
+        std::vector<int> cycle{1, 2};
+        ObserverParity::orderMountParentsFirst<16>(cycle, [](int i) { return 3 - i; });
+        assert((cycle == std::vector<int>{2, 1}));
+    }
     assert(ObserverParity::isVehicleClass("FlyingVehicle"));
     assert(ObserverParity::isVehicleClass("hovervehicle"));
     assert(!ObserverParity::isVehicleClass("ScoutVehicle"));

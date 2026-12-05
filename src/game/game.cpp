@@ -9435,13 +9435,93 @@ void Game::render(float dt) {
     r.beginFrame({0.3f, 0.5f, 0.8f, 1.0f});
     DTSShape::advanceCloakShift();
 
+    // The observer camera runs before the model pass. A vehicle sampled here
+    // must not be interpolated again when the model and its seats are drawn.
+    std::array<bool, T2Demo::MaxGhostCount> livePoseSampled{};
+    auto sampleLivePose = [&](GhostEntry& ghost, int idx) -> Vec3 {
+        auto* g = &ghost;
+        if (idx < 0 || idx >= static_cast<int>(livePoseSampled.size()) || livePoseSampled[idx])
+            return g->hasRendered ? g->renderPos : g->position;
+        livePoseSampled[idx] = true;
+        const Vec3 p = g->position;
+        if (!g->hasRendered) {
+            g->renderPos = p;
+            g->renderRotation = g->rotation;
+            g->prevPosition = p;
+            g->hasRendered = true;
+        } else {
+            float lerpFactor = 1.0f - expf(-12.0f * dt);
+            g->renderPos.x += (p.x - g->renderPos.x) * lerpFactor;
+            g->renderPos.y += (p.y - g->renderPos.y) * lerpFactor;
+            g->renderPos.z += (p.z - g->renderPos.z) * lerpFactor;
+
+            // Interpolate rotation
+            if (g->hasRotation) {
+                Vec4 target = g->rotation;
+                float dot = g->renderRotation.x * target.x +
+                            g->renderRotation.y * target.y +
+                            g->renderRotation.z * target.z +
+                            g->renderRotation.w * target.w;
+                if (dot < 0) { target.x = -target.x; target.y = -target.y; target.z = -target.z; target.w = -target.w; }
+                g->renderRotation.x += (target.x - g->renderRotation.x) * lerpFactor;
+                g->renderRotation.y += (target.y - g->renderRotation.y) * lerpFactor;
+                g->renderRotation.z += (target.z - g->renderRotation.z) * lerpFactor;
+                g->renderRotation.w += (target.w - g->renderRotation.w) * lerpFactor;
+                float invLen = 1.0f / sqrtf(g->renderRotation.x * g->renderRotation.x +
+                                             g->renderRotation.y * g->renderRotation.y +
+                                             g->renderRotation.z * g->renderRotation.z +
+                                             g->renderRotation.w * g->renderRotation.w);
+                g->renderRotation.x *= invLen; g->renderRotation.y *= invLen;
+                g->renderRotation.z *= invLen; g->renderRotation.w *= invLen;
+            }
+        }
+        return g->renderPos;
+    };
+    const auto demoMountedSeat = [&](const GhostTracker& tracker, const GhostEntry& rider) -> std::optional<MatrixF> {
+        if (rider.mountObject < 0 || rider.mountNode < 0 || rider.mountNode >= 32) return std::nullopt;
+        const auto* parent = tracker.getGhost(rider.mountObject);
+        if (!parent || !parent->hasPosition || !ObserverParity::isVehicleClass(parent->className))
+            return std::nullopt;
+        auto& vehicle = *const_cast<GhostEntry*>(parent);
+        const Vec3 at = demoGhostRenderPosition(vehicle, rider.mountObject);
+        if (const auto* shape = resolveDemoGhostShape(vehicle, rider.mountObject))
+            return demoVehicleSeat(*shape, rider.mountNode, vehicle.hasRotation, vehicle.renderRotation, at);
+        return std::nullopt;
+    };
+    const auto liveMountedSeat = [&](const GhostEntry& rider) -> std::optional<MatrixF> {
+        if (rider.mountObject < 0 || rider.mountNode < 0 || rider.mountNode >= 32) return std::nullopt;
+        auto* vehicle = liveGhosts.getMutableGhost(rider.mountObject);
+        if (!vehicle || !vehicle->hasPosition || !ObserverParity::isVehicleClass(vehicle->className))
+            return std::nullopt;
+        const Vec3 at = sampleLivePose(*vehicle, rider.mountObject);
+        if (!vehicle->shape) vehicle->shape = getOrLoadDemoShape(vehicle->className, vehicle->skinName, vehicle->shapeName);
+        if (vehicle->shape)
+            return demoVehicleSeat(*vehicle->shape, rider.mountNode, vehicle->hasRotation, vehicle->renderRotation, at);
+        return std::nullopt;
+    };
+
     Point3F camPos, camTarget;
     bool cameraCoordinatesConverted = false;
-    const GhostEntry* observed = demoPlaying && demoParser && demoObserveGhost >= 0
-        ? demoParser->getGhostTracker().getGhost(demoObserveGhost) : nullptr;
-    if (observed && ObserverParity::isPositionReady(observed->hasPosition)) {
+    const GhostTracker* cameraDemoGhosts = demoPlaying && demoParser
+        ? (demoMatchEnded ? &demoEndedGhosts : &demoParser->getGhostTracker()) : nullptr;
+    const GhostEntry* observed = cameraDemoGhosts && demoObserveGhost >= 0
+        ? cameraDemoGhosts->getGhost(demoObserveGhost) : nullptr;
+    const auto observedSeat = observed ? demoMountedSeat(*cameraDemoGhosts, *observed) : std::nullopt;
+    static const bool traceObserverSeat = std::getenv("TORCH_OBSERVER_SEAT_TRACE") != nullptr;
+    std::optional<MatrixF> tracedCameraSeat;
+    int tracedRider = -1;
+    auto traceSeat = [&](int rider, const MatrixF& seat) {
+        if (traceObserverSeat) {
+            tracedCameraSeat = seat;
+            tracedRider = rider;
+        }
+    };
+    if (observed && (observedSeat || ObserverParity::isPositionReady(observed->hasPosition))) {
+        if (observedSeat) traceSeat(demoObserveGhost, *observedSeat);
         // Torque space, converted below with the other demo cameras.
-        const Vec3& p = observed->renderPos;
+        const Vec3 p = observedSeat
+            ? Vec3{observedSeat->m[0][3], -observedSeat->m[2][3], observedSeat->m[1][3]}
+            : demoGhostRenderPosition(*const_cast<GhostEntry*>(observed), demoObserveGhost);
         const float yaw = observed->bodyYaw;
         camPos = {p.x - sinf(yaw) * demoObserveDistance, p.y - cosf(yaw) * demoObserveDistance,
                   p.z + demoObserveHeight};
@@ -9453,9 +9533,14 @@ void Game::render(float dt) {
         const auto* authoredCamera = serverPlayerGhostSynced
             ? liveGhosts.getGhost(serverPlayerGhostIndex) : nullptr;
         const auto* followed = liveGhosts.getGhost(spectateGhostIndex);
-        if (followed && followed->hasPosition) {
-            const Point3F targetPos{followed->position.x, followed->position.y, followed->position.z};
-            if (liveFollowGhostIndex != spectateGhostIndex || !liveFollowCenterInit) {
+        const auto seat = followed ? liveMountedSeat(*followed) : std::nullopt;
+        const bool followingVehicle = followed && followed->hasPosition && ObserverParity::isVehicleClass(followed->className);
+        if (followed && (seat || followed->hasPosition)) {
+            const Vec3 pos = seat ? Vec3{seat->m[0][3], -seat->m[2][3], seat->m[1][3]}
+                : followingVehicle ? sampleLivePose(*const_cast<GhostEntry*>(followed), spectateGhostIndex)
+                : followed->position;
+            const Point3F targetPos{pos.x, pos.y, pos.z};
+            if (seat || followingVehicle || liveFollowGhostIndex != spectateGhostIndex || !liveFollowCenterInit) {
                 liveFollowGhostIndex = spectateGhostIndex;
                 liveFollowCenter = targetPos;
                 liveFollowCenterInit = true;
@@ -9468,38 +9553,47 @@ void Game::render(float dt) {
             camPos = Math::torquePointToYUp({p.x, p.y - 6.0f, p.z + 4.0f});
             camTarget = Math::torquePointToYUp({p.x, p.y, p.z + 2.0f});
         } else if (authoredCamera && authoredCamera->hasPosition && authoredCamera->hasCameraEuler) {
+            if (legacyObserverBlendGhost != static_cast<int>(serverPlayerGhostIndex)) {
+                legacyObserverBlend.reset();
+                legacyObserverBlendGhost = serverPlayerGhostIndex;
+            }
             const auto& p = authoredCamera->position;
-            const Vec3 fwd = T2Demo::cameraDirectionFromYawPitch(
-                authoredCamera->cameraEuler.z, authoredCamera->cameraEuler.x);
-            camPos = Math::torquePointToYUp({p.x, p.y, p.z});
+            const auto pose = legacyObserverBlend.sample({{p.x,p.y,p.z},
+                authoredCamera->cameraEuler.z,authoredCamera->cameraEuler.x},dt,0.064f);
+            const Vec3 fwd = T2Demo::cameraDirectionFromYawPitch(pose.yaw,pose.pitch);
+            camPos = Math::torquePointToYUp(pose.position);
             const auto forward = Math::torquePointToYUp({fwd.x, fwd.y, fwd.z});
             if (liveCameraOrbit && !liveCameraOrbit->observeThrough && w) {
                 const auto& orbit = *liveCameraOrbit;
                 std::optional<Point3F> center;
                 if (!orbit.target) {
                     center = Math::torquePointToYUp({orbit.point.x, orbit.point.y, orbit.point.z});
-                } else if (const auto* pivot = liveGhosts.getGhost(*orbit.target); pivot && pivot->hasPosition) {
-                    const auto& at = pivot->hasRendered ? pivot->renderPos : pivot->position;
-                    const Point3F pivotPos = Math::torquePointToYUp({at.x, at.y, at.z});
-                    center = pivotPos;
-                    if (pivot->shape && pivot->shape->loaded) {
-                        // Same local bounds and model frame as the live draw.
-                        const auto& shape = *pivot->shape;
-                        Point3F local = shape.boundsCenter();
-                        if (shape.hasHeaderBounds)
-                            local = {(shape.headerBoundsMin.x + shape.headerBoundsMax.x) * 0.5f,
-                                     (shape.headerBoundsMin.y + shape.headerBoundsMax.y) * 0.5f,
-                                     (shape.headerBoundsMin.z + shape.headerBoundsMax.z) * 0.5f};
-                        MatrixF model;
-                        if (pivot->hasRotation) {
-                            const auto& q = pivot->hasRendered ? pivot->renderRotation : pivot->rotation;
-                            model = Math::torqueQuaternionToYUp(QuatF(q.x, q.y, q.z, q.w));
+                } else if (auto* pivot = liveGhosts.getMutableGhost(*orbit.target)) {
+                    const auto pivotSeat = liveMountedSeat(*pivot);
+                    if (pivotSeat || pivot->hasPosition) {
+                        const Vec3 at = pivotSeat ? Vec3{pivotSeat->m[0][3], -pivotSeat->m[2][3], pivotSeat->m[1][3]}
+                            : sampleLivePose(*pivot, *orbit.target);
+                        const Point3F pivotPos = Math::torquePointToYUp({at.x, at.y, at.z});
+                        center = pivotPos;
+                        if (pivot->shape && pivot->shape->loaded) {
+                            // Same local bounds and model frame as the live draw.
+                            const auto& shape = *pivot->shape;
+                            Point3F local = shape.boundsCenter();
+                            if (shape.hasHeaderBounds)
+                                local = {(shape.headerBoundsMin.x + shape.headerBoundsMax.x) * 0.5f,
+                                         (shape.headerBoundsMin.y + shape.headerBoundsMax.y) * 0.5f,
+                                         (shape.headerBoundsMin.z + shape.headerBoundsMax.z) * 0.5f};
+                            MatrixF model;
+                            if (pivot->hasRotation) {
+                                const auto& q = pivot->hasRendered ? pivot->renderRotation : pivot->rotation;
+                                model = Math::torqueQuaternionToYUp(QuatF(q.x, q.y, q.z, q.w));
+                            }
+                            if (shape.nativeDTS) model = model * Math::nativeDtsFrame();
+                            model.setTranslation(pivotPos);
+                            center = ((pivotSeat ? *pivotSeat : model) * shape.upOrientation()).transform(local);
+                        } else if (ObserverParity::isPlayerClass(pivot->className)) {
+                            center->y += 1.0f;
                         }
-                        if (shape.nativeDTS) model = model * Math::nativeDtsFrame();
-                        model.setTranslation(pivotPos);
-                        center = (model * shape.upOrientation()).transform(local);
-                    } else if (ObserverParity::isPlayerClass(pivot->className)) {
-                        center->y += 1.0f;
                     }
                 }
                 if (!center && orbit.target && std::getenv("TORCH_LIVE_ORBIT_TRACE")) {
@@ -9527,42 +9621,68 @@ void Game::render(float dt) {
         // Orbit camera for spectator mode
         if (demoFirstPersonCam) {
             if (demoHasPos && demoAuthoredCamera) {
-                camPos = renderCameraPos();
+                const bool livePoseReady = demoLive && liveObserverPose.ready();
+                static const bool traceLiveObserver = std::getenv("TORCH_OBSERVER_CAMERA_TRACE")!=nullptr;
+                static const bool observerBaseline = std::getenv("TORCH_OBSERVER_CAMERA_BASELINE")!=nullptr;
+                const ObserverCamera::Pose pose = livePoseReady && !observerBaseline
+                    ? liveObserverPose.sample(dt)
+                    : ObserverCamera::Pose{renderCameraPos(), renderViewYaw(), renderViewPitch()};
+                if (livePoseReady && traceLiveObserver)
+                    fprintf(stderr,"OBSERVER_CAMERA time=%.5f mode=%d pos=%.5f,%.5f,%.5f yaw=%.6f pitch=%.6f\n",
+                            demoTime,demoCameraMode,pose.position.x,pose.position.y,pose.position.z,pose.yaw,pose.pitch);
+                camPos = pose.position;
                 camTarget = demoCameraTarget;
                 // Camera::interpolateTick: orbit modes centre on the orbit
                 // object's render world box (or the orbit point), turn by
                 // mRot and pull back per validateEyePoint.
-                const Vec3 forwardT = T2Demo::cameraDirectionFromYawPitch(renderViewYaw(), renderViewPitch());
+                const Vec3 forwardT = T2Demo::cameraDirectionFromYawPitch(pose.yaw, pose.pitch);
                 const Point3F forward = Math::torquePointToYUp({forwardT.x, forwardT.y, forwardT.z});
                 const Point3F* center = nullptr;
                 Point3F orbitCenter;
                 if (demoCameraMode == T2Demo::CameraOrbitObject) {
                     const auto& tracker = demoMatchEnded ? demoEndedGhosts : demoParser->getGhostTracker();
-                    if (const auto* target = tracker.getGhost(demoOrbitGhost);
-                        target && ObserverParity::isPositionReady(target->hasPosition)) {
-                        auto box = demoBoxCenters.find(demoOrbitGhost);
-                        const bool currentBox = box != demoBoxCenters.end() &&
-                                                box->second.lifetime == target->lifetime;
-                        if (ObserverParity::isPlayerClass(target->className) && target->mountObject < 0) {
-                            // Use the same pose and bounds as this frame's draw. An index can
-                            // refer to a box from the future after seek, and even a fresh cached
-                            // box does not yet exist on the first frame after that seek.
-                            auto& player = *const_cast<GhostEntry*>(target);
-                            const Vec3 pos = demoGhostRenderPosition(player, demoOrbitGhost);
-                            if (const DTSShape* shape = resolveDemoGhostShape(player, demoOrbitGhost)) {
-                                const MatrixF model = demoGhostModel(player, demoOrbitGhost, *shape, pos, false);
-                                orbitCenter = (model * shape->upOrientation()).transform(demoShapeBoundsCenter(*shape));
+                    if (const auto* target = tracker.getGhost(demoOrbitGhost); target) {
+                        const auto targetSeat = demoMountedSeat(tracker, *target);
+                        if (targetSeat || ObserverParity::isPositionReady(target->hasPosition)) {
+                            auto box = demoBoxCenters.find(demoOrbitGhost);
+                            const bool currentBox = box != demoBoxCenters.end() &&
+                                                    box->second.lifetime == target->lifetime;
+                            if (targetSeat) {
+                                auto& rider = *const_cast<GhostEntry*>(target);
+                                if (const auto* shape = resolveDemoGhostShape(rider, demoOrbitGhost))
+                                    orbitCenter = (*targetSeat * shape->upOrientation()).transform(demoShapeBoundsCenter(*shape));
+                                else
+                                    orbitCenter = targetSeat->transform({0.0f, 1.0f, 0.0f});
+                            } else if (ObserverParity::isVehicleClass(target->className)) {
+                                auto& vehicle = *const_cast<GhostEntry*>(target);
+                                const Vec3 at = demoGhostRenderPosition(vehicle, demoOrbitGhost);
+                                if (const auto* shape = resolveDemoGhostShape(vehicle, demoOrbitGhost)) {
+                                    const MatrixF model = demoGhostModel(vehicle, demoOrbitGhost, *shape, at, false);
+                                    orbitCenter = (model * shape->upOrientation()).transform(demoShapeBoundsCenter(*shape));
+                                } else {
+                                    orbitCenter = Math::torquePointToYUp({at.x, at.y, at.z});
+                                }
+                            } else if (ObserverParity::isPlayerClass(target->className) && target->mountObject < 0) {
+                                // Use the same pose and bounds as this frame's draw. An index can
+                                // refer to a box from the future after seek, and even a fresh cached
+                                // box does not yet exist on the first frame after that seek.
+                                auto& player = *const_cast<GhostEntry*>(target);
+                                const Vec3 pos = demoGhostRenderPosition(player, demoOrbitGhost);
+                                if (const DTSShape* shape = resolveDemoGhostShape(player, demoOrbitGhost)) {
+                                    const MatrixF model = demoGhostModel(player, demoOrbitGhost, *shape, pos, false);
+                                    orbitCenter = (model * shape->upOrientation()).transform(demoShapeBoundsCenter(*shape));
+                                } else {
+                                    orbitCenter = Math::torquePointToYUp({pos.x, pos.y, pos.z + 1.0f});
+                                }
+                            } else if (currentBox) {
+                                orbitCenter = box->second.center;
                             } else {
+                                // Mounted and other targets without a box yet still get pull-back.
+                                const Vec3& pos = target->position;
                                 orbitCenter = Math::torquePointToYUp({pos.x, pos.y, pos.z + 1.0f});
                             }
-                        } else if (currentBox) {
-                            orbitCenter = box->second.center;
-                        } else {
-                            // Mounted and other targets without a box yet still get pull-back.
-                            const Vec3& pos = target->position;
-                            orbitCenter = Math::torquePointToYUp({pos.x, pos.y, pos.z + 1.0f});
+                            center = &orbitCenter;
                         }
-                        center = &orbitCenter;
                     }
                 } else if (demoCameraMode == T2Demo::CameraOrbitPoint) {
                     orbitCenter = Math::torquePointToYUp(demoOrbitPoint);
@@ -9574,7 +9694,7 @@ void Game::render(float dt) {
                     camPos = {center->x - forward.x * eyeDistance, center->y - forward.y * eyeDistance,
                               center->z - forward.z * eyeDistance};
                 } else {
-                    camPos = Math::torquePointToYUp(renderCameraPos());
+                    camPos = Math::torquePointToYUp(pose.position);
                 }
                 if (const char* trace = std::getenv("TORCH_DEMO_ORBIT_TRACE");
                     trace && demoBlocksDone == std::atoi(trace) && demoCameraMode == T2Demo::CameraOrbitObject) {
@@ -9597,8 +9717,10 @@ void Game::render(float dt) {
             // First-person camera: position at spectated ghost's eye level, look in facing direction
             int fpIdx = (spectateGhostIndex >= 0) ? spectateGhostIndex : controlGhostIndex;
             if (fpIdx >= 0 && demoParser) {
-                const GhostEntry* g = demoParser->getGhostTracker().getGhost(fpIdx);
-                if (g && ObserverParity::isPositionReady(g->hasPosition)) {
+                const GhostEntry* g = cameraDemoGhosts ? cameraDemoGhosts->getGhost(fpIdx) : nullptr;
+                const auto mountedSeat = g ? demoMountedSeat(*cameraDemoGhosts, *g) : std::nullopt;
+                if (g && (mountedSeat || ObserverParity::isPositionReady(g->hasPosition))) {
+                    if (mountedSeat) traceSeat(fpIdx, *mountedSeat);
                     const Vec3& position = g->hasRendered ? g->renderPos : g->position;
                     if (ghostClassIs(g->className, "Camera") && g->hasCameraEuler) {
                         const float pitch = g->cameraEuler.x;
@@ -9653,27 +9775,13 @@ void Game::render(float dt) {
                             if (data != blocks.end()) maxLookAngle = data->second.decoded.playerMaxLookAngle;
                         }
                         Point3F aim = playerAimDirection(g->bodyYaw, g->headYaw, g->headPitch, maxLookAngle);
-                        std::optional<MatrixF> recorderSeat;
-                        if (fpIdx == controlGhostIndex && spectateGhostIndex < 0 &&
-                            g->mountObject >= 0 && g->mountNode < 32) {
-                            auto* vehicle = demoParser->getMutableGhostTracker().getMutableGhost(g->mountObject);
-                            if (vehicle && vehicle->hasPosition && ObserverParity::isVehicleClass(vehicle->className)) {
-                                advanceDemoGhostSnapshot(*vehicle, g->mountObject,
-                                    demoMatchEnded ? demoMatchEndedAt : demoTime);
-                                const auto* shape = resolveDemoGhostShape(*vehicle, g->mountObject);
-                                if (shape) {
-                                    recorderSeat = demoVehicleSeat(*shape, g->mountNode, vehicle->hasRotation,
-                                                                   vehicle->renderRotation, vehicle->renderPos);
-                                    if (recorderSeat) {
-                                        auto& mounts = demoMountFrames[g->mountObject];
-                                        mounts.frame[g->mountNode] = *recorderSeat;
-                                        mounts.valid |= 1u << g->mountNode;
-                                    }
-                                }
-                                if (!recorderSeat)
-                                    recorderSeat = demoVehicleFrame(shape, vehicle->hasRotation,
-                                                                     vehicle->renderRotation, vehicle->renderPos);
-                            }
+                        std::optional<MatrixF> recorderSeat = mountedSeat;
+                        if (!recorderSeat && fpIdx == controlGhostIndex && spectateGhostIndex < 0 &&
+                            g->mountObject >= 0 && g->mountNode >= 0 && g->mountNode < 32) {
+                            const auto* vehicle = cameraDemoGhosts->getGhost(g->mountObject);
+                            if (vehicle && vehicle->hasPosition && ObserverParity::isVehicleClass(vehicle->className))
+                                recorderSeat = demoVehicleFrame(vehicle->shape, vehicle->hasRotation,
+                                                                vehicle->renderRotation, vehicle->renderPos);
                         }
                         // The recorder's own view comes from its moves, not ghost updates.
                         if (fpIdx == controlGhostIndex && spectateGhostIndex < 0 && demoHasOrientation) {
@@ -9739,7 +9847,7 @@ void Game::render(float dt) {
                             const MatrixF eyeFrame = *recorderSeat * (g->shape ? g->shape->upOrientation() : MatrixF{});
                             const Point3F eye = eyeFrame.transform(localEye);
                             camPos = {eye.x, -eye.z, eye.y};
-                            if (getenv("TORCH_DEMO_CONTROL_TRACE"))
+                            if (fpIdx == controlGhostIndex && spectateGhostIndex < 0 && getenv("TORCH_DEMO_CONTROL_TRACE"))
                                 Console::instance().printf(LogLevel::Info,
                                     demoLive ? "Live cockpit eye at %.3fs: (%.2f %.2f %.2f)"
                                              : "Recorder cockpit eye at %.3fs: (%.2f %.2f %.2f)",
@@ -10337,6 +10445,11 @@ void Game::render(float dt) {
 
         const GhostTracker& gt = demoMatchEnded ? demoEndedGhosts : demoParser->getGhostTracker();
         std::vector<int> indices = gt.getAllIndices();
+        ObserverParity::orderMountParentsFirst<T2Demo::MaxGhostCount>(indices, [&](int i) {
+            return gt.getGhost(i)->mountObject;
+        });
+        // Never let a child consume a seat saved on an earlier draw or seek.
+        for (auto& [_, mounts] : demoMountFrames) mounts.valid = 0;
         w->beginProjectileTrailSync();
         // The client's own impact: play the projectile's explosion where its simulated
         // flight ended and hide it. The server's explosion for the same flight is then
@@ -10407,7 +10520,15 @@ void Game::render(float dt) {
                 }
             }
             Vec3 p = g->position;
-            if (!ObserverParity::isPositionReady(g->hasPosition)) continue;
+            const bool mounted = g->mountObject >= 0 && g->mountNode >= 0 && g->mountNode < 32;
+            const auto mounts = mounted ? demoMountFrames.find(g->mountObject) : demoMountFrames.end();
+            const bool hasCurrentSeat = mounts != demoMountFrames.end() && (mounts->second.valid & (1u << g->mountNode));
+            if (!hasCurrentSeat && !ObserverParity::isPositionReady(g->hasPosition)) continue;
+            if (mounted && !hasCurrentSeat) {
+                const auto* parent = gt.getGhost(g->mountObject);
+                if (parent && ObserverParity::isVehicleClass(parent->className))
+                    continue;
+            }
 
             // Skip world-level objects already rendered by World
             if (!isRenderableGhostClass(g->className)) continue;
@@ -11369,14 +11490,10 @@ void Game::render(float dt) {
                 }
                 MatrixF model = demoGhostModel(*g, idx, *shape, rp, isProjectile);
                 Point3F renderPosition = Math::torquePointToYUp({rp.x, rp.y, rp.z});
-                // ShapeBase::getMountTransform: a mounted object sits in its
-                // parent's mountN node frame (the parent's last drawn pose).
-                if (g->mountObject >= 0) {
-                    auto parent = demoMountFrames.find(g->mountObject);
-                    if (parent != demoMountFrames.end() && (parent->second.valid >> g->mountNode) & 1u) {
-                        model = parent->second.frame[g->mountNode];
-                        renderPosition = {model.m[0][3], model.m[1][3], model.m[2][3]};
-                    }
+                // ShapeBase::getMountTransform: use the parent's pose from this draw.
+                if (hasCurrentSeat) {
+                    model = mounts->second.frame[g->mountNode];
+                    renderPosition = {model.m[0][3], model.m[1][3], model.m[2][3]};
                 }
                 if (isProjectile && getenv("TORCH_PROJ_TRACE"))
                     fprintf(stderr, "PSHAPE idx=%d shape=%s at=%.1f,%.1f,%.1f\n", idx, shape->name.c_str(),
@@ -11916,6 +12033,17 @@ void Game::render(float dt) {
                         if (node < 0 || node >= (int)nodes.size()) continue;
                         frames.frame[point] = shapeModel * nodes[node];
                         frames.valid |= 1u << point;
+                        if (tracedCameraSeat) {
+                            const auto* rider = gt.getGhost(tracedRider);
+                            if (rider && rider->mountObject == idx && rider->mountNode == point) {
+                                const auto& a = *tracedCameraSeat;
+                                const auto& b = frames.frame[point];
+                                fprintf(stderr, "OBSERVER_SEAT time=%.4f rider=%d vehicle=%d point=%d delta=%.5f seat=%.3f,%.3f,%.3f\n",
+                                        demoTime, tracedRider, idx, point,
+                                        std::hypot(a.m[0][3]-b.m[0][3], a.m[1][3]-b.m[1][3], a.m[2][3]-b.m[2][3]),
+                                        b.m[0][3], b.m[1][3], b.m[2][3]);
+                            }
+                        }
                     }
                     static std::unordered_map<const DTSShape*, int> eyeNodeCache;
                     auto eye = eyeNodeCache.find(shape);
@@ -12291,22 +12419,10 @@ void Game::render(float dt) {
                 liveGhosts.hasGhost(g->mountObject))
                 requestedMounts[g->mountObject] |= 1u << g->mountNode;
         }
-        if (!requestedMounts.empty()) {
-            // Parents may have higher ghost IDs than their riders. Draw them
-            // first so both use the same interpolated pose, even on the first frame.
-            std::array<bool, T2Demo::MaxGhostCount> visited{};
-            std::vector<int> ordered;
-            ordered.reserve(indices.size());
-            auto append = [&](auto&& self, int index) -> void {
-                if (visited[index]) return;
-                visited[index] = true;
-                const int parent = liveGhosts.getGhost(index)->mountObject;
-                if (parent >= 0 && liveGhosts.hasGhost(parent)) self(self, parent);
-                ordered.push_back(index);
-            };
-            for (int index : indices) append(append, index);
-            indices.swap(ordered);
-        }
+        if (!requestedMounts.empty())
+            ObserverParity::orderMountParentsFirst<T2Demo::MaxGhostCount>(indices, [&](int i) {
+                return liveGhosts.getGhost(i)->mountObject;
+            });
         std::unordered_map<int, MountFrames> liveMounts;
         auto isAuthoredPivot = [&](int index) {
             return gameState == Dead && liveCameraOrbit && !liveCameraOrbit->observeThrough &&
@@ -12357,40 +12473,7 @@ void Game::render(float dt) {
              if (!seatFrame && !ObserverParity::isPositionReady(g->hasPosition)) continue;
             if (!isRenderableGhostClass(g->className)) continue;
 
-            // Smooth interpolation
-            Vec3 rp = p;
-            if (!g->hasRendered) {
-                g->renderPos = p;
-                g->renderRotation = g->rotation;
-                g->prevPosition = p;
-                g->hasRendered = true;
-            } else {
-                float lerpFactor = 1.0f - expf(-12.0f * dt);
-                g->renderPos.x += (p.x - g->renderPos.x) * lerpFactor;
-                g->renderPos.y += (p.y - g->renderPos.y) * lerpFactor;
-                g->renderPos.z += (p.z - g->renderPos.z) * lerpFactor;
-
-                // Interpolate rotation
-                if (g->hasRotation) {
-                    Vec4 target = g->rotation;
-                    float dot = g->renderRotation.x * target.x +
-                                g->renderRotation.y * target.y +
-                                g->renderRotation.z * target.z +
-                                g->renderRotation.w * target.w;
-                    if (dot < 0) { target.x = -target.x; target.y = -target.y; target.z = -target.z; target.w = -target.w; }
-                    g->renderRotation.x += (target.x - g->renderRotation.x) * lerpFactor;
-                    g->renderRotation.y += (target.y - g->renderRotation.y) * lerpFactor;
-                    g->renderRotation.z += (target.z - g->renderRotation.z) * lerpFactor;
-                    g->renderRotation.w += (target.w - g->renderRotation.w) * lerpFactor;
-                    float invLen = 1.0f / sqrtf(g->renderRotation.x * g->renderRotation.x +
-                                                 g->renderRotation.y * g->renderRotation.y +
-                                                 g->renderRotation.z * g->renderRotation.z +
-                                                 g->renderRotation.w * g->renderRotation.w);
-                    g->renderRotation.x *= invLen; g->renderRotation.y *= invLen;
-                    g->renderRotation.z *= invLen; g->renderRotation.w *= invLen;
-                }
-            }
-             rp = g->renderPos;
+            Vec3 rp = sampleLivePose(*g, idx);
              g->threadAnimTime += dt;
              if (seatFrame)
                  rp = {seatFrame->m[0][3], -seatFrame->m[2][3], seatFrame->m[1][3]};
@@ -14961,6 +15044,9 @@ void Game::generateLiveMoves() {
             auto& queue = demoParser->moveQueue();
             if (queue.nextMoveId != move.id) queue.reset(move.id, {});
             const DemoMove raw = demoParser->readRawMove(block.data(), block.size());
+            if (demoAuthoredCamera && liveObserverPose.ready())
+                liveObserverPose.record({move.id,raw.x,raw.y,raw.z,raw.yaw,raw.pitch,
+                                         raw.trigger[0] || raw.trigger[1]});
             PlayerPrediction::Move predicted;
             predicted.x = raw.x; predicted.y = raw.y; predicted.z = raw.z;
             predicted.yaw = raw.yaw; predicted.pitch = raw.pitch; predicted.roll = raw.roll;
@@ -15223,6 +15309,7 @@ void Game::resetDemoHud() {
 }
 
 void Game::resetDemoCamera() {
+    liveObserverPose.reset();
     demoAuthoredCamera = false;
     demoHasPos = false;
     demoHasOrientation = demoParser && demoParser->getInitialBlock().hasControlRotation;
@@ -15904,6 +15991,7 @@ void Game::applyDemoPacketView(const PacketData& pd) {
             demoTime, pd.gameState.controlPilotedGhostIndex, p.x, p.y, p.z);
     }
     if (pd.gameState.controlTurret.present) {
+        if (demoLive) liveObserverPose.reset();
         // An approved commander turret takeover replaces the prior
         // attached Commander TV camera, not an infantry Player update.
         demoAuthoredCamera = false;
@@ -15911,6 +15999,19 @@ void Game::applyDemoPacketView(const PacketData& pd) {
     }
     // Update compression point from GameState
      if (pd.gameState.hasCameraTransform) {
+        if (demoLive) {
+            const auto& c = pd.gameState;
+            float speed=40.f;
+            if (!liveObserverPose.ready()) {
+                if (auto* ts=Engine::instance().script().ts()) {
+                    const float configured=ts->getGlobal("$Camera::movementSpeed").toFloat();
+                    if (configured>0.f) speed=configured;
+                }
+            }
+            liveObserverPose.reanchor({{c.cameraPosition.x,c.cameraPosition.y,c.cameraPosition.z},
+                c.cameraYaw,c.cameraPitch},c.lastMoveAck,c.controlObjectGhostIndex,c.cameraMode,
+                c.orbitObjectGhostIndex,c.cameraMode==T2Demo::CameraFly,speed);
+        }
         demoPrevCameraPos = demoCameraPos;
         demoPrevCameraTarget = demoCameraTarget;
         demoCameraPos = {pd.gameState.cameraPosition.x,
@@ -15968,6 +16069,7 @@ void Game::applyDemoPacketView(const PacketData& pd) {
             demoViewPitch = pd.gameState.controlHeadX;
             demoHeadZ = pd.gameState.controlHeadZ;
         }
+        if (demoLive && demoAuthoredCamera) liveObserverPose.reset();
         demoPiloting = pd.gameState.controlPilotedGhostIndex >= 0;
         demoHasOrientation = true;
         // Control passed to a Player: the view follows it, not a
@@ -15982,6 +16084,8 @@ void Game::applyDemoPacketView(const PacketData& pd) {
     } else if (pd.gameState.compressionPointUpdated && !pd.gameState.hasCameraTransform) {
           // Update compression point from partial control update
           Vec3 cp = pd.gameState.compressionPoint;
+          if (demoLive && demoAuthoredCamera)
+              liveObserverPose.acknowledge(pd.gameState.lastMoveAck);
           const int controlIndex = pd.gameState.controlObjectGhostIndex >= 0
               ? pd.gameState.controlObjectGhostIndex : controlGhostIndex;
           if (demoParser) {
@@ -16298,6 +16402,8 @@ void Game::disconnectedCleanup() {
 }
 
 void Game::resetLiveMissionState() {
+    legacyObserverBlend.reset();
+    legacyObserverBlendGhost = -1;
     ScriptEngine::instance().cancelMissionEvents();
     resetInputState();
     auto& audio = Engine::instance().audio();
