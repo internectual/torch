@@ -1,4 +1,5 @@
 #pragma once
+#include "game/observer_camera_pose.h"
 #include "core/math.h"
 #include "core/input_parity.h"
 #include "audio/audio_system.h"
@@ -1423,6 +1424,9 @@ private:
         Point3F position{}, forward{};
     } controlEye;
     bool demoAuthoredCamera = false;
+    ObserverCamera::LivePose liveObserverPose;
+    ObserverCamera::FrameBlend legacyObserverBlend;
+    int legacyObserverBlendGhost = -1;
     // The recorded Camera control object's mode and orbit (Torque space).
     int demoCameraMode = -1;
     int demoOrbitGhost = -1;
