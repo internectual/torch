@@ -53,8 +53,9 @@ public:
     bool enabled() const { return enabled_; }
 
     // Run the effect chain on the currently bound framebuffer (the finished
-    // 3D scene). width/height in pixels. No-op if nothing is loaded.
-    void render(int width, int height, float frameSeconds);
+    // 3D scene). No-op if nothing is loaded or this frame is being mirrored.
+    // A raw screenshot request still expires on this frame when mirrored.
+    void render(int width, int height, float frameSeconds, bool mirroredFrame);
 
     // Introspection and live edits (dev panel, console).
     std::vector<TechniqueInfo> techniques() const;

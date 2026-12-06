@@ -266,6 +266,14 @@ target_compile_definitions(torch PRIVATE GLEW_STATIC TORCH_SOURCE_DIR="${CMAKE_S
 target_compile_options(torch PRIVATE -include ${CMAKE_SOURCE_DIR}/src/render/gl_wrap.h)
 torch_set_version_definitions(torch)
 
+# Ship the Vision UI with both development builds and installed clients.
+add_custom_target(vision_assets ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/vision" "${CMAKE_CURRENT_BINARY_DIR}/assets/vision"
+    COMMENT "Vision page files")
+add_dependencies(torch vision_assets)
+install(DIRECTORY assets/vision/web DESTINATION share/torch/assets/vision)
+
 # Dedicated server runtime; it shares the engine source set but runs headless.
 add_executable(torch_server
     src/server_main.cpp
@@ -542,7 +550,8 @@ torch_add_engine_test(torch_nav_graph_test torch_nav_graph
     tests/nav_graph_test.cpp
     ${TORCH_INTEGRATION_ENGINE_SOURCES}
 )
-set_tests_properties(torch_network_loopback PROPERTIES TIMEOUT 60)
+set_tests_properties(torch_network_loopback PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+set_tests_properties(torch_nav_graph PROPERTIES SKIP_RETURN_CODE 77)
 
 torch_add_engine_test(torch_target_manager_test torch_target_manager
     tests/target_manager_test.cpp
@@ -617,15 +626,6 @@ target_compile_definitions(torch_gl_proto_test PRIVATE TORCH_SOURCE_DIR="${CMAKE
 add_test(NAME torch_gl_proto COMMAND torch_gl_proto_test)
 # The player page's op table is generated from the C++ one.
 add_test(NAME torch_gl_ops_js COMMAND ${CMAKE_SOURCE_DIR}/tools/gen_gl_ops.py --check)
-
-# The Vision web page ships next to the executable (assets/vision/web) and is
-# installed under share/torch; Service::locateWebRoot finds either.
-file(COPY assets/vision DESTINATION ${CMAKE_BINARY_DIR}/assets)
-add_custom_target(vision_assets ALL
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets/vision ${CMAKE_BINARY_DIR}/assets/vision
-    COMMENT "Vision page files")
-add_dependencies(torch vision_assets)
-install(DIRECTORY assets/vision/web DESTINATION share/torch/assets/vision)
 
 add_executable(torch_torque_bit_writer_test
     tests/torque_bit_writer_test.cpp
@@ -766,7 +766,7 @@ set_tests_properties(torch_script_compile_failure PROPERTIES TIMEOUT 45)
 add_test(NAME torch_script_dso_roundtrip
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/script_dso_roundtrip_test.sh
         $<TARGET_FILE:torch>)
-set_tests_properties(torch_script_dso_roundtrip PROPERTIES TIMEOUT 45)
+set_tests_properties(torch_script_dso_roundtrip PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
 
 add_test(NAME torch_dso_native_startup
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/dso_native_startup_test.sh
@@ -864,11 +864,11 @@ add_library(torch_reshadefx STATIC
 target_include_directories(torch_reshadefx PUBLIC third_party/reshadefx)
 target_compile_options(torch_reshadefx PRIVATE -w)
 
-add_executable(torch_reshadefx_test tests/reshadefx_test.cpp)
-target_link_libraries(torch_reshadefx_test PRIVATE torch_reshadefx)
-target_compile_definitions(torch_reshadefx_test PRIVATE
-    POSTFX_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/postfx")
-target_compile_options(torch_reshadefx_test PRIVATE -UNDEBUG)
-add_test(NAME torch_reshadefx COMMAND torch_reshadefx_test)
+if(BUILD_TESTING)
+    torch_add_unit_test(torch_reshadefx_test torch_reshadefx tests/reshadefx_test.cpp)
+    target_link_libraries(torch_reshadefx_test PRIVATE torch_reshadefx)
+    target_compile_definitions(torch_reshadefx_test PRIVATE
+        POSTFX_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/postfx")
 
-torch_add_unit_test(torch_postfx_preset_test torch_postfx_preset tests/postfx_preset_test.cpp)
+    torch_add_unit_test(torch_postfx_preset_test torch_postfx_preset tests/postfx_preset_test.cpp)
+endif()

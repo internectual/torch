@@ -362,6 +362,8 @@ public:
     static void resizeControl(GuiControl* ctl, int x, int y, int width, int height);
     static float textListRowHeightForControl(const GuiControl* ctl);
     void render();
+    // Render only the stock gameplay GUI into an observer monitor's HUD texture.
+    bool renderPlayHud(int subjectGhost);
     bool handleInput(int x, int y, bool pressed);
     bool handleSecondaryInput(int x, int y);
     bool handleDrag(int x, int y); // continuous mouse-move while button held
@@ -472,6 +474,7 @@ private:
         std::string command;
     };
     std::vector<ScheduledEvent> events;
+    bool renderSurface(int subjectGhost);
     void renderControl(GuiControl* ctl);
     unsigned launchToolbarPushes_ = 0; // pushDialog("LaunchToolbarDlg") calls, see setContent
 

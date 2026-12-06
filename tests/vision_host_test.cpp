@@ -8,12 +8,14 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -69,6 +71,8 @@ int main() {
     Vision::Host::Options opt;
     opt.port = 0;
     opt.webRoot = (root / "web").string();
+    opt.playEnabled = true;
+    opt.playTokenRequired = true;
     std::string err;
     CHECK(host.start(opt, &err));
     const uint16_t port = host.port();
@@ -84,6 +88,9 @@ int main() {
     std::string r = get(port, "/");
     CHECK(r.find("200 OK") != std::string::npos && r.find("<html>vision</html>") != std::string::npos);
     CHECK(r.find("text/html") != std::string::npos);
+    r = get(port, "/play-status");
+    CHECK(r.find("application/json") != std::string::npos &&
+          r.ends_with("{\"enabled\":true,\"tokenRequired\":true}"));
     r = get(port, "/vendor/a.js");
     CHECK(r.find("text/javascript") != std::string::npos && r.find("export const a=1;") != std::string::npos);
     // Path safety: traversal, encoded traversal, backslash, missing.
@@ -160,6 +167,10 @@ int main() {
         h.onMessage = [&](uint64_t, const std::string& m, bool bin) { std::lock_guard<std::mutex> l(mu); messages.push_back((bin ? "B:" : "T:") + m); };
         h.onClose = [&](uint64_t id) { std::lock_guard<std::mutex> l(mu); closed.push_back(id); };
         host.setWebSocket("/ws/play", h);
+        Vision::Host::WebSocketHandler playControl;
+        playControl.authorize = [](const std::string& q) { return q == "token=control"; };
+        playControl.onOpen = [&](uint64_t id) { host.wsSend(id, "control-ready", false); };
+        host.setWebSocket("/ws/control", std::move(playControl));
         auto upgrade = [&](const std::string& path, const std::string& origin) {
             int fd = connectTo(port);
             std::string rq = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
@@ -185,6 +196,15 @@ int main() {
         CHECK(readFor(upgrade("/ws/play?token=nope", origin), 1500, "401").find("401") != std::string::npos);
         CHECK(readFor(upgrade("/ws/play?token=s3cret", "http://evil.example"), 1500, "403").find("403") != std::string::npos);
         CHECK(readFor(upgrade("/ws/play?token=s3cret", ""), 1500, "403").find("403") != std::string::npos);
+        // The game watch and play routes retain separate upgrade handlers.
+        int controlFd = upgrade("/ws/control?token=s3cret", origin);
+        CHECK(readFor(controlFd, 1500, "401").find("401") != std::string::npos);
+        close(controlFd);
+        controlFd = upgrade("/ws/control?token=control", origin);
+        CHECK(readFor(controlFd, 1500, "control-ready").find("control-ready") != std::string::npos);
+        close(controlFd);
+        for (int i = 0; i < 40 && host.wsClientCount() != 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
         // The RFC 6455 example key/accept pair.
         int fd = upgrade("/ws/play?token=s3cret", origin);
         std::string rsp = readFor(fd, 1500, "\r\n\r\n");
@@ -247,6 +267,30 @@ int main() {
         std::string closeFrame = maskedFrame(0x8, "");
         (void)!write(fd, closeFrame.data(), closeFrame.size());
         CHECK(!readFor(fd, 1500, "\x88").empty());
+        close(fd);
+
+        // Input ownership must be revoked as soon as Close is read, even
+        // while a slow browser still has a game snapshot queued for output.
+        auto closingId = std::make_shared<std::atomic<uint64_t>>(0);
+        auto disconnected = std::make_shared<std::atomic<bool>>(false);
+        Vision::Host::WebSocketHandler closingHandler;
+        closingHandler.onOpen = [&host, closingId](uint64_t id) {
+            host.wsSend(id, std::string(8 * 1024 * 1024, 'S'), true);
+            *closingId = id;
+        };
+        closingHandler.onClose = [disconnected](uint64_t) { *disconnected = true; };
+        host.setWebSocket("/ws/close-with-backlog", std::move(closingHandler));
+        fd = upgrade("/ws/close-with-backlog", origin);
+        int window = 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+        for (int i = 0; i < 50 && !closingId->load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(closingId->load() != 0 && host.wsBacklog(closingId->load()) > 0);
+        (void)!write(fd, closeFrame.data(), closeFrame.size());
+        for (int i = 0; i < 50 && !disconnected->load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(disconnected->load());
+        CHECK(host.wsBacklog(closingId->load()) > 0);
         close(fd);
     }
 

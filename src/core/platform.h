@@ -145,11 +145,21 @@ public:
     bool hasJoystick() const;
 
     InputState& input() { return inputState; }
+    InputState& localUiInput() { return localCanvas ? localInputState : inputState; }
+    void setLocalCanvas(bool enabled);
+    // Local presentation runs after the game image is submitted to the web player.
+    std::function<void()> onLocalCanvasDraw;
+    // Merge browser events only after the native developer panel has read local input.
+    void drainRemoteInput(bool allow = true);
+    bool remoteKeyDown(int code) const {
+        return code > 0 && code < 512 && remoteKeys[code] && !localGameKeys[code];
+    }
+    void releaseRemoteInput();
 
     // Input from the Vision player page (a remote browser), delivered into the
-    // same InputState as local events on the next processEvents(). Thread-safe.
+    // gameplay InputState at the next drainRemoteInput(). Thread-safe.
     struct RemoteInput {
-        enum Kind { Key, Button, Motion, Wheel, Text } kind = Key;
+        enum Kind { Key, Button, Motion, Wheel, Text, Release } kind = Key;
         int code = 0;            // Key: SDL scancode; Button: 1 left 2 middle 3 right
         bool down = false;       // Key/Button
         bool hasPosition = false;
@@ -200,7 +210,11 @@ public:
 private:
     struct Impl;
     Impl* impl;
-    InputState inputState;
+    InputState inputState, localInputState;
+    bool localCanvas = false;
+    bool remoteInputMerged = false;
+    bool localGameKeys[512]{}, localGameButtons[8]{};
+    bool remoteKeys[512]{}, remoteButtons[8]{};
     bool running = false;
     bool renderFront = false;
     float gamma = 1.0f;
@@ -209,6 +223,7 @@ private:
     bool pointerFree = false;
     bool pointerOverPanel = false;
     void applyCursor();
+    void restoreLocalGameHeldState();
     unsigned sceneFbo = 0, sceneTex = 0, sceneDepth = 0;
     int sceneW = 0, sceneH = 0;
     void devInsets(int& right, int& bottom) const;
@@ -218,7 +233,6 @@ private:
     bool textInputActive = false;
     std::vector<RemoteInput> remoteQueue;
     std::mutex remoteMutex;
-    void drainRemoteInput();
     bool mouseWanted = true, softwareCursor = false;
 };
 

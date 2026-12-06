@@ -32,6 +32,9 @@ public:
     void addClient(uint64_t id);
     void removeClient(uint64_t id);
     size_t clientCount() const;
+    // GL thread only. Unlike the client count, this reflects clients adopted
+    // at the frame boundary, not mid-frame joins or disconnects.
+    bool recordingFrame() const;
     Stats stats() const;
     // The page's size request (CSS pixels); informational for now.
     // GL thread, from Platform::swapBuffers around the dev panel:

@@ -96,12 +96,13 @@ private:
     Font* mono = nullptr;
     float monoScale = 1.0f;
     float rowH = 20, pad = 8;
-    int clipDepth = 0;
+    std::vector<Rect> clipStack;
     float pxScale = 1.0f;
     int winPxH = 0;
 
     // Tabs and per-tab state
     int rightTab = 0, bottomTab = 0;
+    float settingsScroll = 0, visionScroll = 0;
     // Objects
     std::unordered_set<std::string> expanded;
     std::string selected;
@@ -154,7 +155,8 @@ private:
     void drawWonTab(const Rect& area);
     // Shazbot Vision: serve the page, show its address and clients, pick the in-window view.
     void drawVisionTab(const Rect& area);
-    std::string visionPort;
+    std::string visionPort, visionRoot, visionToken;
+    std::string effectPaths[4];
     struct WonUi;
     std::unique_ptr<WonUi> won;
     void drawConsoleTab(const Rect& area);
@@ -173,16 +175,17 @@ private:
     std::string fit(Font* f, const std::string& s, float maxW, float scale = 1.0f);
     void clipBegin(const Rect& a);
     void clipEnd();
+    void applyClip(const Rect& a);
+    bool pointerIn(const Rect& a) const;
     bool button(const Rect& a, const char* label, bool enabled = true);
     bool checkbox(const Rect& a, const char* label, bool& value);
     // Horizontal slider; true when the value changed. step > 0 snaps to it.
     bool slider(const Rect& a, const char* idText, float& value, float minimum, float maximum, float step);
     bool radio(const Rect& a, const char* label, int& value, int me);
     int tabBar(const Rect& a, const std::vector<std::string>& names, int active);
-    bool textField(const Rect& a, const char* id, std::string& value, const char* hint = "");
+    bool textField(const Rect& a, const char* id, std::string& value, const char* hint = "", bool masked = false);
     void group(const Rect& a, const char* title);
-    // Vertical scroll bar down the right edge of `track`; returns true when
-    // the offset changed.
+    // Vertical scrollbar down the right edge of the viewport.
     void scrollBar(const Rect& track, float total, float visible, float& offset, const char* id);
     void keyValueRow(const Rect& a, const std::string& key, const std::string& value, bool stripe,
                      float keyW);

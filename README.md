@@ -57,10 +57,16 @@ ctest --test-dir build --output-on-failure
 ```
 
 Tests are enabled by default. For a production-only configuration that omits
-test targets, add `-DBUILD_TESTING=OFF` when configuring.
-The runtime lifecycle test uses `TORCH_TEST_DATA` (default `~/.torch`) for game
-data and recordings. Point it at a usable Tribes 2 data tree; demo snapshot
-tests skip when their recordings are not present.
+test targets, add `-DBUILD_TESTING=OFF` when configuring. The full Linux test
+suite also uses Xvfb, Node.js, and Python 3.9 or newer.
+
+Set `TORCH_TEST_DATA` to an extracted Tribes 2 installation with the stock
+archives under `base/`. The network loopback and navigation tests use this
+directory (default `~/.torch`) and skip when their retail fixtures are missing.
+The launch matrix and runtime lifecycle tests also need
+`base/recordings/treachery.rec` in that directory. Demo snapshot tests look
+for named recordings under `~/.torch/base/recordings` and
+`~/.loki/tribes2/base/recordings` and skip when those recordings are absent.
 
 ### Packaging
 
@@ -71,9 +77,11 @@ cpack --config build/CPackConfig.cmake -G TGZ -B build/packages
 ```
 
 Packages contain the `torch`, `torch_server`, and `torch_wonemu` executables,
-README, `LICENSE`, the optional UPnP worker, and default render-modifier rule
-files. Install the runtime dependencies separately; game data is not bundled. To create a Debian package, provide maintainer metadata and install
-`dpkg-deb`. Replace the example maintainer address with a real contact:
+README, `LICENSE`, Vision web assets, the TorqueScript compiler, the optional
+UPnP worker, default render-modifier rules, and bundled ReShade presets and
+shader. Install the runtime dependencies and provide your Tribes 2 game data
+separately. To create a Debian package, install `dpkg-deb` and replace the
+example maintainer address with a real contact.
 
 ```sh
 cpack --config build/CPackConfig.cmake -G DEB \
@@ -129,59 +137,70 @@ while the lease is active, unless a manual address is configured via
 what the server browser's master observes. A mapping exposes your game port to the Internet
 but cannot bypass CGNAT, an upstream NAT or firewall, or a local firewall.
 
-## Shazbot Vision
+## Torch Vision and browser game canvas
 
-Torch can host the Shazbot Vision page (a live top-down tactical map, 3D orbit
-view, scoreboard, events and chat) for whatever it is showing: a joined server or
-a recording. It is view-only; there are no orders. Turn it on in the dev panel
-(Pause key, Vision tab) or in `torch.cfg`:
+Torch is the native Tribes 2 client. It keeps the UDP connection to unmodified
+servers and serves both the game canvas and a separate visualization of **its
+own** session. No Shazbot process or WebAssembly build is needed. The browser
+uses WebGL2 to draw the game, not to connect to the Tribes 2 server.
 
-```
+In the Dev Panel (Pause), open **Vision** and turn on serving:
+
+| What you want | Torch window | Browser |
+| --- | --- | --- |
+| Mirror gameplay | **Game canvas** | **Watch game** (or **Play game** if enabled) |
+| Play in the browser with an overview on the desktop | **Vision here; game canvas in browser** | **Play game** |
+| Play in Torch with an overview in the browser | **Game canvas** | **Open Vision** |
+| Watch the visualization in both places | **Vision here; game canvas in browser** | **Open Vision** |
+
+The dashboard is at `/`; the full game canvas is at `/play.html`. The latter
+includes the game HUD, lobby, menus, and Command Circuit, but not Torch's Dev Panel
+or the local Vision overlay. While Torch shows Vision locally, its mouse
+controls the visualization and the game page uses its own browser input.
+
+```ini
 hook.vision.enable = 1
-hook.vision.port = 28998        # not a WON port (15104-15108)
-hook.vision.bind_all = 0        # 1: reachable from other machines
-hook.vision.view = off          # off | web | canvas
-hook.vision.web_root =          # blank: assets/vision/web next to the executable or source tree
+# Use canvas to show Torch Vision in the native window.
+hook.vision.view = off
+# Browser player modes are off, view, and control.
+hook.vision.play = view
+hook.vision.port = 28998
+# Bind to the local machine by default.
+hook.vision.bind_all = 0
+# Optional locally. Torch generates a token when bind_all is on and this is blank.
+hook.vision.token =
+# Leave blank to use the bundled browser assets.
+hook.vision.web_root =
 ```
 
-Open `http://127.0.0.1:28998/` in a browser. With `view = web` the game canvas
-shows a card with that address and an Open button; with `view = canvas` the
-canvas draws Vision itself (top-down Command Circuit with terrain relief, a
-100 m grid, orbit camera, scoreboard, events and chat) from the same data the
-page gets. The page is vendored under `assets/vision/web` (three.js and its
-license included).
+**Watch game** opens the read-only player. The dashboard shows the link when
+the browser player is enabled and the player prompts for the access token when
+required. Game links opened from the Dev Panel supply the token automatically.
+**Play game** opens `/play.html?control=1` and takes the single browser
+controller slot when control is enabled. Close the controlling tab before
+connecting another. The read-only Vision feed is available without a token.
+Serve Vision only on trusted networks because it uses HTTP.
 
-### Web player (the game canvas in a browser)
+The browser replays the same game draw calls on WebGL2, including snapshots for
+late connections. It is not a video stream. ReShade is suspended on both
+canvases while a browser streams the game. Changes in **Effects** still apply
+when the last viewer disconnects or you stop Vision. The tactical map alone
+does not suspend ReShade. Desktop-only effects such as wireframe and wide
+lines are limited by WebGL2. Game audio still plays from Torch.
 
-With Vision on, `http://127.0.0.1:28998/play.html` shows torch's own picture in a
-browser, mirrored from the running game: the in-game view, the command circuit, the
-lobby and menus, loading screens and every GUI, but not the developer panel. Torch keeps
-playing in its own window as usual; the page is an extra viewer.
+## Third-person HUD monitor
 
-How it works: every OpenGL call that draws the canvas is also written to a compact
-binary stream (`src/vision/gl_proto.h`) that the page replays on WebGL2 (`play.js`).
-Native GL still executes everything, so nothing the game reads back from the driver
-needs the browser. A page that joins late is brought up to date from the driver's own
-objects (textures, buffers, shaders, vertex arrays, framebuffers): about 115 MB at
-one mission's start. Shaders are rewritten from GLSL 3.30 to ES 3.00 on the way.
+In Dev Panel → Settings → **Third-person HUD monitor**, **Full HUD for the
+observed player** (`hook.render.view_screen_picture`) adds a monitor showing
+the followed player’s first-person view and available PlayGui and NavHud.
+The monitor requires a second scene render at up to 540 pixels high.
+**Wireframes for visible players** and **Draw the monitor frame and aim lines**
+are separate toggles. All three default to off in the engine. Width and distance
+default to 8 and 4 metres, respectively. Torch measures distance from the
+followed player’s camera and hides the monitor when your camera is near that eye.
 
-```
-hook.vision.play = view      # off | view (watch only, default) | control (keyboard + mouse from the browser)
-hook.vision.token =          # blank: made at start when bind_all is on; printed in the /play URL
-```
-
-**Controls and security.** `control` lets whoever is on the page type and click in your
-game. On this machine only (the default) the socket accepts only pages served by torch
-itself (the Origin must match), so another website cannot drive it. With `bind_all = 1`
-the page needs the access token, and the link carries your keystrokes and screen over
-plain HTTP: use it only on a network you trust.
-
-**Differences from the native window** (the stream is not a video, it is the same
-draw calls on another GL implementation): ReShade effects are switched off while a
-page is connected (they need compute shaders); `glPolygonMode` wireframe and
-`CLAMP_TO_BORDER` have no WebGL2 form (drawn filled / clamped to the edge); wide
-lines draw one pixel wide; the page cannot resize torch's canvas, it scales the
-picture to fit; and colour/filtering differ slightly between GL implementations.
+ReShade presets, search folders, and effect controls live in **Effects**.
+Browser and visualization options live in **Vision**.
 
 ## Render modifiers
 
@@ -245,7 +264,7 @@ no difference.
 | `camtour [flags\|generators\|stations\|turrets ...]` | Fly the free camera in a slow orbit around mission objectives, grouped by kind and ordered to avoid zig-zagging. Ends with `camtour_stop` or F1. Uses the loaded mission, or in demo playback the objectives the recording has in scope when the command runs. |
 | `quickcam_save <0-9>`, `quickcam <0-9>` | Save and recall camera positions. |
 | `quickcam_show <0-9>`, `quickcam x y z tx ty tz` | Print a saved camera as text, or jump to a position pasted from chat. |
-| `hook.render.view_screens = 1` | Dev-panel option (Rendering): draws every visible player's first-person view into the world as a screen held `hook.render.view_screen_distance` metres (default 4) in front of their eye, with edge lines back to the eye and a red reticle dot at the exact centre of the aim ray. It stays visible from third person, free camera and observer views, and is hidden when your camera is inside that player's view. The player you control or spectate shows their real PlayGui and NavHud (drawn to a texture each frame, so it appears one frame late). Other players show a crosshair and compass tape only, because their HUD state is not networked. With `hook.render.view_screen_picture` (default on, only matters when `view_screens` is on) that screen also shows the world from their eye, drawn by a second scene render each frame at up to 540 lines tall, so it costs frame time; their own body is left out of it. When the followed player's screen is not in front of the camera (for example you look through it in first person) the nearest other player's screen within 60 m gets the picture instead. Off by default. |
+| `hook.render.view_screens = 1` | Draw aim wireframes for visible players, with a crosshair and compass guide 4 metres in front of each eye. See [Third-person HUD monitor](#third-person-hud-monitor) for the separate picture and HUD option. |
 | `hook.render.object_cull = 1` | Experimental: skip static shapes outside the view frustum. Off by default; interiors, labelled, spinning, pickup, force-field and translucent objects are never skipped. |
 
 `config/reshade-presets/Torch-Modern.ini` is a ready-made post-processing
@@ -549,6 +568,8 @@ can be assigned through the stock control-binding screen.
 - `src/net` — Tribes 2 protocol, datablocks, ghosts, and queries
 - `src/game` — player, weapons, missions, HUD, and demo playback
 - `src/won` — local WON-compatible services and account backends
+- `src/vision` and `assets/vision/web` — Vision dashboard and browser game streaming
+- `src/postfx` — ReShade effect runtime
 
 ## License
 

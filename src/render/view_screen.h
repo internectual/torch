@@ -3,8 +3,8 @@
 // in front of the eye, edges running back to the eye, and a reticle at the
 // exact centre of the screen, which is the point the player is aiming along.
 //
-// Client-local and drawn only when hook.render.view_screens is on. Everything is
-// in the renderer's Y-up world space. The horizontal FOV matches Torque's.
+// Client-local. The all-player guides and the single followed-player monitor
+// are independent. Geometry is in the renderer's Y-up world space.
 #include "core/math.h"
 
 #include <array>
@@ -20,12 +20,14 @@ struct Screen {
     std::array<Point3F, 4> corner{};  // top-left, top-right, bottom-right, bottom-left
 };
 
-inline Screen build(const Point3F& eye, const Point3F& aim, float horizontalFovDeg, float aspect, float distance) {
+// A monitor's world width is independent of how far it is from the eye.
+inline Screen buildMonitor(const Point3F& eye, const Point3F& aim, float aspect,
+                           float distance, float width) {
     Screen s;
     const float len = std::sqrt(aim.x * aim.x + aim.y * aim.y + aim.z * aim.z);
     if (!std::isfinite(len) || len < 1e-6f || !std::isfinite(eye.x) || !std::isfinite(eye.y) ||
-        !std::isfinite(eye.z) || !(distance > 0.0f) || !(aspect > 0.0f) ||
-        !(horizontalFovDeg > 1.0f && horizontalFovDeg < 179.0f))
+        !std::isfinite(eye.z) || !std::isfinite(distance) || !(distance > 0.0f) ||
+        !std::isfinite(aspect) || !(aspect > 0.0f) || !std::isfinite(width) || !(width > 0.0f))
         return s;
     const Point3F f{aim.x / len, aim.y / len, aim.z / len};
     // right = forward x worldUp; looking straight up or down has no horizon, so pick +X.
@@ -34,7 +36,7 @@ inline Screen build(const Point3F& eye, const Point3F& aim, float horizontalFovD
     if (rl < 1e-4f) { r = {1.0f, 0.0f, 0.0f}; rl = 1.0f; }
     r = {r.x / rl, r.y / rl, r.z / rl};
     const Point3F u{r.y * f.z - r.z * f.y, r.z * f.x - r.x * f.z, r.x * f.y - r.y * f.x};  // r x f
-    const float halfW = distance * std::tan(horizontalFovDeg * 0.5f * 3.14159265f / 180.0f);
+    const float halfW = width * 0.5f;
     const float halfH = halfW / aspect;
     s.eye = eye;
     s.center = {eye.x + f.x * distance, eye.y + f.y * distance, eye.z + f.z * distance};
@@ -45,6 +47,25 @@ inline Screen build(const Point3F& eye, const Point3F& aim, float horizontalFovD
                        s.center.z + r.z * halfW * sx[i] + u.z * halfH * sy[i]};
     s.valid = true;
     return s;
+}
+
+// A wireframe guide depicts a view frustum, so its width does scale with distance.
+inline Screen build(const Point3F& eye, const Point3F& aim, float horizontalFovDeg,
+                    float aspect, float distance) {
+    if (!(horizontalFovDeg > 1.0f && horizontalFovDeg < 179.0f)) return {};
+    const float width = 2.0f * distance * std::tan(horizontalFovDeg * 0.5f * 3.14159265f / 180.0f);
+    return buildMonitor(eye, aim, aspect, distance, width);
+}
+
+struct Layers {
+    bool monitor = false;    // real picture and HUD, followed player only
+    bool lines = false;      // outline, sight line and eye-to-corner rays
+    bool guideHud = false;   // approximate compass and crosshair for wireframes
+};
+
+inline Layers layers(bool followed, bool allGuides, bool observedMonitor, bool monitorLines) {
+    if (followed && observedMonitor) return {true, monitorLines, false};
+    return {false, allGuides, allGuides};
 }
 
 // The observer's own camera sits inside a first-person view; drawing that

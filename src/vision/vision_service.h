@@ -40,7 +40,7 @@ public:
 
     // Options as currently set.
     bool enabled() const;
-    std::string view() const;     // off | web | canvas
+    std::string view() const;     // off (game) | canvas (Vision on the local display)
     void setEnabled(bool on);
     void setView(const std::string& view);
 
@@ -61,7 +61,7 @@ public:
     const std::vector<MapObject>& mapObjects() const { return missionObjects; }
 
     // The web player: /play streams the game canvas (GL command stream) to a browser.
-    std::string playUrl() const;
+    std::string playUrl(bool control = false) const;
     std::string playMode() const;     // off | view | control
     size_t playClients() const;
     std::string playToken() const { return activeToken; }
@@ -81,12 +81,12 @@ private:
 
     void handlePlayInput(uint64_t id, const std::string& message);
     void sendPlayState(bool force);
-    std::string activeToken;
+    std::string activeToken, configuredToken, configuredRoot, activeMode;
+    uint64_t controller = 0;
     mutable std::mutex playMutex;
     std::set<uint64_t> playIds;
     std::string lastPlayState;
     std::atomic<bool> forcePlayState{false};
-    bool postfxSuppressed = false;
     std::unique_ptr<Host> host;
     std::string activeRoot;
     std::string error;

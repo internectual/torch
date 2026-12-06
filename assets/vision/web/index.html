@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Shazbot Vision</title>
+<title>Torch Vision</title>
 <link rel="stylesheet" href="./scoreboard.css">
 <style>
   :root { --bg:#02070a; --fg:#9ff; --dim:#4a7a80; --a:#19f5c6; --b:#ff3da8; --c:#ffc24a; --panel:rgba(3,14,18,.62); --line:rgba(25,245,198,.28); --bottom-h:150px; }
@@ -141,6 +141,8 @@
   #loadout .wrow.on { color:var(--c); text-shadow:0 0 8px var(--c); }
   #loadout .wrow .wa { flex:0 0 auto; }
   #loadout #ld-weapon { color:var(--c); max-width:60%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-transform:none; letter-spacing:.04em; }
+  #role-plan, #actions, #orders, #voice, #learning, #targets, #valuechart { display:none !important; }
+  #game-web-link { color:var(--a); margin:0 8px; pointer-events:auto; }
   #hints b { color:var(--a); font-weight:600; }
   /* the voice menu, where the game draws it: lower left, one line per key */
   #vmenu { display:none; position:fixed; left:232px; top:50%; transform:translateY(-50%); z-index:30; min-width:200px; max-height:92vh; overflow:auto; padding:6px 10px 8px; background:rgba(3,14,18,.92); border:1px solid var(--a); font-size:12px; line-height:17px; }
@@ -170,7 +172,7 @@
   <div class="col" id="colL">
     <div class="panel" id="serverp" style="display:none"></div>
     <div class="panel" id="think">
-      <h3 class="split">Thinking<span id="mode">—</span></h3>
+      <h3 class="split">Player<span id="mode">—</span></h3>
       <div class="row"><span class="k">pos</span><span id="pos">—</span></div>
       <div class="row"><span class="k">speed</span><span id="speed">—</span></div>
       <div class="row"><span class="k">target</span><span id="target">—</span></div>
@@ -228,7 +230,7 @@
       <div id="talkers"></div><div class="k" id="notalk" style="margin-top:6px">no one is talking</div>
     </details>
   </div>
-  <div id="srcrow"><div id="tabs"></div><div id="conn">connecting…</div></div>
+  <div id="srcrow"><div id="tabs"></div><a id="game-web-link" href="play.html" hidden>Watch game</a><div id="conn">connecting…</div></div>
   <div class="panel" id="learning">
     <div class="lhead"><h3 style="margin:0">Learning</h3><span class="k" id="lsum">no rounds yet</span><button id="learning-close">close</button></div>
     <section id="benchmark-history" aria-labelledby="bench-title">
@@ -258,11 +260,11 @@
       <div id="chatsend" style="display:none"><select id="chatchan"><option value="global">all</option><option value="team">team</option></select><input id="chattext" maxlength="200" placeholder="select a Shazbot bot to talk" disabled autocomplete="off"><button id="chatgo" disabled>say</button></div></div>
     <div class="panel" id="scorep"><h3 class="split">Score<button type="button" id="scoreboard-toggle" aria-haspopup="dialog" aria-controls="scoreboard" aria-expanded="false">F2 · Scoreboard</button></h3><div class="body" id="scorebody"><div class="line" id="score">—</div><div class="line k" id="matchline"></div><div id="players"></div></div></div>
   </div>
-  <div id="hints"><b>H</b> hide HUD · <b>L</b> learning panel · <b>F1</b> glyph legend · <b>F2</b> scoreboard · <b>C</b> command view · <b>V</b> voice menu · <b>F12</b> hold to talk</div>
+  <div id="hints"><b>H</b> hide HUD · <b>F1</b> glyph legend · <b>F2</b> scoreboard · <b>C</b> command view</div>
 </div>
 <dialog id="scoreboard" aria-labelledby="scoreboard-title">
   <header class="sb-header">
-    <div><p class="sb-kicker">SHAZBOT VISION / SCORE</p><h2 id="scoreboard-title">Match scoreboard</h2><p id="scoreboard-meta"></p></div>
+    <div><p class="sb-kicker">TORCH VISION / SCORE</p><h2 id="scoreboard-title">Match scoreboard</h2><p id="scoreboard-meta"></p></div>
     <button id="scoreboard-close" type="button" autofocus>Close · Esc</button>
   </header>
   <div id="scoreboard-roster"></div>

@@ -658,6 +658,7 @@ void Stream::removeClient(uint64_t id) {
     gRemove.push_back(id);
 }
 size_t Stream::clientCount() const { return gClientCount; }
+bool Stream::recordingFrame() const { return on; }
 Stats Stream::stats() const {
     std::lock_guard<std::mutex> lock(gStatsMutex);
     Stats s = gStats;

@@ -100,7 +100,8 @@ Canvas& Canvas::instance() {
 bool Canvas::wantsPointer(const Game& game) const {
     auto& svc = Service::instance();
     const std::string v = svc.view();
-    return svc.enabled() && svc.running() && (v == "canvas" || v == "web") && game.state() == Game::Playing;
+    (void)game;
+    return svc.enabled() && svc.running() && v == "canvas";
 }
 
 bool Canvas::project(const double w[3], float& x, float& y) const {
@@ -118,7 +119,6 @@ bool Canvas::project(const double w[3], float& x, float& y) const {
 
 void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
     auto& svc = Service::instance();
-    const std::string mode = svc.view();
     if (!wantsPointer(game)) { haveProjection = false; return; }
 
     const int dw = plat.drawableWidth(), dh = plat.drawableHeight();
@@ -128,7 +128,7 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
     screenH = (float)dh;
 
     // ---- input (pixel units) ----
-    InputState& in = plat.input();
+    InputState& in = plat.localUiInput();
     const float mx = in.mouseX * sx, my = in.mouseY * sy;
     const bool inside = in.mouseX >= 0 && in.mouseX < winW && in.mouseY >= 0 && in.mouseY < winH;
     const bool left = in.physicalMouseButtons[1] && inside;
@@ -162,44 +162,6 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
     const float lh = p.lineH();
     const float pad = std::max(6.0f, lh * 0.45f);
 
-    // ---- the web card ----
-    if (mode == "web") {
-        p.rect(0, 0, (float)dw, (float)dh, {0, 0, 0, 0.55f});
-        const float cw = std::min((float)dw - 40, lh * 30), ch = lh * 10.5f;
-        const float cx = ((float)dw - cw) * 0.5f, cy = ((float)dh - ch) * 0.5f;
-        p.rect(cx, cy, cw, ch, {0.03f, 0.06f, 0.07f, 0.96f});
-        p.frame(cx, cy, cw, ch, col(kAccent, 0.8f));
-        float y = cy + pad;
-        p.text("SHAZBOT VISION", cx + pad, y, col(kAccent), 1.1f);
-        y += lh * 1.6f;
-        p.text("Torch is serving the Vision page. Open it in a browser:", cx + pad, y, {0.8f, 0.9f, 0.9f, 1});
-        y += lh * 1.5f;
-        p.text(svc.url(), cx + pad, y, {1, 1, 1, 1});
-        y += lh * 1.7f;
-        char info[160];
-        snprintf(info, sizeof info, "%zu browser%s connected%s%s", svc.clients(), svc.clients() == 1 ? "" : "s",
-                 HookOptions::instance().getBool("vision.bind_all") ? "   (open to the network)" : "   (this machine only)",
-                 svc.hasFrame() ? "" : "   waiting for a mission");
-        p.text(info, cx + pad, y, {0.6f, 0.75f, 0.75f, 1});
-        if (!svc.hasWebRoot())
-            p.text("The page files were not found: set hook.vision.web_root", cx + pad, y + lh, {1, 0.6f, 0.3f, 1});
-        y = cy + ch - lh * 2.6f;
-        const float bw = (cw - pad * 4) / 3;
-        if (button(p, {cx + pad, y, bw, lh * 1.8f}, "Open in browser", false, released, mx, my) && svc.running()) {
-            const std::string cmd = "xdg-open '" + svc.url() + "' >/dev/null 2>&1 &";
-            if (system(cmd.c_str()) != 0) {}
-        }
-        if (button(p, {cx + pad * 2 + bw, y, bw, lh * 1.8f}, "Native canvas", false, released, mx, my))
-            svc.setView("canvas");
-        if (button(p, {cx + pad * 3 + bw * 2, y, bw, lh * 1.8f}, "Hide this card", false, released, mx, my))
-            svc.setView("off");
-        r.flushSpriteBatch();
-        r.setProjection(savedProj);
-        r.setView(savedView);
-        return;
-    }
-
-    // ---- the canvas ----
     const Frame& f = svc.frame();
     const bool live = svc.hasFrame();
     TerrainBlock* tb = game.world().terrain();
@@ -475,7 +437,7 @@ void Canvas::draw(Renderer& r, Platform& plat, Game& game) {
         if (button(p, {x, top, lh * 5.6f, bh}, "Close", false, clickEdge, mx, my)) svc.setView("off");
         const std::string head = live ? (f.map + (f.gametype.empty() ? "" : "  -  " + f.gametype) +
                                          (f.replay ? "  -  " + clockText(f.replayTime) + " / " + clockText(f.replayTotal) : ""))
-                                      : std::string("Vision  -  waiting for a mission");
+                                      : std::string("Torch Vision  -  waiting for a mission");
         p.text(head, pad, top + bh + 3, {0.7f, 0.9f, 0.88f, 0.95f});
         p.text(orbit ? "Orbit: drag to turn, wheel to zoom" : "Command Circuit: drag to pan, wheel to zoom, click a unit",
                pad, top + bh + 3 + lh, {0.5f, 0.7f, 0.68f, 0.8f}, 0.85f);

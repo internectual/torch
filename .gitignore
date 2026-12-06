@@ -1,4 +1,6 @@
 build/
+/Testing/
+__pycache__/
 *.o
 *.obj
 *.so

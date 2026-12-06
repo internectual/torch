@@ -694,6 +694,7 @@ int GuiRenderer::keyNameToScancode(const std::string& name) {
 
 // The viewport of the frame being drawn; GUI clip rects are logical units.
 static GuiViewport s_renderViewport;
+static int s_monitorHudSubject = -1;  // synchronous, scoped to renderPlayHud
 namespace {
 // Behaviour controls drawn this frame / awake (GuiControl::mAwake).
 std::set<GuiControl*> s_behaviorsRendered, s_behaviorsAwake;
@@ -892,8 +893,26 @@ static Texture* t2Bitmap(Renderer& r, const std::string& name);
 
 static bool serverBrowserResizeCursorActive(GuiControl* canvas, int mx, int my);
 
-void GuiRenderer::render() {
-    if (!canvas) return;
+void GuiRenderer::render() { renderSurface(-1); }
+
+bool GuiRenderer::renderPlayHud(int subjectGhost) {
+    return subjectGhost >= 0 && renderSurface(subjectGhost);
+}
+
+bool GuiRenderer::renderSurface(int subjectGhost) {
+    if (!canvas) return false;
+    GuiControl* monitorPlayGui = nullptr;
+    if (subjectGhost >= 0) {
+        for (auto* dlg : dialogStack) {
+            if (dlg && dlg->name == "PlayGui" && dlg->visible) {
+                monitorPlayGui = dlg;
+                break;
+            }
+        }
+        if (!monitorPlayGui) return false;
+    }
+    const int previousSubject = s_monitorHudSubject;
+    s_monitorHudSubject = subjectGhost;
     auto& r = Engine::instance().renderer();
 
 
@@ -950,23 +969,30 @@ void GuiRenderer::render() {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
 
-    s_behaviorsRendered.clear();
-    // Render dialogs in stack order (front to back) so later-pushed dialogs
-    // appear on top of earlier ones (e.g. NewWarriorDlg over GameGui).
-    for (auto* dlg : dialogStack) {
-        renderControl(dlg);
+    if (monitorPlayGui) {
+        // The parent pass already handled control lifecycles. Sampling the
+        // in-game HUD again must not put unrelated engine controls to sleep.
+        renderControl(monitorPlayGui);
         r.flushSpriteBatch();
-    }
-    // GuiControl::sleep: a woken engine control that left the screen.
-    for (auto it = s_behaviorsAwake.begin(); it != s_behaviorsAwake.end();) {
-        GuiControl* ctl = *it;
-        if (s_behaviorsRendered.count(ctl)) { ++it; continue; }
-        if (ctl->behavior->awake) ctl->behavior->onSleep(*ctl);
-        ctl->behavior->awake = false;
-        ctl->behavior->wakeFailed = false;
-        if (s_mouseCaptured == ctl) s_mouseCaptured = nullptr;
-        if (s_mouseControl == ctl) s_mouseControl = nullptr;
-        it = s_behaviorsAwake.erase(it);
+    } else {
+        s_behaviorsRendered.clear();
+        // Render dialogs in stack order (front to back) so later-pushed dialogs
+        // appear on top of earlier ones (e.g. NewWarriorDlg over GameGui).
+        for (auto* dlg : dialogStack) {
+            renderControl(dlg);
+            r.flushSpriteBatch();
+        }
+        // GuiControl::sleep: a woken engine control that left the screen.
+        for (auto it = s_behaviorsAwake.begin(); it != s_behaviorsAwake.end();) {
+            GuiControl* ctl = *it;
+            if (s_behaviorsRendered.count(ctl)) { ++it; continue; }
+            if (ctl->behavior->awake) ctl->behavior->onSleep(*ctl);
+            ctl->behavior->awake = false;
+            ctl->behavior->wakeFailed = false;
+            if (s_mouseCaptured == ctl) s_mouseCaptured = nullptr;
+            if (s_mouseControl == ctl) s_mouseControl = nullptr;
+            it = s_behaviorsAwake.erase(it);
+        }
     }
 
     // Open popup dropdowns render LAST (top-most): sibling and overlay
@@ -974,7 +1000,7 @@ void GuiRenderer::render() {
     if (!s_openPopups.empty()) {
         r.flushSpriteBatch();
         for (auto* pc : s_openPopups) {
-            if (!pc || !pc->visible) continue;
+            if (monitorPlayGui || !pc || !pc->visible) continue;
             float px = pc->posX, py = pc->posY;
             for (auto* p = pc->parent; p && p != canvas; p = p->parent) { px += p->posX; py += p->posY; }
             if (pc->className == "GuiPopUpMenuCtrl") drawPopupDropdownList(r, pc, px, py);
@@ -995,8 +1021,8 @@ void GuiRenderer::render() {
     // at the pointer less its hot spot (a 2x2 red mark when there is none).
     r.flushSpriteBatch();
     const bool softwareCursor = cursorOn_ && showCursor_ && !plat.isRelativeMouse();
-    plat.setSoftwareCursor(softwareCursor);
-    if (softwareCursor) {
+    if (!monitorPlayGui) plat.setSoftwareCursor(softwareCursor);
+    if (softwareCursor && !monitorPlayGui) {
         int mx = 0, my = 0;
         mapMouse(plat.input().mouseX, plat.input().mouseY, mx, my);
         // Over a server browser column edge (or while dragging one): retail's LeftRightCursor.
@@ -1027,6 +1053,8 @@ void GuiRenderer::render() {
     if (!scissorWasOn) glDisable(GL_SCISSOR_TEST);
     r.setProjection(savedProj);
     r.setView(savedView);
+    s_monitorHudSubject = previousSubject;
+    return true;
 }
 
 void GuiRenderer::mapMouse(int physicalX, int physicalY, int& logicalX, int& logicalY) const {
@@ -5073,14 +5101,21 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         r.drawRectFill({x, y + kTitleH, 0}, {x + bw, y + ctl->extentY, 0}, border);
         r.drawRectFill({x + ctl->extentX - bw, y + kTitleH, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, border);
         r.drawRectFill({x, y + ctl->extentY - bw, 0}, {x + ctl->extentX, y + ctl->extentY, 0}, border);
-        Texture* tab = r.loadTexture("textures/gui/window_titletab.png");
+        Texture* close = GuiShared::field(*ctl, "canClose") == "1"
+            ? r.loadTexture("textures/gui/window_close.png", /*clampToEdge=*/true) : nullptr;
+        const bool hasClose = close && close->loaded;
+        const float right = x + ctl->extentX;
+        // The close cell is the right cap, including its cyan background.
+        // Drawing the strip underneath would fill its transparent rounded corner.
+        const float titleRight = hasClose ? right - kCloseW : right;
+        Texture* tab = r.loadTexture("textures/gui/window_titletab.png", /*clampToEdge=*/true);
         if (tab && tab->loaded) {
             // The tab art is 10 wide: its first columns hold the rounded corner, the last are plain and stretch.
             const float half = tab->height * 0.5f;
             r.drawTexturedRectUV({x, y, 0}, {x + 10, y + kTitleH, 0}, tab->id, 0, 0, 1, half / tab->height);
-            r.drawTexturedRectUV({x + 10, y, 0}, {x + ctl->extentX, y + kTitleH, 0}, tab->id, 0.8f, 0, 1, half / tab->height);
+            r.drawTexturedRectUV({x + 10, y, 0}, {titleRight, y + kTitleH, 0}, tab->id, 0.8f, 0, 1, half / tab->height);
         } else {
-            r.drawRectFill({x, y, 0}, {x + ctl->extentX, y + kTitleH, 0}, border);
+            r.drawRectFill({x, y, 0}, {titleRight, y + kTitleH, 0}, border);
         }
         Font* titleFont = prof ? getProfileFont(prof) : nullptr;
         if (!titleFont) titleFont = font;
@@ -5092,16 +5127,15 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 r.drawTexturedRect({x + ctl->extentX - corner->width, y + ctl->extentY - corner->height, 0},
                                    {x + ctl->extentX, y + ctl->extentY, 0}, corner->id);
         }
-        if (GuiShared::field(*ctl, "canClose") == "1") {
-            Texture* close = r.loadTexture("textures/gui/window_close.png");
-            if (close && close->loaded) {
-                int cmx = 0, cmy = 0;
-                gr->mapMouse(Engine::instance().platform().input().mouseX, Engine::instance().platform().input().mouseY, cmx, cmy);
-                const float cx = x + ctl->extentX - kCloseW;
-                const bool over = cmx >= cx && cmx < x + ctl->extentX && cmy >= y && cmy < y + kTitleH;
-                const float cell = over ? 1.0f : 0.0f;  // normal, highlighted (a pressed cell follows)
-                r.drawTexturedRectUV({cx, y, 0}, {cx + kCloseW, y + kTitleH, 0}, close->id, cell / 3.0f, 0, (cell + 1.0f) / 3.0f, 1);
-            }
+        if (hasClose) {
+            int cmx = 0, cmy = 0;
+            gr->mapMouse(Engine::instance().platform().input().mouseX, Engine::instance().platform().input().mouseY, cmx, cmy);
+            const bool over = cmx >= titleRight && cmx < right && cmy >= y && cmy < y + kTitleH;
+            const float cell = over ? 1.0f : 0.0f;  // normal, highlighted (a pressed cell follows)
+            // Sample inside the chosen atlas cell so a neighboring state can't fill the curve.
+            const float inset = 0.5f / close->width;
+            r.drawTexturedRectUV({titleRight, y, 0}, {right, y + kTitleH, 0}, close->id,
+                                 cell / 3.0f + inset, 0, (cell + 1.0f) / 3.0f - inset, 1);
         }
     } else if (cn == "GuiScrollContentCtrl") {
         // GuiControl::onRender: only an opaque profile fills the background.
@@ -5377,7 +5411,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     }
                     return game.getLiveGhost(index);
                 };
-                int index = game.getControlGhostIndex();
+                int index = s_monitorHudSubject >= 0 ? s_monitorHudSubject : game.getControlGhostIndex();
                 const GhostEntry* ghost = ghostAt(index);
                 const bool fromCamera = !ghost || ghost->className == "Camera";
                 // An observer Camera follows the actual orbit subject.
@@ -5934,7 +5968,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                  if (game.isDemoPlaying() || game.isLiveClient()) {
                      if (const auto* parser = game.getDemoParser()) {
                          const auto* control = parser->getGhostTracker().getGhost(
-                             game.getControlGhostIndex());
+                             s_monitorHudSubject >= 0 ? s_monitorHudSubject : game.getControlGhostIndex());
                          suppressPlayerIff = control && control->className == "Camera";
                      }
                  } else if (const auto* watcher = game.activeConnection()) {
@@ -6305,7 +6339,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 if (Engine::instance().game().isDemoPlaying()) {
                     if (auto* parser = Engine::instance().game().getDemoParser()) {
                         // The control object never marks itself.
-                        const int control = Engine::instance().game().getControlGhostIndex();
+                        const int control = s_monitorHudSubject >= 0 ? s_monitorHudSubject : game.getControlGhostIndex();
                         for (int index : parser->getGhostTracker().getAllIndices()) {
                             const auto* ghost = parser->getGhostTracker().getGhost(index);
                             if (ghost && index != control && isNavMarker(ghost)&&ghostMarkerVisible(ghost))

@@ -5,6 +5,7 @@
 #include "core/engine.h"
 #include "vision/vision_service.h"
 #include "vision/vision_canvas.h"
+#include "vision/gl_stream.h"
 #include "script/mem_patch.h"
 #include "core/t2_version.h"
 #include "won/won_runtime.h"
@@ -100,7 +101,7 @@ bool Engine::toggleConsoleKeyEdge() {
         const auto& [obj, dev, key] = k;
         if (obj == "GlobalActionMap" && dev == 0 && be.cmdOn == "toggleConsole") {
             int sc = GuiRenderer::keyNameToScancode(key);
-            if (sc >= 0) toggleScs.push_back(sc);
+            if (sc >= 0 && sc < 512) toggleScs.push_back(sc);
         }
     }
     // Default: '~' (grave) when no toggleConsole bind exists yet (startup).
@@ -109,7 +110,7 @@ bool Engine::toggleConsoleKeyEdge() {
     for (int sc : toggleScs) {
         // A key consumed by a GuiInputCtrl capture (consumedSc set) must not
         // toggle, even after the capture dialog is popped (still held).
-        if (input.keysDown[sc] && !input.consumedSc[sc] && !prevToggleSc[sc])
+        if (!platform().remoteKeyDown(sc) && input.keysDown[sc] && !input.consumedSc[sc] && !prevToggleSc[sc])
             edge = true;
     }
     for (int i = 0; i < 512; ++i) prevToggleSc[i] = input.keysDown[i];
@@ -1232,6 +1233,7 @@ bool Engine::init(int argc, char* argv[]) {
         devPanel.draw(*ren, *plat, w, h, pw, ph);
     };
     plat->onFrameComposed = [this] { ren->flushQueuedScreenshots(); };
+    plat->onLocalCanvasDraw = [this] { Vision::Canvas::instance().draw(*ren, *plat, *g); };
     // Copy the saved file's full path to the clipboard.
     ren->onScreenshotSaved = [this](const std::string& path) {
         std::error_code ec;
@@ -2776,6 +2778,14 @@ void Engine::run() {
 
         // Process events
         const double telEventsStart = Timer::now();
+        static bool localVisionActive = false;
+        const bool visionCanvas = Vision::Canvas::instance().wantsPointer(*g);
+        if (visionCanvas != localVisionActive) {
+            localVisionActive = visionCanvas;
+            plat->setLocalCanvas(visionCanvas);
+            g->resetInputState();
+            if (gui) gui->handleDragRelease();
+        }
         if (!plat->processEvents()) break;
         FrameTelemetry::get().stage(FrameTelemetry::Events, (Timer::now() - telEventsStart) * 1000.0);
         if (aud) aud->updateStreams();
@@ -2797,7 +2807,7 @@ void Engine::run() {
         // Pause key toggles the developer panel
         {
             static bool prevPause = false;
-            bool pauseDown = plat->input().keysDown[SCANCODE_PAUSE];
+            bool pauseDown = plat->localUiInput().keysDown[SCANCODE_PAUSE];
             if (pauseDown && !prevPause) toggleOverlay();
             prevPause = pauseDown;
         }
@@ -2820,6 +2830,7 @@ void Engine::run() {
             devPanel.update(*plat);
         }
         Vision::Service::instance().update(*g, Timer::now());
+        plat->drainRemoteInput(!(gui && gui->isDialogActive("ConsoleDlg")));
 
         // M key toggles minimap
         {
@@ -2941,6 +2952,8 @@ void Engine::run() {
                         plat->showMouse(false);
                     }
                 } else {
+                    plat->drainRemoteInput(false);
+                    plat->input().textInput.clear();
                     gui->pushDialog("ConsoleDlg");
                     plat->startTextInput();
                     plat->setRelativeMouse(false);
@@ -3639,7 +3652,7 @@ void Engine::run() {
                     }
                 }
                 static bool wasInMenu = true;
-                if (g->state() == Game::Playing && wasInMenu && !Vision::Canvas::instance().wantsPointer(*g)) { plat->setRelativeMouse(true); plat->showMouse(false); wasInMenu = false; }
+                if (g->state() == Game::Playing && wasInMenu) { plat->setRelativeMouse(true); plat->showMouse(false); wasInMenu = false; }
                 if (g->state() != Game::Playing) wasInMenu = true;
                 if (!g->targetFinderOpen()) g->applyInput(input);
                 else g->applyInput(Game::InputMove{});
@@ -3651,7 +3664,10 @@ void Engine::run() {
                 g->update(dt);
                 double t1 = Timer::now();
                 g->render(dt);  // 3D render with own beginFrame/endFrame
-                PostFx::Runtime::instance().render(plat->drawableWidth(), plat->drawableHeight(), dt);
+                // ReShade uses GL operations the browser cannot replay. Skip
+                // only the recorded frames, without changing the user's setting.
+                PostFx::Runtime::instance().render(plat->drawableWidth(), plat->drawableHeight(), dt,
+                                                   GLS::Stream::get().recordingFrame());
                 if (FrameTelemetry::get().enabled()) {
                     auto& telemetry = FrameTelemetry::get();
                     telemetry.stage(FrameTelemetry::Update, (t1 - t0) * 1000.0);
@@ -3661,12 +3677,7 @@ void Engine::run() {
                     if (g->isDemoPlaying()) telemetry.view(g->getDemoTime(), g->telemetryViewYaw());
                 }
                 const bool cursorOn = gui && gui->isCursorOn();
-                const bool visionPointer = Vision::Canvas::instance().wantsPointer(*g);
-                if (visionPointer) {
-                    // Vision's canvas or card owns the pointer: it clicks, drags and scrolls.
-                    plat->setRelativeMouse(false);
-                    plat->showMouse(true);
-                } else if (LiveMovePolicy::shouldCaptureMouse(
+                if (LiveMovePolicy::shouldCaptureMouse(
                         g->state() == Game::Playing, g->targetFinderOpen(), cursorOn)) {
                     plat->setRelativeMouse(true);
                     plat->showMouse(false);
@@ -3800,7 +3811,6 @@ void Engine::run() {
         if (isPlaying) {
             g->menu().setActive(false);
             if (gui) gui->render();
-            Vision::Canvas::instance().draw(*ren, *plat, *g);
             ren->flushQueuedScreenshots(); plat->swapBuffers();
             continue;
         }

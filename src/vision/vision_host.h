@@ -4,6 +4,7 @@
 //   /                      the page's static files from Options::webRoot
 //   /events                server-sent events: the Vision v1 telemetry messages
 //   /sources               {"hello":[...],"messages":N}
+//   /play-status           browser player availability and token requirement
 //   /map/<name>/<what>     info.json, terrain.bin, objects.json, interiors.bin,
 //                          knowledge.json, from the map provider the engine installs
 // The hub keeps what a page that joins late needs (hellos, latest state per
@@ -23,6 +24,8 @@ public:
         uint16_t port = 28998;     // 0 picks a free port (tests)
         bool loopbackOnly = true;  // false: also reachable from other machines
         std::string webRoot;       // directory with index.html and friends
+        bool playEnabled = false;
+        bool playTokenRequired = false;
     };
     // A WebSocket endpoint (RFC 6455) on the same port, for the GL stream player: the
     // page upgrades /ws/play, receives binary frames and sends input back. Cross-site

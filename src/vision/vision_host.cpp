@@ -144,6 +144,8 @@ struct Conn {
     std::string out;
     bool sse = false;
     bool ws = false;
+    bool wsCloseNotified = false;
+    std::string wsPath;
     uint64_t wsId = 0;
     std::string wsIn;         // undecoded bytes from the client
     std::string wsMessage;    // fragmented message being assembled
@@ -164,8 +166,7 @@ struct Host::Impl {
     std::atomic<bool> stopFlag{false};
     std::atomic<bool> up{false};
 
-    std::string wsPath;
-    WebSocketHandler wsHandler;
+    std::map<std::string, WebSocketHandler> wsHandlers;
     uint64_t nextWsId = 1;
     std::vector<std::function<void()>> deferred;  // callbacks to run outside the lock
 
@@ -194,14 +195,14 @@ struct Host::Impl {
     }
 
     void respond(Conn& c, int status, const char* text, const std::string& mime,
-                 const std::string& body, bool noCache = true) {
+                 const std::string& body, bool noCache = true, bool sendBody = true) {
         std::ostringstream h;
         h << "HTTP/1.1 " << status << ' ' << text << "\r\nContent-Type: " << mime
           << "\r\nContent-Length: " << body.size()
           << "\r\nCache-Control: " << (noCache ? "no-cache" : "max-age=3600")
           << "\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
         c.out += h.str();
-        c.out += body;
+        if (sendBody) c.out += body;
         c.closeAfterWrite = true;
     }
 
@@ -279,7 +280,8 @@ struct Host::Impl {
         {
             // WebSocket upgrade of the play endpoint.
             std::string upath = target.substr(0, target.find('?'));
-            if (!wsPath.empty() && upath == wsPath && method == "GET" &&
+            const auto route = wsHandlers.find(upath);
+            if (route != wsHandlers.end() && method == "GET" &&
                 lowerCopy(headerValue(conns[idx].in, "Upgrade")) == "websocket") {
                 const std::string key = headerValue(conns[idx].in, "Sec-WebSocket-Key");
                 const std::string origin = headerValue(conns[idx].in, "Origin");
@@ -292,6 +294,7 @@ struct Host::Impl {
                     respond(*c, 403, "Forbidden", "text/plain", "cross-site WebSocket refused");
                     return;
                 }
+                const auto& wsHandler = route->second;
                 if (wsHandler.authorize && !wsHandler.authorize(query)) {
                     respond(*c, 401, "Unauthorized", "text/plain", "access token required");
                     return;
@@ -299,6 +302,7 @@ struct Host::Impl {
                 c->out += "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                           "Sec-WebSocket-Accept: " + base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) + "\r\n\r\n";
                 c->ws = true;
+                c->wsPath = upath;
                 c->wsId = nextWsId++;
                 c->in.clear();
                 const uint64_t id = c->wsId;
@@ -322,6 +326,11 @@ struct Host::Impl {
         }
         if (path == "/events") return startEvents(*c);
         if (path == "/sources") return respond(*c, 200, "OK", "application/json", sourcesJson());
+        if (path == "/play-status") {
+            const std::string body = std::string("{\"enabled\":") + (options.playEnabled ? "true" : "false")
+                + ",\"tokenRequired\":" + (options.playTokenRequired ? "true" : "false") + "}";
+            return respond(*c, 200, "OK", "application/json", body, true, method != "HEAD");
+        }
         if (path.rfind("/map/", 0) == 0) {
             // serveMap unlocks the mutex while the provider runs, so the
             // vector may be touched by publish(); address the connection by
@@ -375,8 +384,9 @@ struct Host::Impl {
             else continue;
             if (c.wsMessage.size() > kMaxWsMessage) { c.closeAfterWrite = true; return; }
             if (fin) {
-                if (wsHandler.onMessage) {
-                    auto cb = wsHandler.onMessage;
+                auto route = wsHandlers.find(c.wsPath);
+                if (route != wsHandlers.end() && route->second.onMessage) {
+                    auto cb = route->second.onMessage;
                     const uint64_t id = c.wsId;
                     std::string m = std::move(c.wsMessage);
                     const bool bin = c.wsMessageBinary;
@@ -481,8 +491,16 @@ struct Host::Impl {
             }
             for (size_t i = 0; i < conns.size();) {
                 Conn& c = conns[i];
+                if (c.closeAfterWrite && c.ws && !c.wsCloseNotified) {
+                    c.wsCloseNotified = true;
+                    auto route = wsHandlers.find(c.wsPath);
+                    if (route != wsHandlers.end() && route->second.onClose) {
+                        auto cb = route->second.onClose;
+                        const uint64_t id = c.wsId;
+                        deferred.push_back([cb, id] { cb(id); });
+                    }
+                }
                 if (c.closeAfterWrite && c.out.empty()) {
-                    if (c.ws && wsHandler.onClose) { auto cb = wsHandler.onClose; const uint64_t id = c.wsId; deferred.push_back([cb, id] { cb(id); }); }
                     close(c.fd);
                     conns.erase(conns.begin() + (long)i);
                 } else {
@@ -556,8 +574,7 @@ uint16_t Host::port() const { return impl->boundPort; }
 
 void Host::setWebSocket(const std::string& path, WebSocketHandler handler) {
     std::lock_guard<std::mutex> lock(impl->mutex);
-    impl->wsPath = path;
-    impl->wsHandler = std::move(handler);
+    impl->wsHandlers.insert_or_assign(path, std::move(handler));
 }
 
 bool Host::wsSend(uint64_t id, const std::string& payload, bool binary) {

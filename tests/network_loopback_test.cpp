@@ -271,6 +271,27 @@ public:
 
 int main() {
     setenv("ALSOFT_DRIVERS", "null", 1);
+    const char* data = std::getenv("TORCH_TEST_DATA");
+    const char* home = std::getenv("HOME");
+    const auto dataRoot = data && *data ? std::filesystem::path(data)
+        : home && *home ? std::filesystem::path(home) / ".torch" : std::filesystem::path{};
+    const auto base = dataRoot / "base";
+    const auto scriptsPath = base / "scripts.vl2";
+    const auto shapesPath = base / "shapes.vl2";
+    if (dataRoot.empty() || !std::filesystem::is_regular_file(scriptsPath) ||
+        !std::filesystem::is_regular_file(shapesPath)) {
+        std::puts("network_loopback_test: set TORCH_TEST_DATA to an extracted Tribes 2 installation with scripts.vl2 and shapes.vl2");
+        return 77;
+    }
+    auto scratchTemplate = (std::filesystem::temp_directory_path() / "torch-loopback.XXXXXX").string();
+    assert(mkdtemp(scratchTemplate.data()));
+    const struct ScratchDirectory {
+        std::filesystem::path path;
+        ~ScratchDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } scratch{scratchTemplate};
     {
         MatrixF dts;
         dts.identity();
@@ -448,9 +469,9 @@ int main() {
         assert(listener.curVoiceChannels == 0 && !listener.listeningTo[1]);
     }
     auto* testFileSystem = new FileSystem;
-    assert(testFileSystem->init({"/home/methodown/t2-linux"}));
+    assert(testFileSystem->init({dataRoot.string()}));
     Vl2Archive scriptsArchive;
-    assert(scriptsArchive.open("/home/methodown/t2-linux/base/scripts.vl2"));
+    assert(scriptsArchive.open(scriptsPath.c_str()));
     std::vector<uint8_t> gameGuiData;
     assert(scriptsArchive.readFile("gui/GameGui.gui", gameGuiData) && !gameGuiData.empty());
     Engine::instance().filesys = testFileSystem;
@@ -1728,8 +1749,8 @@ int main() {
         const std::string greyscaleSource="torch_terraformer_greyscale_source.png";
         const std::string greyscaleOutput="torch_terraformer_greyscale_output.png";
         const std::array<uint8_t,4> greyscalePixels={0,64,128,255};
-        Engine::instance().fs().addPath("/tmp/opencode");
-        assert(stbi_write_png(("/tmp/opencode/"+greyscaleSource).c_str(),2,2,1,
+        Engine::instance().fs().addPath(scratchTemplate.c_str());
+        assert(stbi_write_png((scratch.path / greyscaleSource).string().c_str(),2,2,1,
                               greyscalePixels.data(),2));
         assert(call("terraformer::loadgreyscale",{VMValue("TerrainBuild"),VMValue("grey"),
                                                     VMValue(greyscaleSource)}).toInt()==1);
@@ -1741,7 +1762,7 @@ int main() {
         assert(greyOutput[0]==0&&greyOutput[8]==64&&greyOutput[8*greyWidth]==128&&
                greyOutput[8*greyWidth+8]==255);
         stbi_image_free(greyOutput);
-        std::remove(("/tmp/opencode/"+greyscaleSource).c_str());
+        std::filesystem::remove(scratch.path / greyscaleSource);
         std::remove(greyscaleOutput.c_str());
         assert(call("terraformer::blend",{VMValue("TerrainBuild"),VMValue("base"),
              VMValue("scaled"),VMValue("combined"),VMValue(0.5),VMValue("add")}).toInt()==1);
@@ -2109,7 +2130,7 @@ int main() {
         GuiRenderer* previousGui=Engine::instance().gui;
         Engine::instance().gui=&gui;
         auto* dtsArchive=new Vl2Archive;
-        assert(dtsArchive->open("/home/methodown/t2-linux/base/shapes.vl2"));
+        assert(dtsArchive->open(shapesPath.c_str()));
         Engine::instance().fs().addArchive(dtsArchive);
         auto invoke=[utilityScript](const std::string& object,const std::string& method,
                                     const std::vector<VMValue>& args=std::vector<VMValue>{}) {
@@ -2321,16 +2342,16 @@ int main() {
         auto* debugFileView=gui.soToGui("DebugFileViewParityProbe",nullptr);
         assert(debugFileView);
         const std::string debugSourcePath="torch_debugfile_open_probe.cs";
-        { std::ofstream source("/tmp/opencode/"+debugSourcePath,std::ios::binary);
+        { std::ofstream source(scratch.path / debugSourcePath,std::ios::binary);
           source<<"line one\r\nline two\n"; }
-        Engine::instance().fs().addPath("/tmp/opencode");
+        Engine::instance().fs().addPath(scratchTemplate.c_str());
         assert(invoke("DebugFileViewParityProbe","open",{VMValue(debugSourcePath)}).toInt()==1);
         assert(debugFileView->fields["debugFileName"]==debugSourcePath&&debugFileView->listRows.size()==2&&
                debugFileView->listRowIds==std::vector<int>({1,2})&&debugFileView->listRows[0]=="line one"&&
                debugFileView->listRows[1]=="line two");
         assert(invoke("DebugFileViewParityProbe","open",{VMValue("torch_missing_debugfile_probe.cs")}).toInt()==0);
         assert(debugFileView->listRows.size()==2);
-        std::remove(("/tmp/opencode/"+debugSourcePath).c_str());
+        std::filesystem::remove(scratch.path / debugSourcePath);
         debugFileView->fields["debugFileName"]="manual.cs";
         debugFileView->listRows={"alpha","Beta gamma","needle needle","last"};
         debugFileView->listRowIds={1,2,3,4};
@@ -2393,7 +2414,7 @@ int main() {
         invoke("AviParityProbe","stop");
         assert(aviControl->fields["aviPlaying"]=="0"&&aviControl->fields["done"]=="1");
 #ifdef TORCH_HAVE_FFMPEG
-        const auto aviDirectory=std::filesystem::temp_directory_path()/"torch_gui_avi_parity";
+        const auto aviDirectory=scratch.path / "avi";
         std::filesystem::create_directories(aviDirectory);
         writeTinyAvi(aviDirectory/"tiny.avi");
         FileSystem& aviFiles=Engine::instance().fs();
@@ -4208,8 +4229,7 @@ int main() {
     {
         const std::string oldOutputDir=Console::instance().getStringVariable("outputDir","");
         const std::string oldModPath=Console::instance().getStringVariable("modPath","base");
-        const auto outputDir=std::filesystem::temp_directory_path()/"torch-ban-export-test";
-        std::filesystem::remove_all(outputDir);
+        const auto outputDir=scratch.path / "ban-export";
         std::filesystem::create_directories(outputDir);
         Console::instance().setVariable("outputDir",outputDir.string().c_str());
         Console::instance().setVariable("modPath","base");
@@ -5688,9 +5708,9 @@ int main() {
             // capacitor recharges per tick up to maxCapacitorEnergy. The
             // stock shapes give the activate/elevate/turn sequences.
             FileSystem shapesFs;
-            assert(shapesFs.init({"/home/methodown/t2-linux/base"}));
-    auto* shapes = new Vl2Archive;
-            assert(shapes->open("/home/methodown/t2-linux/base/shapes.vl2"));
+            assert(shapesFs.init({base.string()}));
+            auto* shapes = new Vl2Archive;
+            assert(shapes->open(shapesPath.c_str()));
             shapesFs.addArchive(shapes);
             Engine::instance().filesys = &shapesFs;
             const auto* mpbWheels=wheeledVehicleWheelData("vehicle_land_mpbase.dts",1.6f);
@@ -6132,9 +6152,9 @@ int main() {
         assert(!crcServer->isGhosting());
         assert(crcServer->orderedEventCount() == ghostResetQueueBefore + 1);
         FileSystem playerFileSystem;
-        assert(playerFileSystem.init({"/home/methodown/t2-linux"}));
+        assert(playerFileSystem.init({dataRoot.string()}));
         auto* playerShapes = new Vl2Archive;
-        assert(playerShapes->open("/home/methodown/t2-linux/base/shapes.vl2"));
+        assert(playerShapes->open(shapesPath.c_str()));
         playerFileSystem.addArchive(playerShapes);
         Engine::instance().filesys = &playerFileSystem;
         const auto& armSequences = hot->actionNames();
@@ -7737,9 +7757,9 @@ int main() {
     }
     {
         FileSystem actionFs;
-        assert(actionFs.init({"/home/methodown/t2-linux/base"}));
+        assert(actionFs.init({base.string()}));
         auto* actionArchive=new Vl2Archive;
-        assert(actionArchive->open("/home/methodown/t2-linux/base/shapes.vl2"));
+        assert(actionArchive->open(shapesPath.c_str()));
         actionFs.addArchive(actionArchive);
         FileSystem* previousFiles=Engine::instance().filesys;
         Game* previousGame=Engine::instance().g;

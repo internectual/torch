@@ -280,6 +280,7 @@ const handlers = {
     // ---- frame ----
     Canvas(w, h) { if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) { canvas.width = w; canvas.height = h; } },
     Present(fboId, w, h) {
+        if (gl.isContextLost() || suppress || w < 1 || h < 1 || (fboId && !obj(fbo, fboId))) return;
         if (fboId) {
             const f = obj(fbo, fboId);
             if (f) {
@@ -340,17 +341,61 @@ async function inflate(u8) {
 
 // ---- connection ----------------------------------------------------------------------------
 const query = new URLSearchParams(location.search);
+const tokenForm = $('token-form'), tokenInput = $('access-token');
+let accessToken = query.get('token') || '';
 let ws = null, mode = 'view', control = false, relative = false, backoff = 500, lastStatsAt = performance.now(), lastFrames = 0, lastBytes = 0, fps = 0, kbps = 0;
 let chain = Promise.resolve();
 
 function setMessage(text) { msg.textContent = text || ''; msg.classList.toggle('on', !!text); }
 
+async function readPlayStatus() {
+    try {
+        const response = await fetch('play-status', { cache: 'no-store' });
+        return response.ok ? await response.json() : null;
+    } catch {
+        return null;
+    }
+}
+
+function askForToken(message = '') {
+    setMessage('');
+    $('token-status').textContent = message;
+    tokenForm.hidden = false;
+    tokenInput.focus();
+}
+
+tokenForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    accessToken = tokenInput.value;
+    tokenInput.value = '';
+    tokenForm.hidden = true;
+    connect();
+});
+
 function connect() {
-    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/play' + (query.get('token') ? '?token=' + encodeURIComponent(query.get('token')) : '');
+    const route = query.get("control") === "1" ? "/ws/control" : "/ws/play";
+    const encodedToken = encodeURIComponent(accessToken).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + route + (encodedToken ? '?token=' + encodedToken : '');
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => { backoff = 500; setMessage('waiting for the first frame…'); };
-    ws.onclose = () => { setMessage('disconnected: retrying…'); setTimeout(connect, backoff); backoff = Math.min(backoff * 2, 8000); };
+    ws.onopen = () => { backoff = 500; setMessage('waiting for the first game frame…'); };
+    const socket = ws;
+    let ready = false, opened = false;
+    socket.addEventListener('open', () => { opened = true; });
+    socket.onclose = async () => {
+        control = false;
+        held.clear();
+        pendingMove = null;
+        if (document.pointerLockElement === canvas) document.exitPointerLock();
+        if (gl.isContextLost()) return;
+        if (!opened && (await readPlayStatus())?.tokenRequired) {
+            askForToken('Connection refused. Check the token and try again.');
+            return;
+        }
+        setMessage(opened ? 'Disconnected. Reconnecting…' : 'Could not open the game stream. Check Torch and its access token.');
+        setTimeout(connect, backoff);
+        backoff = Math.min(backoff * 2, 8000);
+    };
     ws.onerror = () => {};
     ws.onmessage = (e) => {
         if (typeof e.data === 'string') return onText(JSON.parse(e.data));
@@ -360,9 +405,11 @@ function connect() {
             const t0 = performance.now();
             const body = u8[0] === 1 ? await inflate(u8.subarray(1)) : u8.subarray(1);
             const t1 = performance.now();
-            replay(body);
+            if (ws !== socket || socket.readyState !== 1 || gl.isContextLost()) return;
+            const before = stats.frames;
+            const processed = replay(body);
             if (body.byteLength > 1 << 20) console.log('packet ' + (u8.byteLength >> 10) + ' KB -> ' + (body.byteLength >> 10) + ' KB: inflate ' + (t1 - t0).toFixed(0) + ' ms, replay ' + (performance.now() - t1).toFixed(0) + ' ms');
-            setMessage('');
+            if (processed && !ready && stats.frames > before) { ready = true; setMessage(''); }
         }).catch((err) => console.error('torch player:', err));
     };
 }
@@ -374,7 +421,7 @@ function onText(m) {
     } else if (m.t === 'state') {
         control = !!m.control;
         relative = !!m.relative;
-        if (!relative && document.pointerLockElement === canvas) document.exitPointerLock();
+        if ((!control || !relative) && document.pointerLockElement === canvas) document.exitPointerLock();
         hint.style.display = control && relative && document.pointerLockElement !== canvas ? 'block' : 'none';
         hint.textContent = 'click to capture the mouse';
     }
@@ -393,7 +440,7 @@ for (let i = 1; i <= 12; i++) SC['F' + i] = 57 + i;
 for (let i = 1; i <= 9; i++) SC['Numpad' + i] = 88 + i;
 SC.Numpad0 = 98;
 // Pause opens torch's developer panel and Print Screen takes a native screenshot: neither is for the web player.
-const NOT_FORWARDED = new Set(['Pause', 'PrintScreen']);
+const NOT_FORWARDED = new Set(['Pause', 'PrintScreen', 'Backquote']);
 
 const held = new Set();
 const send = (o) => { if (control && ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
@@ -423,13 +470,13 @@ canvas.addEventListener('mousedown', (e) => {
     if (!control) return;
     if (relative && document.pointerLockElement !== canvas) { canvas.requestPointerLock(); }
     e.preventDefault();
+    if (!relative) queuePointer(e);
     flushMove();
     send({ t: 'mb', b: e.button + 1, down: 1 });
 });
 window.addEventListener('mouseup', (e) => { if (control) { flushMove(); send({ t: 'mb', b: e.button + 1, down: 0 }); } });
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
-canvas.addEventListener('mousemove', (e) => {
-    if (!control) return;
+function queuePointer(e) {
     if (document.pointerLockElement === canvas) {
         pendingMove = pendingMove && pendingMove.dx !== undefined ? { dx: pendingMove.dx + e.movementX, dy: pendingMove.dy + e.movementY } : { dx: e.movementX, dy: e.movementY };
     } else {
@@ -440,14 +487,36 @@ canvas.addEventListener('mousemove', (e) => {
         if (w / h > aspect) { w = h * aspect; ox = (r.width - w) / 2; } else { h = w / aspect; oy = (r.height - h) / 2; }
         pendingMove = { fx: (e.clientX - r.left - ox) / w, fy: (e.clientY - r.top - oy) / h, dx: 0, dy: 0 };
     }
-});
+}
+canvas.addEventListener('mousemove', (e) => { if (control) queuePointer(e); });
 canvas.addEventListener('wheel', (e) => {
     if (!control) return;
     e.preventDefault();
     send({ t: 'wheel', dy: -Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 100)) });
 }, { passive: false });
-document.addEventListener('pointerlockchange', () => { hint.style.display = control && relative && document.pointerLockElement !== canvas ? 'block' : 'none'; });
-window.addEventListener('blur', () => { for (const sc of held) send({ t: 'key', sc, down: 0 }); held.clear(); });
+let canvasHadPointerLock = false;
+document.addEventListener('pointerlockchange', () => {
+    const locked = document.pointerLockElement === canvas;
+    if (canvasHadPointerLock && !locked) releaseControls();
+    canvasHadPointerLock = locked;
+    hint.style.display = control && relative && !locked ? 'block' : 'none';
+});
+function releaseControls() {
+    send({ t: 'release' });
+    held.clear();
+    pendingMove = null;
+}
+window.addEventListener('blur', releaseControls);
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseControls(); });
+canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault();
+    releaseControls();
+    control = false;
+    ws?.close();
+    setMessage('WebGL paused. Waiting for graphics recovery…');
+});
+// A reconnect gets a full snapshot; reload also replaces handles from the lost context.
+canvas.addEventListener('webglcontextrestored', () => location.reload());
 
 // ---- readout -------------------------------------------------------------------------------------
 setInterval(() => {
@@ -461,4 +530,5 @@ setInterval(() => {
 
 // Test hooks (the e2e script reads these).
 window.__torchPlayer = { texInfo, tex, smp, prg, buf, vao, fbo, stats, canvas, gl, state: () => ({ control, relative, mode }) };
-connect();
+if (!accessToken && (await readPlayStatus())?.tokenRequired) askForToken();
+else connect();

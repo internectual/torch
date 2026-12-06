@@ -41,7 +41,20 @@ initScoreboard(store, (player) => {
   selectTarget(`viewer/${viewerKey(player)}`);
   return true;
 });
-connect(setConn);
+let playStatusRequest = 0;
+connect(async (live) => {
+  setConn(live);
+  const request = ++playStatusRequest;
+  const link = $('game-web-link');
+  if (!live) { link.hidden = true; return; }
+  try {
+    const response = await fetch('play-status', { cache: 'no-store' });
+    const status = response.ok ? await response.json() : null;
+    if (request === playStatusRequest) link.hidden = status?.enabled !== true;
+  } catch {
+    if (request === playStatusRequest) link.hidden = true;
+  }
+});
 
 let lastGaze = 0;
 let shownMap = null, matrixAuto = false;

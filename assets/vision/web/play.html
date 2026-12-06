@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <title>Torch - web player</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
@@ -13,6 +14,10 @@
   #msg { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; pointer-events: none;
          color: #9fd; font-size: 15px; text-shadow: 0 0 6px #000; }
   #msg.on { display: flex; }
+  #token-form { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+                padding: 16px; background: #080f12; border: 1px solid #397469; border-radius: 4px; }
+  #token-form label { display: block; margin-bottom: 8px; }
+  #token-status { margin-bottom: 8px; }
   #hint { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 4px 10px; background: rgba(2, 8, 10, .72);
           border: 1px solid rgba(25, 245, 198, .35); border-radius: 4px; display: none; pointer-events: none; }
 </style>
@@ -21,6 +26,12 @@
 <canvas id="c" tabindex="0"></canvas>
 <div id="hud">connecting…</div>
 <div id="msg"></div>
+<form id="token-form" hidden>
+  <label for="access-token">Game stream access token</label>
+  <div id="token-status" role="status"></div>
+  <input id="access-token" type="password" autocomplete="off" required>
+  <button type="submit">Connect</button>
+</form>
 <div id="hint"></div>
 <script type="module" src="play.js"></script>
 </body>

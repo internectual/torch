@@ -13,6 +13,7 @@
 #include "won/won_irc.h"
 #include "won/won_runtime.h"
 #include "vision/vision_service.h"
+#include "vision/gl_stream.h"
 #include <GL/glew.h>
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <string_view>
 #include <functional>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -80,20 +82,36 @@ std::string DevPanel::fit(Font* f, const std::string& s, float maxW, float scale
     return t + "...";
 }
 
+void DevPanel::applyClip(const Rect& a) {
+    glEnable(GL_SCISSOR_TEST);
+    const int left = (int)std::floor(a.x * pxScale), right = (int)std::ceil(a.right() * pxScale);
+    const int top = (int)std::floor(a.y * pxScale), bottom = (int)std::ceil(a.bottom() * pxScale);
+    glScissor(left, winPxH - bottom, std::max(right - left, 0), std::max(bottom - top, 0));
+}
+
 void DevPanel::clipBegin(const Rect& a) {
     r->flushSpriteBatch();
-    glEnable(GL_SCISSOR_TEST);
-    const int x = (int)std::floor(a.x * pxScale), w = (int)std::ceil(a.w * pxScale);
-    const int h = (int)std::ceil(a.h * pxScale);
-    const int y = winPxH - (int)std::floor(a.y * pxScale) - h;
-    glScissor(x, y, std::max(w, 0), std::max(h, 0));
-    ++clipDepth;
+    Rect clipped = a;
+    if (!clipStack.empty()) {
+        const auto& parent = clipStack.back();
+        clipped.x = std::max(a.x, parent.x);
+        clipped.y = std::max(a.y, parent.y);
+        clipped.w = std::max(0.0f, std::min(a.right(), parent.right()) - clipped.x);
+        clipped.h = std::max(0.0f, std::min(a.bottom(), parent.bottom()) - clipped.y);
+    }
+    clipStack.push_back(clipped);
+    applyClip(clipped);
 }
 
 void DevPanel::clipEnd() {
     r->flushSpriteBatch();
-    glDisable(GL_SCISSOR_TEST);
-    clipDepth = std::max(0, clipDepth - 1);
+    if (!clipStack.empty()) clipStack.pop_back();
+    if (clipStack.empty()) glDisable(GL_SCISSOR_TEST);
+    else applyClip(clipStack.back());
+}
+
+bool DevPanel::pointerIn(const Rect& a) const {
+    return a.contains(in.mx, in.my) && (clipStack.empty() || clipStack.back().contains(in.mx, in.my));
 }
 
 bool DevPanel::keyPressed(int scancode) const {
@@ -104,7 +122,7 @@ bool DevPanel::keyPressed(int scancode) const {
 
 bool DevPanel::button(const Rect& a, const char* label, bool enabled) {
     const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
-    const bool inside = a.contains(in.mx, in.my);
+    const bool inside = pointerIn(a);
     if (enabled && inside && in.pressed) activeId = id;
     const bool held = activeId == id && in.down && inside;
     bool clicked = false;
@@ -123,7 +141,7 @@ bool DevPanel::button(const Rect& a, const char* label, bool enabled) {
 
 bool DevPanel::checkbox(const Rect& a, const char* label, bool& value) {
     const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
-    const bool inside = a.contains(in.mx, in.my);
+    const bool inside = pointerIn(a);
     if (inside && in.pressed) activeId = id;
     bool toggled = false;
     if (activeId == id && in.released) {
@@ -147,7 +165,7 @@ bool DevPanel::checkbox(const Rect& a, const char* label, bool& value) {
 
 bool DevPanel::slider(const Rect& a, const char* idText, float& value, float minimum, float maximum, float step) {
     const uint32_t id = idOf(idText);
-    const bool inside = a.contains(in.mx, in.my);
+    const bool inside = pointerIn(a);
     if (inside && in.pressed) activeId = id;
     bool changed = false;
     if (activeId == id) {
@@ -175,7 +193,7 @@ bool DevPanel::slider(const Rect& a, const char* idText, float& value, float min
 
 bool DevPanel::radio(const Rect& a, const char* label, int& value, int me) {
     const uint32_t id = idOf(label) ^ (uint32_t)(a.x * 7.0f + a.y * 13.0f);
-    const bool inside = a.contains(in.mx, in.my);
+    const bool inside = pointerIn(a);
     if (inside && in.pressed) activeId = id;
     bool picked = false;
     if (activeId == id && in.released) {
@@ -203,10 +221,14 @@ int DevPanel::tabBar(const Rect& a, const std::vector<std::string>& names, int a
     fill({a.x, a.bottom() - 1, a.w, 1}, kBorder.r, kBorder.g, kBorder.b);
     float x = a.x + 4;
     int result = active;
+    float naturalWidth = 0.0f;
+    for (const auto& name : names) naturalWidth += textWidth(uiBold, name) + 24;
+    const float available = std::max(0.0f, a.w - 4 - 2 * (float)names.size());
+    const float scale = naturalWidth > 0.0f ? std::min(1.0f, available / naturalWidth) : 1.0f;
     for (size_t i = 0; i < names.size(); ++i) {
-        const float tw = textWidth(uiBold, names[i]) + 24;
+        const float tw = (textWidth(uiBold, names[i]) + 24) * scale;
         const Rect t{x, a.y + 3, tw, a.h - 3};
-        const bool inside = t.contains(in.mx, in.my);
+        const bool inside = pointerIn(t);
         const bool on = (int)i == active;
         const Col bg = on ? kPane : inside ? kHover : kBg;
         fill(t, bg.r, bg.g, bg.b);
@@ -215,7 +237,9 @@ int DevPanel::tabBar(const Rect& a, const std::vector<std::string>& names, int a
             fill({t.x, t.bottom() - 1, t.w, 1}, kPane.r, kPane.g, kPane.b);
         }
         const Col tc = on ? kText : kDim;
-        text(uiBold, names[i], t.x + 12, t.y + (t.h - uiBold->charHeight) * 0.5f + 1, tc.r, tc.g, tc.b);
+        const std::string label = fit(uiBold, names[i], std::max(0.0f, tw - 6));
+        text(uiBold, label, t.x + (tw - textWidth(uiBold, label)) * 0.5f,
+             t.y + (t.h - uiBold->charHeight) * 0.5f + 1, tc.r, tc.g, tc.b);
         if (inside && in.pressed) result = (int)i;
         x += tw + 2;
     }
@@ -229,9 +253,9 @@ void DevPanel::group(const Rect& a, const char* title) {
     text(uiBold, title, a.x + 13, a.y - uiBold->charHeight * 0.5f, kAccent.r, kAccent.g, kAccent.b);
 }
 
-bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, const char* hint) {
+bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, const char* hint, bool masked) {
     const uint32_t id = idOf(idText);
-    const bool inside = a.contains(in.mx, in.my);
+    const bool inside = pointerIn(a);
     bool entered = false;
     const float tx = a.x + 6, ty = a.y + (a.h - ui->charHeight) * 0.5f;
     if (in.pressed && inside) {
@@ -240,7 +264,7 @@ bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, 
         // Put the caret at the click.
         caret = (int)value.size();
         for (size_t i = 0; i <= value.size(); ++i) {
-            if (tx + textWidth(ui, value.substr(0, i)) >= in.mx) { caret = (int)i; break; }
+            if (tx + textWidth(ui, masked ? std::string(i, '*') : value.substr(0, i)) >= in.mx) { caret = (int)i; break; }
         }
         caretTime = in.time;
     }
@@ -276,14 +300,15 @@ bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, 
     clipBegin({a.x + 1, a.y + 1, a.w - 2, a.h - 2});
     if (value.empty() && !focused) text(ui, hint, tx, ty, kDim.r, kDim.g, kDim.b, 0.8f);
     // Keep the caret in view for long values.
+    const auto display = masked ? std::string(value.size(), '*') : value;
     float scrollX = 0;
     if (focused) {
-        const float cw = textWidth(ui, value.substr(0, caret));
+        const float cw = textWidth(ui, display.substr(0, caret));
         scrollX = std::max(0.0f, cw - (a.w - 16));
     }
-    text(ui, value, tx - scrollX, ty, kText.r, kText.g, kText.b);
+    text(ui, display, tx - scrollX, ty, kText.r, kText.g, kText.b);
     if (focused && std::fmod(in.time - caretTime, 1.0) < 0.6) {
-        const float cx = tx - scrollX + textWidth(ui, value.substr(0, caret));
+        const float cx = tx - scrollX + textWidth(ui, display.substr(0, caret));
         fill({std::floor(cx), a.y + 4, 1, a.h - 8}, kText.r, kText.g, kText.b);
     }
     clipEnd();
@@ -293,13 +318,16 @@ bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, 
 void DevPanel::scrollBar(const Rect& track, float total, float visible, float& offset, const char* idText) {
     const float maxOff = std::max(0.0f, total - visible);
     offset = std::clamp(offset, 0.0f, maxOff);
-    if (maxOff <= 0) return;
     const uint32_t id = idOf(idText);
+    if (maxOff <= 0 || track.h <= 0) {
+        if (dragBar == id) dragBar = 0;
+        return;
+    }
     const Rect tr{track.right() - 10, track.y, 10, track.h};
-    const float thumbH = std::max(28.0f, track.h * visible / total);
+    const float thumbH = std::min(track.h, std::max(28.0f, track.h * visible / total));
     const float travel = std::max(1.0f, track.h - thumbH);
     float thumbY = track.y + travel * offset / maxOff;
-    if (in.pressed && tr.contains(in.mx, in.my)) {
+    if (in.pressed && pointerIn(tr)) {
         if (in.my >= thumbY && in.my < thumbY + thumbH) {
             dragBar = id;
             dragOffset = in.my - thumbY;
@@ -552,14 +580,17 @@ void DevPanel::drawSessionTab(const Rect& area) {
 void DevPanel::drawVisionTab(const Rect& area) {
     auto& svc = Vision::Service::instance();
     auto& options = HookOptions::instance();
-    const float gx = area.x + pad, gw = area.w - pad * 2;
-    float y = area.y + pad * 2;
+    const float total = pad * 17 + rowH * (21 + !svc.lastError().empty() + svc.hasFrame()) + 12;
+    if (in.wheel && pointerIn(area)) visionScroll -= in.wheel * rowH * 3;
+    scrollBar(area, total, area.h, visionScroll, "vision-scroll");
+    const float gx = area.x + pad, gw = area.w - pad * 2 - (total > area.h ? 12 : 0);
+    float y = area.y + pad * 2 - visionScroll;
     const float fieldH = rowH + 2;
 
     // Serving
     {
         const float h = pad * 2 + rowH * 5 + 4;
-        group({gx, y, gw, h}, "Shazbot Vision");
+        group({gx, y, gw, h}, "Torch Vision");
         const float rx = gx + pad, rw = gw - pad * 2;
         float ry = y + pad + 2;
         bool on = options.getBool("vision.enable");
@@ -578,8 +609,8 @@ void DevPanel::drawVisionTab(const Rect& area) {
         ry += fieldH + 2;
         const std::string url = svc.url();
         const float bw = 120;
-        if (button({rx, ry, bw, rowH + 2}, "Open in browser", svc.running()))
-            if (system(("xdg-open '" + url + "' >/dev/null 2>&1 &").c_str()) != 0) {}
+        if (button({rx, ry, bw, rowH + 2}, "Open Vision", svc.running()))
+            SDL_OpenURL(url.c_str());
         if (button({rx + bw + 6, ry, bw, rowH + 2}, "Copy address", svc.running()) && hooks.copyText) hooks.copyText(url);
         y += h + pad;
     }
@@ -591,14 +622,51 @@ void DevPanel::drawVisionTab(const Rect& area) {
         const float rx = gx + pad, rw = gw - pad * 2;
         float ry = y + pad + 2;
         const std::string current = svc.view();
-        int mode = current == "web" ? 1 : current == "canvas" ? 2 : 0;
+        int mode = current == "canvas" ? 1 : 0;
         const int before = mode;
-        radio({rx, ry, rw, rowH}, "Off: play as usual", mode, 0);
+        radio({rx, ry, rw, rowH}, "Game canvas", mode, 0);
         ry += rowH;
-        radio({rx, ry, rw, rowH}, "Web: the canvas shows the page's address and an Open button", mode, 1);
+        radio({rx, ry, rw, rowH}, "Vision here; game canvas in browser", mode, 1);
+        if (mode != before) applyHookOption("vision.view", mode ? "canvas" : "off");
+        y += h + pad;
+    }
+
+    // Browser permissions are independent of which surface is in the window.
+    {
+        const float h = pad * 2 + rowH * 5 + 4;
+        group({gx, y, gw, h}, "Game in browser");
+        const float rx = gx + pad, rw = gw - pad * 2;
+        float ry = y + pad + 2;
+        const std::string value = svc.playMode();
+        int mode = value == "off" ? 0 : value == "control" ? 2 : 1;
+        const int before = mode;
+        radio({rx, ry, rw, rowH}, "Off", mode, 0); ry += rowH;
+        radio({rx, ry, rw, rowH}, "Watch only", mode, 1); ry += rowH;
+        radio({rx, ry, rw, rowH}, "Allow browser play", mode, 2); ry += rowH;
+        if (mode != before) applyHookOption("vision.play", mode == 0 ? "off" : mode == 2 ? "control" : "view");
+        const float bw = std::min(118.0f, (rw - 6) * 0.5f);
+        if (button({rx, ry, bw, rowH + 2}, "Watch game", svc.running() && mode != 0))
+            SDL_OpenURL(svc.playUrl().c_str());
+        if (button({rx + bw + 6, ry, bw, rowH + 2}, "Play game", svc.running() && mode == 2))
+            SDL_OpenURL(svc.playUrl(true).c_str());
+        y += h + pad;
+    }
+
+    {
+        const float h = pad * 2 + rowH * 2 + 4;
+        group({gx, y, gw, h}, "Browser settings");
+        const float rx = gx + pad, rw = gw - pad * 2;
+        float ry = y + pad;
+        const float label = 90;
+        text(ui, "Assets", rx, ry + 4, kDim.r, kDim.g, kDim.b);
+        if (focusId != idOf("vision-root")) visionRoot = options.get("vision.web_root");
+        if (textField({rx + label, ry, rw - label, rowH}, "vision-root", visionRoot, "Bundled (Enter to set)"))
+            applyHookOption("vision.web_root", visionRoot);
         ry += rowH;
-        radio({rx, ry, rw, rowH}, "Canvas: draw Vision here (top-down map, orbit, scoreboard)", mode, 2);
-        if (mode != before) applyHookOption("vision.view", mode == 1 ? "web" : mode == 2 ? "canvas" : "off");
+        text(ui, "Game token", rx, ry + 4, kDim.r, kDim.g, kDim.b);
+        if (focusId != idOf("vision-token")) visionToken = options.get("vision.token");
+        if (textField({rx + label, ry, rw - label, rowH}, "vision-token", visionToken, "Optional (Enter to set)", true))
+            applyHookOption("vision.token", visionToken);
         y += h + pad;
     }
 
@@ -628,7 +696,20 @@ void DevPanel::drawVisionTab(const Rect& area) {
 void DevPanel::applyHookOption(const std::string& key, const std::string& value) {
     auto& options = HookOptions::instance();
     if (!options.set(key, value)) return;
-    if (key == "postfx.enabled") PostFx::Runtime::instance().setEnabled(options.getBool(key));
+    if (key == "postfx.enabled")
+        PostFx::Runtime::instance().setEnabled(options.getBool(key));
+    if (key == "postfx.shader_path" || key == "postfx.texture_path" || key == "postfx.preset_path") {
+        const std::string base = std::string(Console::instance().getStringVariable("outputDir", "")) + "/reshade-shaders";
+        const auto pick = [&](const char* name, const std::string& fallback) {
+            const auto value = options.get(name);
+            return value.empty() ? fallback : value;
+        };
+        auto& fx = PostFx::Runtime::instance();
+        fx.setPaths(pick("postfx.shader_path", base + "/Shaders"),
+                    pick("postfx.texture_path", base + "/Textures"),
+                    pick("postfx.preset_path", base + "/Presets"));
+        if (fx.hasPreset()) fx.reload();
+    }
     if (key == "postfx.preset" && !options.get(key).empty()) PostFx::Runtime::instance().loadPreset(options.get(key));
     if (hooks.saveConfig) hooks.saveConfig("hook." + key, options.get(key));
 }
@@ -640,13 +721,32 @@ void DevPanel::drawEffectsTab(const Rect& area) {
     float y = area.y + pad * 2 - effectsScroll;
     const float top = y;
 
+    auto& options = HookOptions::instance();
+    {
+        const float h = pad * 2 + rowH * 4;
+        group({gx, y, gw, h}, "ReShade files and folders");
+        constexpr const char* labels[] = {"Preset file", "Shaders", "Textures", "Presets"};
+        constexpr const char* keys[] = {"postfx.preset", "postfx.shader_path", "postfx.texture_path", "postfx.preset_path"};
+        float ry = y + pad;
+        for (int i = 0; i < 4; ++i, ry += rowH) {
+            const float rx = gx + pad, nameWidth = 88;
+            text(ui, labels[i], rx, ry + 4, kDim.r, kDim.g, kDim.b);
+            if (focusId != idOf(keys[i])) effectPaths[i] = options.get(keys[i]);
+            if (textField({rx + nameWidth, ry, gw - 2 * pad - nameWidth, rowH},
+                          keys[i], effectPaths[i], i == 0 ? "None (Enter to set)" : "Default (Enter to set)")) {
+                if (i == 0 && effectPaths[i].empty()) fx.unload();
+                applyHookOption(keys[i], effectPaths[i]);
+            }
+        }
+        y += h + pad;
+    }
     if (!fx.available()) {
-        group({gx, y, gw, pad * 2 + rowH * 2}, "Post-processing effects");
-        text(ui, "Unavailable: ReShade effects need an OpenGL 4.3 context.", gx + pad, y + pad + 2, kDim.r, kDim.g, kDim.b);
-        text(ui, "Torch asks for 4.5, then 4.3, before falling back to 3.3.", gx + pad, y + pad + rowH + 2, kDim.r, kDim.g, kDim.b);
+        const float h = pad * 2 + rowH * 2;
+        group({gx, y, gw, h}, "Post-processing effects");
+        text(ui, "Unavailable: ReShade effects need OpenGL 4.3.", gx + pad, y + pad + 2, kDim.r, kDim.g, kDim.b);
+        scrollBar(area, y - top + h + pad * 3, area.h, effectsScroll, "fx-scroll");
         return;
     }
-    auto& options = HookOptions::instance();
     const auto presets = fx.listPresets();
     const auto techniques = fx.techniques();
     const auto uniforms = fx.uniforms();
@@ -655,7 +755,7 @@ void DevPanel::drawEffectsTab(const Rect& area) {
 
     // Preset controls.
     {
-        const float h = pad * 2 + rowH * 5 + 4;
+        const float h = pad * 2 + rowH * 6 + 4;
         group({gx, y, gw, h}, "Preset");
         float ry = y + pad;
         const float rx = gx + pad, rw = gw - pad * 2;
@@ -680,6 +780,9 @@ void DevPanel::drawEffectsTab(const Rect& area) {
         }
         ry += rowH;
         keyValueRow({rx, ry, rw, rowH}, "Loaded", currentName, false, 90);
+        ry += rowH;
+        if (GLS::Stream::get().recordingFrame())
+            text(ui, "Effects paused while game is streamed.", rx, ry + 4, kDim.r, kDim.g, kDim.b);
         ry += rowH;
         const float bw = 110;
         if (button({rx, ry, bw, rowH}, "Reload effects", fx.hasPreset())) fx.reload();
@@ -807,8 +910,27 @@ void DevPanel::drawEffectsTab(const Rect& area) {
 }
 
 void DevPanel::drawSettingsTab(const Rect& area) {
-    float y = area.y + pad * 2;
-    const float groupW = area.w - pad * 2;
+    static const auto groups = [] {
+        using Rows = std::vector<const HookOptionInfo*>;
+        std::vector<std::pair<std::string_view, Rows>> result;
+        for (const auto& info : HookOptions::table()) {
+            const std::string_view key(info.key);
+            if (key.starts_with("vision.") || key.starts_with("postfx.") ||
+                key.starts_with("render.view_screen")) continue;
+            if (result.empty() || result.back().first != info.group)
+                result.emplace_back(info.group, Rows{});
+            result.back().second.push_back(&info);
+        }
+        return result;
+    }();
+    const auto sectionAdvance = [this](size_t rows) { return pad * 4 + rowH * (float)rows; };
+    float total = pad * 3 + sectionAdvance(3) * 2 + sectionAdvance(5) + rowH;
+    for (const auto& [groupName, rows] : groups) total += sectionAdvance(rows.size());
+    if (in.wheel && pointerIn(area)) settingsScroll -= in.wheel * rowH * 3;
+    // Resolve the wheel and thumb position before drawing or hit-testing rows.
+    scrollBar(area, total, area.h, settingsScroll, "settings-scroll");
+    float y = area.y + pad * 2 - settingsScroll;
+    const float groupW = area.w - pad * 2 - (total > area.h ? 12 : 0);
     // Display
     group({area.x + pad, y, groupW, pad * 2 + rowH * 3}, "Display");
     float ry = y + pad;
@@ -822,21 +944,48 @@ void DevPanel::drawSettingsTab(const Rect& area) {
     bool timing = FrameTelemetry::get().enabled();
     if (checkbox({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Frame timing log", timing))
         Console::instance().execute(timing ? "frametiming(\"on\");" : "frametiming(\"off\");");
-    y += pad * 2 + rowH * 3 + pad * 2;
+    y += sectionAdvance(3);
+    // All-player wireframes and the observed player's monitor are independent.
+    {
+        auto& options = HookOptions::instance();
+        group({area.x + pad, y, groupW, pad * 2 + rowH * 5}, "Third-person HUD monitor");
+        const float x = area.x + pad * 2, w = groupW - pad * 2;
+        float oy = y + pad;
+        for (const auto& [key, label] : {
+                std::pair{"render.view_screens", "Wireframes for visible players"},
+                std::pair{"render.view_screen_picture", "Full HUD for the observed player"},
+                std::pair{"render.view_screen_lines", "Draw the monitor frame and aim lines"}}) {
+            bool on = options.getBool(key);
+            if (checkbox({x, oy, w, rowH}, label, on)) applyHookOption(key, on ? "1" : "0");
+            oy += rowH;
+        }
+        for (const auto& [key, label] : {
+                std::pair{"render.view_screen_width", "Monitor width"},
+                std::pair{"render.view_screen_distance", "From player's camera"}}) {
+            if (const auto* info = HookOptions::find(key)) {
+                float value = options.getFloat(key);
+                const float labelW = w * 0.47f, valueW = 53;
+                text(ui, fit(ui, label, labelW - 7), x, oy + 4, kText.r, kText.g, kText.b);
+                if (slider({x + labelW, oy, w - labelW - valueW, rowH}, key,
+                           value, info->minimum, info->maximum, 0.25f))
+                    applyHookOption(key, std::to_string(value));
+                char units[24];
+                snprintf(units, sizeof(units), "%.3g m", value);
+                text(ui, units, x + w - valueW + 5, oy + 4, kDim.r, kDim.g, kDim.b);
+            }
+            oy += rowH;
+        }
+        y += sectionAdvance(5);
+    }
     // Hook options (same keys as t2launch's Hook tab), grouped as there.
     {
         auto& options = HookOptions::instance();
-        std::string lastGroup;
-        size_t start = 0;
-        const auto& table = HookOptions::table();
-        while (start < table.size()) {
-            size_t end = start;
-            while (end < table.size() && std::string(table[end].group) == table[start].group) ++end;
-            const float h = pad * 2 + rowH * (float)(end - start);
-            group({area.x + pad, y, groupW, h}, table[start].group);
+        for (const auto& [groupName, rows] : groups) {
+            const float h = pad * 2 + rowH * (float)rows.size();
+            group({area.x + pad, y, groupW, h}, groupName.data());
             float oy = y + pad;
-            for (size_t i = start; i < end; ++i, oy += rowH) {
-                const HookOptionInfo& info = table[i];
+            for (const HookOptionInfo* option : rows) {
+                const HookOptionInfo& info = *option;
                 const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
                 if (info.type == HookOptionInfo::Bool) {
                     bool on = options.getBool(info.key);
@@ -859,9 +1008,9 @@ void DevPanel::drawSettingsTab(const Rect& area) {
                     const std::string v = options.get(info.key);
                     keyValueRow(row, info.label, v.empty() ? "(none)" : v, false, std::min(220.0f, row.w * 0.45f));
                 }
+                oy += rowH;
             }
-            y += h + pad * 2;
-            start = end;
+            y += sectionAdvance(rows.size());
         }
     }
     // Panel text size
@@ -872,7 +1021,7 @@ void DevPanel::drawSettingsTab(const Rect& area) {
     radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Small", uiSizeMode, 1);
     ry += rowH;
     radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Large", uiSizeMode, 2);
-    y += pad * 2 + rowH * 3 + pad * 2;
+    y += sectionAdvance(3);
     // Hint
     text(ui, "Pause closes the panel. Hold Alt in game to use the pointer here.", area.x + pad + 2, y,
          kDim.r, kDim.g, kDim.b, 0.9f);
@@ -1222,7 +1371,7 @@ void DevPanel::drawWonTab(const Rect& area) {
         u.dsoMarker = hex32(T2Version::dsoMarker());
         u.init = true;
     }
-    if (in.wheel && area.contains(in.mx, in.my)) u.scroll -= in.wheel * rowH * 3;
+    if (in.wheel && pointerIn(area)) u.scroll = std::max(0.0f, u.scroll - in.wheel * rowH * 3);
 
     const float fieldH = rowH + 2, fieldStep = fieldH + 4, radioStep = rowH + 8;
     const float gx = area.x + pad, gw = area.w - pad * 2 - 12;
@@ -1497,7 +1646,7 @@ void DevPanel::toggle(Platform& plat) {
 }
 
 void DevPanel::update(Platform& plat) {
-    InputState& is = plat.input();
+    InputState& is = plat.localUiInput();
     Input n;
     n.time = Timer::now();
     // Poll the AI helper's reply file.
@@ -1556,6 +1705,7 @@ void DevPanel::update(Platform& plat) {
         is.keyPressQueue.clear();
         std::fill(std::begin(is.keysDown), std::end(is.keysDown), false);
     }
+    if (!n.down) dragBar = 0;
     in = std::move(n);
 }
 
@@ -1565,6 +1715,7 @@ void DevPanel::draw(Renderer& rend, Platform& plat, int32_t winW, int32_t winH, 
     winPxH = pxH;
     pxScale = winW > 0 ? (float)pxW / (float)winW : 1.0f;
     pressClaimed = false;
+    clipStack.clear();
 
     // Fonts
     int sz = pxH < 900 ? 12 : pxH < 1200 ? 13 : pxH < 1500 ? 14 : 16;

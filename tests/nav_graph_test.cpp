@@ -23,6 +23,7 @@
 #include <cmath>
 #include <limits>
 #include <cstdio>
+#include <cstdlib>
 
 using namespace NavMath;
 
@@ -36,17 +37,24 @@ int main() {
     assert(los.value(2, 0) == LOSTable::MinorLOS);
     assert(los.value(1, 2) == LOSTable::Hidden);
 
+    const char* data = std::getenv("TORCH_TEST_DATA");
+    const char* home = std::getenv("HOME");
+    const auto dataRoot = data && *data ? std::filesystem::path(data)
+        : home && *home ? std::filesystem::path(home) / ".torch" : std::filesystem::path{};
+    const auto base = dataRoot / "base";
+    if (dataRoot.empty() || !std::filesystem::is_directory(base)) {
+        std::puts("nav_graph_test: set TORCH_TEST_DATA to an extracted Tribes 2 installation");
+        return 77;
+    }
+
     ScriptEngine engine;
     assert(engine.init());
     auto* fs = new FileSystem;
-    if (!fs->init({"/home/methodown/t2-linux/base"})) {
-        std::printf("nav_graph_test: no Tribes 2 install, skipped\n");
-        return 0;
-    }
+    assert(fs->init({base.string()}));
     // The stock install's base archives (terrains/*.nav, *.spn, *.ter).
     std::vector<std::string> archives;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator("/home/methodown/t2-linux/base", error))
+    for (const auto& entry : std::filesystem::directory_iterator(base, error))
         if (entry.path().extension() == ".vl2") archives.push_back(entry.path().string());
     std::sort(archives.begin(), archives.end());
     for (const auto& path : archives) {
@@ -56,9 +64,10 @@ int main() {
     }
     Engine::instance().filesys = fs;
     Engine::instance().scr = &engine;
-    if (Nav::readFile("terrains/BeggarsRun.nav").empty()) {
-        std::printf("nav_graph_test: terrains/BeggarsRun.nav missing, skipped\n");
-        return 0;
+    if (!fs->fileExists("terrains/BeggarsRun.nav") || !fs->fileExists("terrains/BeggarsRun.ter") ||
+        !fs->fileExists("interiors/pbunk2.dif")) {
+        std::puts("nav_graph_test: BeggarsRun or the stock interior fixture is missing");
+        return 77;
     }
     {
         const auto retail=Nav::readFile("terrains/BeggarsRun.ter");

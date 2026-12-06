@@ -1068,12 +1068,11 @@ public:
     // Each demo ghost's shape frame (model x upOrientation) as last drawn:
     // Player::getRenderEyeTransform's rotation when mounted.
     std::unordered_map<int, MatrixF> demoShapeFrames;
-    // hook.render.view_screens: the followed player's HUD, drawn to a texture each frame
-    // and shown on that player's screen in the world on the next frame.
+    // The stock PlayGui/NavHud drawn to a texture from the monitor's eye.
     unsigned viewScreenFbo = 0, viewScreenTexture = 0;
     int viewScreenWidth = 0, viewScreenHeight = 0;
-    bool viewScreenHudReady = false;
-    void captureViewScreenHud();
+    int viewScreenHudGhost = -1;
+    void captureViewScreenHud(int ghostIndex);
     int viewScreenFollowedGhost() const;
     // The world from the followed player's eye, rendered by a second Game::render.
     unsigned viewScreenPictureFbo = 0, viewScreenPicture = 0, viewScreenPictureDepth = 0;

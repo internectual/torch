@@ -9,7 +9,6 @@
 #include "game/mission_discovery.h"
 #include "game/mission_parser.h"
 #include "game/observer_parity.h"
-#include "postfx/postfx_runtime.h"
 #include "vision/gl_stream.h"
 #include "vision/vision_json.h"
 
@@ -130,6 +129,17 @@ Service& Service::instance() {
     return s;
 }
 
+static std::string encodePlayToken(const std::string& input) {
+    const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : input) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+    }
+    return out;
+}
+
 Service::Service() = default;
 Service::~Service() { stopHost(); }
 
@@ -137,7 +147,7 @@ bool Service::enabled() const { return HookOptions::instance().getBool("vision.e
 
 std::string Service::view() const {
     std::string v = lower(HookOptions::instance().get("vision.view"));
-    return v == "web" || v == "canvas" ? v : "off";
+    return v == "canvas" ? v : "off";
 }
 
 void Service::setEnabled(bool on) { HookOptions::instance().set("vision.enable", on ? "1" : "0"); }
@@ -147,10 +157,11 @@ std::string Service::playMode() const {
     const std::string v = lower(HookOptions::instance().get("vision.play"));
     return v == "off" || v == "control" ? v : "view";
 }
-std::string Service::playUrl() const {
+std::string Service::playUrl(bool control) const {
     if (!running()) return "";
     std::string u = "http://127.0.0.1:" + std::to_string(host->port()) + "/play.html";
-    if (!activeToken.empty()) u += "?token=" + activeToken;
+    if (control) u += "?control=1";
+    if (!activeToken.empty()) u += (control ? "&token=" : "?token=") + encodePlayToken(activeToken);
     return u;
 }
 size_t Service::playClients() const {
@@ -158,18 +169,24 @@ size_t Service::playClients() const {
     return playIds.size();
 }
 
-void Service::handlePlayInput(uint64_t, const std::string& m) {
-    if (playMode() != "control" || !Engine::instance().hasPlatform()) return;
+void Service::handlePlayInput(uint64_t id, const std::string& m) {
+    std::lock_guard<std::mutex> lock(playMutex);
+    if (controller != id || !Engine::instance().hasPlatform()) return;
     std::string t;
     if (!jsonField(m, "t", t)) return;
     Platform::RemoteInput in;
     if (t == "key") {
         in.kind = Platform::RemoteInput::Key;
-        in.code = (int)jsonNum(m, "sc");
+        const double code = jsonNum(m, "sc");
+        // Native-only shortcuts: SDL PrintScreen (70) and Pause (72).
+        if (!(code >= 1 && code < 512) || code != std::floor(code) || code == SCANCODE_GRAVE || code == 70 || code == SCANCODE_PAUSE) return;
+        in.code = (int)code;
         in.down = jsonNum(m, "down") != 0;
     } else if (t == "mb") {
         in.kind = Platform::RemoteInput::Button;
-        in.code = (int)jsonNum(m, "b");
+        const double button = jsonNum(m, "b");
+        if (!(button >= 1 && button < 8) || button != std::floor(button)) return;
+        in.code = (int)button;
         in.down = jsonNum(m, "down") != 0;
     } else if (t == "mm") {
         in.kind = Platform::RemoteInput::Motion;
@@ -180,6 +197,9 @@ void Service::handlePlayInput(uint64_t, const std::string& m) {
     } else if (t == "wheel") {
         in.kind = Platform::RemoteInput::Wheel;
         in.dy = std::clamp(jsonNum(m, "dy"), -100.0, 100.0);
+    } else if (t == "release") {
+        Engine::instance().platform().releaseRemoteInput();
+        return;
     } else if (t == "text") {
         in.kind = Platform::RemoteInput::Text;
         std::string s;
@@ -198,18 +218,14 @@ void Service::sendPlayState(bool force) {
     if (!host || !Engine::instance().hasPlatform()) return;
     auto& plat = Engine::instance().platform();
     char buf[200];
-    snprintf(buf, sizeof buf, "{\"t\":\"state\",\"relative\":%d,\"cursor\":%d,\"w\":%d,\"h\":%d,\"control\":%d}",
-             plat.relativeMouseWanted() ? 1 : 0, plat.mouseVisibleWanted() ? 1 : 0, plat.width(), plat.height(),
-             playMode() == "control" ? 1 : 0);
+    snprintf(buf, sizeof buf, "{\"t\":\"state\",\"relative\":%d,\"cursor\":%d,\"w\":%d,\"h\":%d,",
+             plat.relativeMouseWanted() ? 1 : 0, plat.mouseVisibleWanted() ? 1 : 0, plat.width(), plat.height());
     const std::string state = buf;
     if (!force && state == lastPlayState) return;
     lastPlayState = state;
-    std::vector<uint64_t> ids;
-    {
-        std::lock_guard<std::mutex> lock(playMutex);
-        ids.assign(playIds.begin(), playIds.end());
-    }
-    for (uint64_t id : ids) host->wsSend(id, state, false);
+    std::lock_guard<std::mutex> lock(playMutex);
+    for (uint64_t id : playIds)
+        host->wsSend(id, state + "\"control\":" + (id == controller ? "1}" : "0}"), false);
 }
 
 std::string Service::url() const {
@@ -240,7 +256,8 @@ std::string Service::locateWebRoot(const std::string& configured) {
 void Service::startHost() {
     if (host && host->running()) return;
     auto& options = HookOptions::instance();
-    activeRoot = locateWebRoot(options.get("vision.web_root"));
+    configuredRoot = options.get("vision.web_root");
+    activeRoot = locateWebRoot(configuredRoot);
     host = std::make_unique<Host>();
     Host::Options o;
     o.port = (uint16_t)options.getFloat("vision.port");
@@ -260,18 +277,22 @@ void Service::startHost() {
         else return false;
         return true;
     });
-    // The web player's endpoint. With the page reachable from other machines it needs the token.
-    activeToken = options.get("vision.token");
+    // A configured token works on loopback too; binding to the network always requires one.
+    activeMode = playMode();
+    configuredToken = options.get("vision.token");
+    activeToken = configuredToken;
     if (activeBindAll && activeToken.empty()) {
         static const char* hex = "0123456789abcdef";
         std::random_device rd;
         for (int i = 0; i < 24; ++i) activeToken += hex[rd() & 15];
     }
-    {
+    o.playEnabled = activeMode != "off";
+    o.playTokenRequired = o.playEnabled && !activeToken.empty();
+    for (bool wantsControl : {false, true}) {
         Host::WebSocketHandler h;
         h.authorize = [this](const std::string& query) {
-            if (!activeBindAll) return true;
-            const std::string want = "token=" + activeToken;
+            if (activeToken.empty()) return true;
+            const std::string want = "token=" + encodePlayToken(activeToken);
             size_t at = 0;
             while (at <= query.size()) {
                 size_t end = query.find('&', at);
@@ -286,26 +307,32 @@ void Service::startHost() {
             }
             return false;
         };
-        h.onOpen = [this](uint64_t id) {
-            const std::string mode = playMode();
+        h.onOpen = [this, mode = activeMode, wantsControl](uint64_t id) {
             host->wsSend(id, std::string("{\"t\":\"hello\",\"mode\":\"") + mode + "\"}", false);
             if (mode == "off") return;
             {
                 std::lock_guard<std::mutex> lock(playMutex);
                 playIds.insert(id);
+                if (wantsControl && mode == "control" && !controller) controller = id;
             }
             forcePlayState = true;
             GLS::Stream::get().addClient(id);
         };
-        h.onMessage = [this](uint64_t id, const std::string& m, bool) { handlePlayInput(id, m); };
+        h.onMessage = [this](uint64_t id, const std::string& m, bool binary) { if (!binary) handlePlayInput(id, m); };
         h.onClose = [this](uint64_t id) {
             {
                 std::lock_guard<std::mutex> lock(playMutex);
                 playIds.erase(id);
+                if (controller == id) {
+                    controller = 0;
+                    if (Engine::instance().hasPlatform()) Engine::instance().platform().releaseRemoteInput();
+                }
             }
             GLS::Stream::get().removeClient(id);
         };
-        host->setWebSocket("/ws/play", std::move(h));
+        host->setWebSocket(wantsControl ? "/ws/control" : "/ws/play", std::move(h));
+    }
+    {
         GLS::Sink sink;
         sink.send = [this](uint64_t id, const std::string& msg) { return host && host->wsSend(id, msg, true); };
         sink.backlog = [this](uint64_t id) { return host ? host->wsBacklog(id) : (size_t)0; };
@@ -337,6 +364,8 @@ void Service::stopHost() {
         std::lock_guard<std::mutex> lock(playMutex);
         for (uint64_t id : playIds) GLS::Stream::get().removeClient(id);
         playIds.clear();
+        if (controller && Engine::instance().hasPlatform()) Engine::instance().platform().releaseRemoteInput();
+        controller = 0;
     }
     if (host) {
         GLS::Stream::get().setSink(GLS::Sink{});
@@ -707,9 +736,10 @@ void Service::publishFrame(double now, bool forceHello) {
 void Service::update(Game& game, double now) {
     const bool want = enabled();
     auto& opts = HookOptions::instance();
-    const bool optionsChanged = (uint16_t)opts.getFloat("vision.port") != activePort ||
-                                opts.getBool("vision.bind_all") != activeBindAll;
-    if (want && !host && (!failed || optionsChanged)) startHost();
+    bool optionsChanged = (uint16_t)opts.getFloat("vision.port") != activePort ||
+                                opts.getBool("vision.bind_all") != activeBindAll || playMode() != activeMode ||
+                                opts.get("vision.token") != configuredToken || opts.get("vision.web_root") != configuredRoot;
+    if (want && !host && (!failed || optionsChanged)) { startHost(); optionsChanged = false; }
     if (!want && host) stopHost();
     if (!want) {
         failed = false;  // a later enable tries again
@@ -719,26 +749,13 @@ void Service::update(Game& game, double now) {
         // A failed start retries when the options change (the dev panel's toggle clears failed).
         return;
     }
-    // Port or exposure changed while running: restart on the new settings.
-    {
-        auto& o = HookOptions::instance();
-        if ((uint16_t)o.getFloat("vision.port") != activePort || o.getBool("vision.bind_all") != activeBindAll) {
-            stopHost();
-            startHost();
-            if (!host) return;
-        }
+    // A mode/token change must also revoke existing browser controls.
+    if (optionsChanged) {
+        stopHost();
+        startHost();
+        if (!host) return;
     }
-    {
-        // While a page watches the canvas, ReShade effects (compute shaders, uniform buffers)
-        // are off: the stream mirrors the plain pipeline, so the picture matches what it shows.
-        const bool streaming = GLS::Stream::get().clientCount() > 0;
-        if (streaming && !postfxSuppressed) { PostFx::Runtime::instance().setEnabled(false); postfxSuppressed = true; }
-        else if (!streaming && postfxSuppressed) {
-            PostFx::Runtime::instance().setEnabled(HookOptions::instance().getBool("postfx.enabled"));
-            postfxSuppressed = false;
-        }
-        if (streaming) sendPlayState(forcePlayState.exchange(false));
-    }
+    if (GLS::Stream::get().clientCount() > 0) sendPlayState(forcePlayState.exchange(false));
     if (now - lastTick < 0.1) return;
     lastTick = now;
     static bool tapped = false;
