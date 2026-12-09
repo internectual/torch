@@ -23,6 +23,7 @@ uniform mat4 uProjection;
 uniform mat4 uView;
 uniform mat4 uModel;
 uniform vec3 uCamPos = vec3(0);
+uniform vec4 uModernCanopy; // world XZ displacement, base Y, inverse height
 
 // Tribes 2 shape lighting (SceneObject::installLights), gamma space and
 // per vertex like the engine's fixed-function GL lights.
@@ -73,6 +74,13 @@ vec3 shapeLighting(vec3 n, vec3 position) {
 
 void main() {
     vec4 worldPos = uModel * vec4(aPos, 1.0);
+    if (uModernCanopy.w > 0.0) {
+        float height = (worldPos.y - uModernCanopy.z) * uModernCanopy.w;
+        float sway = smoothstep(0.21, 0.96, height);
+        // Fade the bend before the tree becomes a small, shimmering cutout.
+        float nearCanopy = 1.0 - smoothstep(70.0, 155.0, length(worldPos.xyz - uCamPos));
+        worldPos.xz += uModernCanopy.xy * sway * sway * nearCanopy;
+    }
     gl_Position = uProjection * uView * worldPos;
     vNormal = mat3(uModel) * aNormal;
     vUV = aUV;
@@ -83,6 +91,69 @@ void main() {
     vShapeLight = shapeLighting(n, worldPos.xyz);
 }
 )";
+
+// Shared by terrain, water and the default world shader to keep the
+// lighting policy the same without mixing up their stock fog equations.
+static const char* weatherGLSL = R"(
+uniform sampler2DShadow uShadowMap;
+uniform mat4 uShadowMatrix;
+uniform bool uShadowedFog;
+uniform float uWeatherWet;
+uniform vec3 uWeatherFlash;
+uniform vec3 uWeatherFlashOrigin;
+uniform float uWeatherFlashRadius;
+
+float fogSunAt(vec3 point) {
+    vec4 h = uShadowMatrix * vec4(point, 1.0);
+    vec3 q = h.xyz / max(h.w, 0.001);
+    if (any(lessThan(q, vec3(0.0))) || any(greaterThan(q, vec3(1.0)))) return 1.0;
+    return texture(uShadowMap, vec3(q.xy, q.z - 0.0009));
+}
+
+vec3 weatherFlashAt(vec3 point) {
+    if (max(uWeatherFlash.r, max(uWeatherFlash.g, uWeatherFlash.b)) <= 0.0) return vec3(0.0);
+    vec3 d = (point - uWeatherFlashOrigin) / max(uWeatherFlashRadius, 1.0);
+    float reach = max(1.0 - dot(d, d), 0.0);
+    return uWeatherFlash * (reach * reach);
+}
+
+vec3 weatherFogColor(vec3 source, vec3 camera, vec3 point, float opacity, float volume) {
+    if (opacity <= 0.0) return source;
+    vec3 outColor = source;
+    if (uShadowedFog) {
+        // Four samples along the air path. The mission's original extinction
+        // and fog cut-offs are deliberately left intact.
+        vec3 ray = point - camera;
+        float visibility = 0.25 * (fogSunAt(camera + 0.125 * ray) +
+                                  fogSunAt(camera + 0.375 * ray) +
+                                  fogSunAt(camera + 0.625 * ray) +
+                                  fogSunAt(camera + 0.875 * ray));
+        float inVolume = clamp(volume / max(0.001, opacity), 0.0, 1.0);
+        outColor *= 1.0 - (1.0 - visibility) * mix(0.29, 0.52, inVolume);
+    }
+    return outColor + 0.75 * weatherFlashAt(mix(camera, point, 0.55));
+}
+
+vec3 rainSurface(vec3 lit, vec3 n, vec3 point, vec3 camera, vec3 sun, float sunVisibility) {
+    float grazingWet = uWeatherWet * smoothstep(0.15, 0.87, n.y);
+    if (grazingWet <= 0.0) return lit;
+    vec3 viewDir = normalize(camera - point + vec3(0.0, 0.001, 0.0));
+    vec3 H = sun + viewDir;
+    H /= max(length(H), 0.001);
+    float glint = pow(max(dot(n, H), 0.0), 19.0) *
+                  max(dot(n, sun), 0.0) * sunVisibility;
+    float fresnel = pow(1.0 - clamp(dot(n, viewDir), 0.0, 1.0), 4.0);
+    return lit * (1.0 - 0.26 * grazingWet) +
+           vec3(0.82, 0.90, 1.0) * grazingWet * (0.18 * glint + 0.023 * fresnel);
+}
+)";
+
+static std::string withWeather(const char* source) {
+    std::string text(source);
+    constexpr const char* tag = "// TORCH_WEATHER_SHARED";
+    text.replace(text.find(tag), std::char_traits<char>::length(tag), weatherGLSL);
+    return text;
+}
 
 static const char* defaultFrag = R"(
 #version 330 core
@@ -100,6 +171,9 @@ uniform bool uUseTexture;
 uniform bool uUseLightmap = false;
 uniform bool uInterior = false;
 uniform bool uInteriorOutsideVisible = false;
+uniform bool uModernInterior = false;
+uniform bool uInteriorFixture = false;
+uniform vec4 uInteriorGroundBounce = vec4(0.0); // RGB, sampled ground height
 uniform bool uUseEnvMap = false;
 uniform bool uSelfIlluminated = false;
 uniform vec3 uLightDir = vec3(0.5, 0.8, 0.6);
@@ -148,14 +222,15 @@ uniform vec4 uFogVolume1 = vec4(0.0);
 uniform vec4 uFogVolume2 = vec4(0.0);
 uniform float uScreenDoor = 0.0;
 
-uniform sampler2DShadow uShadowMap;
-uniform mat4 uShadowMatrix;
+// TORCH_WEATHER_SHARED
 uniform float uShadowStrength = 0.5;
 
 uniform float uMetallic = 0.0;
 uniform float uRoughness = 0.5;
 uniform bool uAlphaTest = false;
 uniform float uAlphaTestThreshold = 0.0001;
+uniform vec4 uModernCanopy;
+uniform int uShapeLightMode = 0;
 uniform float uReflectionAmount = 0.0;
 uniform bool uDebugInterior = false;
 uniform bool uDebugLightmap = false;
@@ -219,7 +294,7 @@ vec3 applyAuthoredFog(vec3 color, float distance) {
     // Additive and subtractive materials fade by 1 - fog instead of mixing
     // toward the fog colour (tsMesh.cc disables their fog stage).
     if (uFogAdditive) return color * (1.0 - factor);
-    return mix(color, uFogColor, factor);
+    return mix(color, weatherFogColor(uFogColor, uCamPos, vWorldPos, factor, volume), factor);
 }
 
 float shadowPCF(vec4 shadowCoord) {
@@ -300,9 +375,37 @@ void main() {
         vec3 sceneLighting = clamp(uSunColor * NdotL * shadowFactor + uAmbient, 0.0, 1.0);
 
         vec3 lighting = uInteriorOutsideVisible ? sceneLighting : vec3(0.0);
-        if (uUseLightmap)
-            lighting = clamp(lighting + texture(uLightmap, vUV2).rgb, 0.0, 1.0);
+        vec3 baked = vec3(0.0);
+        if (uUseLightmap) {
+            baked = texture(uLightmap, vUV2).rgb;
+            lighting = clamp(lighting + baked, 0.0, 1.0);
+        }
+        if (uModernInterior && uInteriorOutsideVisible) {
+            // Nearby ground is a much weaker source than direct sun. Leave
+            // sealed rooms unchanged and fade the bounce on upper walls.
+            float aboveGround = vWorldPos.y - uInteriorGroundBounce.w;
+            float reach = smoothstep(-5.0, 0.0, aboveGround) *
+                          (1.0 - smoothstep(5.0, 36.0, aboveGround));
+            float towardGround = clamp(0.5 - 0.5 * N.y, 0.0, 1.0);
+            lighting += uInteriorGroundBounce.rgb * reach * towardGround;
+        }
         vec3 lit = clamp(lighting * col.rgb, 0.0, 1.0);
+        if (uInteriorOutsideVisible) {
+            lit = rainSurface(lit, N, vWorldPos, uCamPos, L, shadowFactor);
+            lit += weatherFlashAt(vWorldPos) * col.rgb;
+        }
+        if (uModernInterior && uInteriorFixture && uUseTexture && uUseLightmap) {
+            // Identify the lens pixels, not their housing. Only the actual
+            // bound map can light them, so alarm/animated color carries over
+            // and an unlit patch cannot become a permanent emissive surface.
+            float peak = max(col.r, max(col.g, col.b));
+            float runnerUp = min(peak, max(min(col.r, col.g), max(min(col.r, col.b), min(col.g, col.b))));
+            float lens = max(smoothstep(0.63, 0.93, runnerUp),
+                             0.8 * smoothstep(0.42, 0.85, peak - 0.60 * min(col.r, min(col.g, col.b))));
+            float drive = max(baked.r, max(baked.g, baked.b));
+            vec3 hue = mix(vec3(1.0), baked / max(drive, 0.001), 0.74);
+            lit = clamp(lit + col.rgb * hue * (0.37 * lens * smoothstep(0.04, 0.62, drive)), 0.0, 1.0);
+        }
 
         if (uFogEnabled) {
             float dist = length(vWorldPos - uCamPos);
@@ -315,6 +418,13 @@ void main() {
         // the texture, clamped. Shapes are never shadow-mapped.
         vec3 N = normalize(vNormal);
         vec3 lit = clamp(vShapeLight * col.rgb, 0.0, 1.0);
+        if (uModernCanopy.w > 0.0 && uAlphaTest && uUseTexture && uShapeLightMode != 1) {
+            // Leaf cards get a little transmitted sun from behind or at a
+            // grazing angle. The original texture and alpha remain intact.
+            float forwardLight = clamp(dot(N, normalize(uLightDir)), 0.0, 1.0);
+            float leafFill = mix(0.23, 0.035, forwardLight);
+            lit = min(lit + uSunColor * col.rgb * leafFill, vec3(1.0));
+        }
         if (uUseEnvMap) {
             vec3 V = normalize(uCamPos - vWorldPos);
             vec3 R = reflect(-V, N);
@@ -437,6 +547,15 @@ uniform bool uUseVertexColor = false;
 uniform vec3 uLightDir = vec3(0.5, 0.8, 0.6);
 uniform vec3 uSunColor = vec3(1.0);
 uniform vec3 uAmbient = vec3(0.3);
+// TORCH_WEATHER_SHARED
+uniform bool uModernLighting = false;
+uniform vec3 uSkyFillTint;
+uniform sampler2D uCloudShadowMap;
+uniform vec4 uCloudShadowProjection; // X/Z sun slope, plane height, inverse period
+uniform vec3 uCloudShadowOffset;
+uniform float uCloudShadowStrength;
+uniform sampler2D uSurfaceAtlas;
+uniform int uSurfaceMask;
 uniform float uDetailTiling = 32.0;
 uniform float uDetailTiling0 = 32.0;
 uniform float uDetailTiling1 = 32.0;
@@ -523,14 +642,29 @@ float torqueVolumeFog(float height, float dist) {
 // Zero-weight terrain layers contribute exactly nothing. Use explicit
 // gradients so skipping a fetch for only some pixels in a quad does not
 // change the mip level of pixels which still sample it.
-vec4 terrainLayer(sampler2D layer, float weight, float tiling,
-                  vec2 uvDx, vec2 uvDy) {
+vec4 terrainLayer(sampler2D layer, float weight, float tiling, int slot,
+                  vec2 uvDx, vec2 uvDy, float reliefFade, vec2 viewShift, inout vec4 relief) {
     if (weight <= 0.0) return vec4(0.0);
-    return textureGrad(layer, vUV * tiling, uvDx * tiling, uvDy * tiling) * weight;
+    vec2 uv = vUV * tiling;
+    vec2 dx = uvDx * tiling, dy = uvDy * tiling;
+    if (reliefFade > 0.0 && (uSurfaceMask & (1 << slot)) != 0) {
+        // Six padded slots, independent mips. Gradients come from the
+        // unwrapped UVs so neither repeat seams nor splat boundaries shimmer.
+        const vec2 atlasScale = vec2(1.0 / 6.0, 1.0 / 4.0);
+        vec2 cell = vec2(float(slot % 3), float(slot / 3)) * 2.0 + 0.5;
+        vec4 maps = textureGrad(uSurfaceAtlas, (cell + fract(uv)) * atlasScale,
+                               dx * atlasScale, dy * atlasScale);
+        uv += viewShift * ((maps.a - 0.5) * 0.023 * reliefFade);
+        vec2 slopes = clamp((maps.rg * 255.0 - 128.0) / 127.0, -1.0, 1.0);
+        relief += vec4(slopes, maps.b - 0.5, maps.a - 0.5) * (weight * reliefFade);
+    }
+    return textureGrad(layer, uv, dx, dy) * weight;
 }
 
 void main() {
     vec4 base;
+    vec4 relief = vec4(0.0);
+    float reliefFade = 0.0;
     if (uUseVertexColor) {
         base = vColor;
     } else {
@@ -538,14 +672,22 @@ void main() {
         vec4 weights = texture(uSplatMap, splatUv);
         vec2 uvDx = dFdx(vUV);
         vec2 uvDy = dFdy(vUV);
-        base = terrainLayer(uDetail0, weights.r, uDetailTiling0, uvDx, uvDy)
-             + terrainLayer(uDetail1, weights.g, uDetailTiling1, uvDx, uvDy)
-             + terrainLayer(uDetail2, weights.b, uDetailTiling2, uvDx, uvDy)
-             + terrainLayer(uDetail3, weights.a, uDetailTiling3, uvDx, uvDy);
+        vec2 viewShift = vec2(0.0);
+        if (uSurfaceMask != 0) {
+            vec3 toEye = uCamPos - vWorldPos;
+            float distanceToEye = length(toEye);
+            reliefFade = 1.0 - smoothstep(18.0, 95.0, distanceToEye);
+            if (reliefFade > 0.0)
+                viewShift = vec2(toEye.x, -toEye.z) / max(abs(toEye.y), distanceToEye * 0.4 + 0.001);
+        }
+        base = terrainLayer(uDetail0, weights.r, uDetailTiling0, 0, uvDx, uvDy, reliefFade, viewShift, relief)
+             + terrainLayer(uDetail1, weights.g, uDetailTiling1, 1, uvDx, uvDy, reliefFade, viewShift, relief)
+             + terrainLayer(uDetail2, weights.b, uDetailTiling2, 2, uvDx, uvDy, reliefFade, viewShift, relief)
+             + terrainLayer(uDetail3, weights.a, uDetailTiling3, 3, uvDx, uvDy, reliefFade, viewShift, relief);
         if (uUseSplatMap2) {
             vec4 weights2 = texture(uSplatMap2, splatUv);
-            base = base + terrainLayer(uDetail4, weights2.r, uDetailTiling4, uvDx, uvDy)
-                        + terrainLayer(uDetail5, weights2.g, uDetailTiling5, uvDx, uvDy);
+            base = base + terrainLayer(uDetail4, weights2.r, uDetailTiling4, 4, uvDx, uvDy, reliefFade, viewShift, relief)
+                        + terrainLayer(uDetail5, weights2.g, uDetailTiling5, 5, uvDx, uvDy, reliefFade, viewShift, relief);
         }
         // Clamp the blended result back into range
         base = clamp(base, 0.0, 1.0);
@@ -556,7 +698,8 @@ void main() {
         vec3 nMap = texture(uNormal0, vUV).rgb * 2.0 - 1.0;
         N = normalize(N + nMap * 0.5);
     }
-    float ndotl = max(dot(N, normalize(uLightDir)), 0.0);
+    vec3 sunDir = normalize(uLightDir);
+    float ndotl = max(dot(N, sunDir), 0.0);
     // The terrain is never shadow-mapped: the baked lightmap (2 px/square)
     // holds NdotL with terrain self-shadowing and building shadows.
     vec3 lighting;
@@ -568,7 +711,41 @@ void main() {
     } else {
         lighting = uAmbient + uSunColor * ndotl;
     }
+    if (uModernLighting) {
+        // Redistribute the authored ambient toward upward-facing ground, then
+        // add a restrained fill tinted by the mission's horizon colour.
+        float skyFacing = clamp(0.5 + 0.5 * N.y, 0.0, 1.0);
+        vec3 ambient = uAmbient * mix(0.70, 1.0, skyFacing)
+                     + clamp(uSkyFillTint, 0.0, 1.0) * (0.20 * skyFacing);
+        float sunThroughCloud = 1.0;
+        if (uCloudShadowStrength > 0.0) {
+            vec2 atCloud = vWorldPos.xz + uCloudShadowProjection.xy *
+                           max(uCloudShadowProjection.z - vWorldPos.y, 0.0);
+            vec2 uv = -atCloud.yx * uCloudShadowProjection.w + uCloudShadowOffset.xy;
+            float coverage = smoothstep(0.15, 0.85, texture(uCloudShadowMap, uv).a);
+            sunThroughCloud -= coverage * uCloudShadowStrength;
+        }
+        float details = 1.0;
+        // Outside the detail fade, every layer contributed exactly zero
+        // relief. The terrain still receives normal cloud and sky lighting.
+        if (reliefFade > 0.0) {
+            vec3 right = vec3(1.0, 0.0, 0.0);
+            vec3 forward = vec3(0.0, 0.0, -1.0);
+            vec3 bend = right * relief.x + forward * relief.y;
+            vec3 detailedN = normalize(N + 0.45 * (bend - dot(bend, N) * N));
+            float localSun = max(dot(detailedN, sunDir), 0.0);
+            // The stock lightmap already contains baked shadows and N.L.
+            // Modulate only its existing light, never lift a baked shadow.
+            details = clamp(1.0 + (localSun - ndotl) / max(ndotl, 0.32)
+                                 + 0.28 * relief.w - 0.07 * relief.z, 0.55, 1.45);
+            vec3 halfVector = normalize(sunDir + normalize(uCamPos - vWorldPos + vec3(0.0, 0.001, 0.0)));
+            details += max(-relief.z, 0.0) * pow(max(dot(detailedN, halfVector), 0.0), 18.0) * 0.35;
+        }
+        lighting = ambient + (lighting - uAmbient) * (sunThroughCloud * details);
+    }
     vec3 lit = base.rgb * lighting;
+    lit = rainSurface(lit, N, vWorldPos, uCamPos, sunDir, 1.0);
+    lit += weatherFlashAt(vWorldPos) * base.rgb;
     if (uFogEnabled) {
         float dist = length(vWorldPos - uCamPos);
         float volumeFog = torqueVolumeFog(vWorldPos.y, dist);
@@ -578,7 +755,8 @@ void main() {
         float haze = uFogStart >= 0.0 && uFogEnd > uFogStart && dist > uFogStart
             ? clamp(1.0 - hazeRamp * hazeRamp, 0.0, 1.0) : 0.0;
         float volume = min(volumeFog, 1.0);
-        lit = mix(lit, uFogColor, volume + min(haze, 1.0 - volume));
+        float opacity = volume + min(haze, 1.0 - volume);
+        lit = mix(lit, weatherFogColor(uFogColor, uCamPos, vWorldPos, opacity, volume), opacity);
     }
     // The detail pass draws after fog with DST_COLOR, ONE_MINUS_SRC_ALPHA.
     if (uUseOverlayDetail) {
@@ -621,6 +799,8 @@ uniform vec3 uGradBot = vec3(0.7, 0.8, 0.9);
 uniform vec3 uFogColor = vec3(0.5);
 uniform vec4 uFogBands = vec4(0.0, 60.0, 0.0, 0.0);
 uniform float uSkyRadius = 1.0;
+uniform bool uModernSky = false;
+uniform float uSkyFlash = 0.0;
 uniform vec2 uSkyRotation = vec2(1.0, 0.0); // cos, sin of the box's turn about up
 out vec4 FragColor;
 
@@ -662,8 +842,11 @@ void main() {
         vec3 boxDir = vec3(uSkyRotation.x * dir.x - uSkyRotation.y * dir.z, dir.y,
                            uSkyRotation.y * dir.x + uSkyRotation.x * dir.z);
         FragColor = texture(uSkybox, boxDir);
+        // Keep the original paint and raise midtones without clipping clouds.
+        if (uModernSky) FragColor.rgb += 0.30 * FragColor.rgb * (1.0 - FragColor.rgb);
     }
     FragColor.rgb = mix(FragColor.rgb, uFogColor, skyFogAlpha(dir));
+    if (uSkyFlash > 0.0) FragColor.rgb += uSkyFlash * vec3(0.83, 0.91, 1.0);
 }
 )";
 
@@ -859,6 +1042,20 @@ uniform sampler2D uBaseTexture;
 uniform sampler2D uEnvMap;
 uniform bool uUseEnvMap;
 uniform float uEnvIntensity;
+// TORCH_WEATHER_SHARED
+uniform bool uModernWater;
+uniform float uModernSeconds;
+uniform bool uReflectSky;
+uniform samplerCube uWaterSky;
+uniform vec2 uReflectionRotation;
+uniform bool uUseShoreHeights;
+uniform sampler2D uShoreHeights;
+uniform vec3 uTerrainGrid;
+uniform vec2 uHeightDecode;
+uniform vec4 uShoreBounds;
+uniform float uShoreWidth;
+uniform float uSurfaceZ;
+uniform float uOpacity;
 uniform vec3 uCamPos;
 uniform vec3 uFogColor;
 uniform float uFogStart;
@@ -898,6 +1095,34 @@ vec2 rotate(vec2 p, float degrees) {
     float a = radians(degrees), c = cos(a), s = sin(a);
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
+float terrainHeight(ivec2 cell) {
+    vec2 bytes = floor(texelFetch(uShoreHeights, cell, 0).rg * 255.0 + 0.5);
+    return uHeightDecode.x + dot(bytes, vec2(256.0, 1.0)) * (uHeightDecode.y / 65535.0);
+}
+
+float shoreCoverage(vec2 worldXZ) {
+    ivec2 dim = textureSize(uShoreHeights, 0);
+    vec2 grid = vec2(worldXZ.x - uTerrainGrid.x, uTerrainGrid.y - worldXZ.y) / uTerrainGrid.z;
+    ivec2 cell = ivec2(mod(floor(grid), vec2(dim)));
+    float cellMask = texelFetch(uShoreHeights, cell, 0).b;
+    ivec2 right = ivec2((cell.x + 1) % dim.x, cell.y);
+    ivec2 next = ivec2(cell.x, (cell.y + 1) % dim.y);
+    float a = terrainHeight(cell), b = terrainHeight(right), c = terrainHeight(next);
+    float d = terrainHeight(ivec2(right.x, next.y));
+    vec2 f = fract(grid);
+    // Match the two alternating triangulations used by TerrainBlock.
+    float ground = ((cell.x ^ cell.y) & 1) == 0
+        ? (f.x >= f.y ? a + (b-a)*f.x + (d-b)*f.y : a + (c-a)*f.y + (d-c)*f.x)
+        : (f.x + f.y <= 1.0 ? a + (b-a)*f.x + (c-a)*f.y :
+                             d + (c-d)*(1.0-f.x) + (b-d)*(1.0-f.y));
+    float depth = uSurfaceZ - ground;
+    float aa = max(fwidth(depth), 0.04);
+    bool inside = all(greaterThanEqual(worldXZ, uShoreBounds.xy)) &&
+                  all(lessThan(worldXZ, uShoreBounds.zw));
+    return inside ? cellMask * smoothstep(-aa, aa, depth) *
+                    (1.0 - smoothstep(0.2, uShoreWidth, depth)) : 0.0;
+}
+
 void main() {
     // Texture matrix: rotate 30; then another 30 and translate by the drift.
     const float TwoPi = 6.28318530718;
@@ -913,8 +1138,40 @@ void main() {
     // Pass 3: SRC_ALPHA, ONE with alpha = envMapIntensity.
     if (uUseEnvMap) {
         vec4 env = texture(uEnvMap, vEnvUV);
-        color += env.rgb * env.a * uEnvIntensity;
+        color += env.rgb * env.a * uEnvIntensity * ((uModernWater && uReflectSky) ? 0.32 : 1.0);
     }
+    if (uModernWater) {
+        vec3 V = normalize(uCamPos - vWorldPos + vec3(0.0, 0.0001, 0.0));
+        vec2 p = vWorldPos.xz;
+        // Fade unresolved waves into the broad Fresnel reflection rather
+        // than leaving bright, repeating bands at grazing distances.
+        float waveA = dot(p, vec2(0.42, 0.24)) + uModernSeconds * 1.4;
+        float waveB = dot(p, vec2(-0.19, 0.56)) - uModernSeconds * 1.1;
+        float farFade = 1.0 - smoothstep(30.0, 125.0, length(uCamPos - vWorldPos));
+        float bandA = farFade * (1.0 - smoothstep(0.25, 1.1, fwidth(waveA)));
+        float bandB = farFade * (1.0 - smoothstep(0.25, 1.1, fwidth(waveB)));
+        vec3 N = normalize(vec3(0.055 * cos(waveA) * bandA, 1.0, 0.038 * sin(waveB) * bandB));
+        if (uReflectSky) {
+            vec3 R = reflect(-V, N);
+            R.y = max(R.y, 0.025);
+            vec3 skyRay = vec3(uReflectionRotation.x * R.x - uReflectionRotation.y * R.z, R.y,
+                               uReflectionRotation.y * R.x + uReflectionRotation.x * R.z);
+            vec3 sky = texture(uWaterSky, skyRay).rgb;
+            sky += 0.30 * sky * (1.0 - sky);
+            float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
+            float reflectance = (0.045 + 0.59 * pow(grazing, 5.0)) * sqrt(uOpacity);
+            color = mix(color, sky, reflectance);
+            keep *= 1.0 - reflectance;
+        }
+        if (uUseShoreHeights) {
+            float swash = 0.7 + 0.3 * sin(p.x * 0.47 + p.y * 0.63 + uModernSeconds * 1.25);
+            float shallow = shoreCoverage(p) * 0.30 * swash * sqrt(uOpacity);
+            vec3 tint = mix(0.5 * (t1a.rgb + t1b.rgb), vec3(0.72, 0.80, 0.76), 0.45);
+            color = mix(color, tint, shallow);
+            keep *= 1.0 - shallow;
+        }
+    }
+    if (uModernWater) color += 0.85 * weatherFlashAt(vWorldPos) * (1.0 - keep);
     // Pass 4: fog colour at the fog alpha, SRC_ALPHA, ONE_MINUS_SRC_ALPHA.
     if (uFogEnabled) {
         float dist = length(vWorldPos - uCamPos);
@@ -926,7 +1183,7 @@ void main() {
         if (uFogStart >= 0.0 && uFogEnd > uFogStart && dist >= uFogEnd) haze = 1.0;
         float volume = min(volumeFog, 1.0);
         float f = clamp(volume + min(haze, 1.0 - volume), 0.0, 1.0);
-        color = color * (1.0 - f) + uFogColor * f;
+        color = color * (1.0 - f) + weatherFogColor(uFogColor, uCamPos, vWorldPos, f, volume) * f;
         keep *= 1.0 - f;
     }
     // Blend ONE, ONE_MINUS_SRC_ALPHA: out = color + scene * keep.
@@ -982,12 +1239,12 @@ void main() {
 
 void ShaderManager::init() {
     defaultShader = new Shader();
-    if (!defaultShader->load(defaultVert, defaultFrag)) {
+    if (!defaultShader->load(defaultVert, withWeather(defaultFrag).c_str())) {
         Console::instance().printf(LogLevel::Error, "Failed to load default shader");
     }
 
     terrainShader = new Shader();
-    if (!terrainShader->load(terrainVert, terrainFrag)) {
+    if (!terrainShader->load(terrainVert, withWeather(terrainFrag).c_str())) {
         Console::instance().printf(LogLevel::Error, "Failed to load terrain shader");
     }
 
@@ -1022,7 +1279,7 @@ void ShaderManager::init() {
     }
 
     waterShader = new Shader();
-    if (!waterShader->load(waterVert, waterFrag)) {
+    if (!waterShader->load(waterVert, withWeather(waterFrag).c_str())) {
         Console::instance().printf(LogLevel::Error, "Failed to load water shader");
     }
 }

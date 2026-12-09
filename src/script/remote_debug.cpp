@@ -1,4 +1,5 @@
 #include "script/remote_debug.h"
+#include "script/remote_link.h"
 #include "script/torquescript.h"
 #include "script/script_engine.h"
 #include "script/dso_reader.h"
@@ -38,14 +39,31 @@ std::string lower(std::string s) {
     return s;
 }
 
-int openListener(int port) {
+bool usablePassword(const std::string& pass) {
+    return !pass.empty() && pass.size() <= kPasswordMax &&
+           pass.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
+
+std::string bindAddress() {
+    if (auto* ts = script()) {
+        auto address = ts->getGlobal("$Torch::RemoteDebugBind").toString();
+        if (!address.empty()) return address;
+    }
+    return "127.0.0.1";
+}
+
+int openListener(int port, const std::string& bindAddress) {
     const int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return kInvalid;
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (inet_pton(AF_INET, bindAddress.c_str(), &addr.sin_addr) != 1) {
+        Console::instance().printf(LogLevel::Warn, "Invalid remote console bind address: %s", bindAddress.c_str());
+        close(s);
+        return kInvalid;
+    }
     addr.sin_port = htons((uint16_t)port);
     if (bind(s, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(s, 4) != 0) {
         Console::instance().printf(LogLevel::Warn, "Unable to listen on port %d: %s", port, strerror(errno));
@@ -71,16 +89,44 @@ int acceptClient(int listener, std::string& address) {
     return s;
 }
 
+// Never block the game or the paused debugger on a slow text client.
+constexpr size_t kMaxPendingOutput = 512 * 1024;
+std::unordered_map<int, std::string>& pendingOutput() {
+    static std::unordered_map<int, std::string> pending;
+    return pending;
+}
+void closeClient(int s) {
+    if (s == kInvalid) return;
+    pendingOutput().erase(s);
+    close(s);
+}
+bool flushOutput(int s) {
+    if (s == kInvalid) return false;
+    auto& queues = pendingOutput();
+    auto it = queues.find(s);
+    if (it == queues.end()) return true;
+    auto& pending = it->second;
+    const ssize_t n = send(s, pending.data(), pending.size(), MSG_NOSIGNAL);
+    if (n > 0) {
+        pending.erase(0, static_cast<size_t>(n));
+        if (pending.empty()) queues.erase(it);
+        return true;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return true;
+    queues.erase(it);
+    shutdown(s, SHUT_RDWR);
+    return false;
+}
 void sendBytes(int s, const char* data, size_t len) {
-    while (s != kInvalid && len > 0) {
-        const ssize_t n = send(s, data, len, MSG_NOSIGNAL);
-        if (n > 0) { data += n; len -= (size_t)n; continue; }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
+    if (s == kInvalid || !len) return;
+    auto& pending = pendingOutput()[s];
+    if (pending.size() + len > kMaxPendingOutput) {
+        pendingOutput().erase(s);
+        shutdown(s, SHUT_RDWR);
         return;
     }
+    pending.append(data, len);
+    flushOutput(s);
 }
 void sendText(int s, const std::string& text) { sendBytes(s, text.data(), text.size()); }
 
@@ -116,14 +162,20 @@ struct TelnetConsole {
     std::string consolePass, listenPass;
     std::vector<TelnetClient> clients;
 
-    void setParameters(int newPort, const std::string& console, const std::string& listen) {
-        consolePass = console.substr(0, kPasswordMax);
-        listenPass = listen.substr(0, kPasswordMax);
-        if (newPort == port) return;
+    std::string address;
+    void setParameters(int newPort, const std::string& console, const std::string& listen, bool localOnly) {
+        const std::string host = localOnly ? "127.0.0.1" : bindAddress();
+        if (listener != kInvalid && port == newPort && address == host &&
+            consolePass == console && listenPass == listen) return;
         if (listener != kInvalid) close(listener);
         listener = kInvalid;
+        for (const auto& client : clients) if (client.socket != kInvalid) shutdown(client.socket, SHUT_RDWR);
         port = newPort;
-        if (port != -1 && port != 0) listener = openListener(port);
+        address = host;
+        consolePass = usablePassword(console) ? console : "";
+        listenPass = usablePassword(listen) ? listen : "";
+        if (port > 0 && port <= 65535 && (!consolePass.empty() || !listenPass.empty()))
+            listener = openListener(port, address);
     }
 
     void consoleLine(const char* text) {
@@ -147,9 +199,14 @@ struct TelnetConsole {
             clients.insert(clients.begin(), std::move(client));
         }
         for (TelnetClient& client : clients) {
+            if (!flushOutput(client.socket)) {
+                closeClient(client.socket);
+                client.socket = kInvalid;
+                continue;
+            }
             char received[256];
             const int count = receive(client.socket, received, sizeof(received));
-            if (count < 0) { close(client.socket); client.socket = kInvalid; continue; }
+            if (count < 0) { closeClient(client.socket); client.socket = kInvalid; continue; }
             std::string reply;
             for (int i = 0; i < count && client.socket != kInvalid; ++i) {
                 const char c = received[i];
@@ -162,20 +219,20 @@ struct TelnetConsole {
                         sendText(client.socket, reply);
                         reply.clear();
                         postedLines().push_back(line);
-                        sendText(client.socket, Console::instance().getStringVariable("Con::Prompt", ""));
+                        sendText(client.socket, Console::instance().getStringVariable("$Con::Prompt", "% "));
                     } else if (client.state == 5) {
                         sendText(client.socket, reply);
                         reply.clear();
                     } else {
                         ++client.state;
-                        if (line.substr(0, kPasswordMax) == consolePass) {
+                        if (!consolePass.empty() && line == consolePass) {
                             sendText(client.socket, reply);
                             reply.clear();
                             if (auto* ts = script())
                                 ts->callFunction("onTelnetConnect", {VMValue(client.address), VMValue(1)});
-                            sendText(client.socket, Console::instance().getStringVariable("Con::Prompt", ""));
+                            sendText(client.socket, Console::instance().getStringVariable("$Con::Prompt", "% "));
                             client.state = 4;
-                        } else if (line.substr(0, kPasswordMax) == listenPass) {
+                        } else if (!listenPass.empty() && line == listenPass) {
                             sendText(client.socket, reply);
                             reply.clear();
                             if (auto* ts = script())
@@ -185,10 +242,10 @@ struct TelnetConsole {
                         } else {
                             sendText(client.socket, client.state == 3 ? "Too many tries... cya."
                                                                       : "Nope... try agian.\r\nEnter Password:");
-                            if (client.state == 3) { close(client.socket); client.socket = kInvalid; }
+                            if (client.state == 3) { closeClient(client.socket); client.socket = kInvalid; }
                         }
                     }
-                } else if (c == '\b') {
+                } else if (c == '\b' || c == '\x7f') {
                     if (!client.line.empty()) {
                         client.line.pop_back();
                         if (client.state == 4) reply += "\b \b";
@@ -220,6 +277,7 @@ struct Frame {
     std::string function;
     int line = 0;
     std::unordered_map<std::string, VMValue>* vmLocals = nullptr;
+    bool keysHaveSigil = true;
 };
 
 struct Breakpoint {
@@ -252,21 +310,31 @@ struct Debugger {
     void send(const std::string& text) { sendText(socket, text); }
 
     void disconnect() {
-        if (socket != kInvalid) close(socket);
+        closeClient(socket);
         socket = kInvalid;
         state = NotConnected;
+        buffer.clear();
+        breakpoints.clear();
+        paused = false;
+        breakOnNext = false;
+        stackPopBreakIndex = -1;
     }
 
-    void setParameters(int newPort, const std::string& pass) {
+    std::string address;
+    void setParameters(int newPort, const std::string& pass, bool localOnly) {
+        const std::string host = localOnly ? "127.0.0.1" : bindAddress();
+        if (listener != kInvalid && port == newPort && address == host && password == pass) return;
         if (listener != kInvalid) close(listener);
         listener = kInvalid;
+        disconnect();
         port = newPort;
-        if (port != -1 && port != 0) listener = openListener(port);
-        password = pass.substr(0, kPasswordMax);
+        address = host;
+        password = usablePassword(pass) ? pass : "";
+        if (port > 0 && port <= 65535 && !password.empty()) listener = openListener(port, address);
     }
 
     void consoleLine(const char* text) {
-        if (state == NotConnected) return;
+        if (state != Connected) return;
         send("COUT ");
         send(text);
         send("\r\n");
@@ -288,7 +356,8 @@ struct Debugger {
     }
 
     void checkRecv() {
-        for (;;) {
+        if (!flushOutput(socket)) { disconnect(); return; }
+        for (int reads = 0; reads < 32; ++reads) {
             // Every complete command in the buffer.
             for (;;) {
                 size_t start = 0;
@@ -383,7 +452,7 @@ struct Debugger {
             paused = false;
             send("RUNNING\r\n");
         } else if (scan(line, "EVAL", rest) && word(rest, a) && word(rest, b)) {
-            evaluate(a, remainder(rest));
+            evaluate(a, atoi(b.c_str()), remainder(rest));
         } else if (line == "FILELIST") {
             std::string out = "FILELISTOUT ";
             for (size_t i = 0; i < files.size(); ++i) out += (i ? " " : "") + files[i];
@@ -391,25 +460,28 @@ struct Debugger {
         } else if (scan(line, "BREAKLIST", rest) && word(rest, a)) {
             breakList(a);
         } else if (scan(line, "OBJTAGLIST", rest) && word(rest, a) && word(rest, b)) {
-            objectTagList(a, remainder(rest));
+            objectTagList(a, atoi(b.c_str()), remainder(rest));
         } else {
             send("DBGERR Invalid command!\r\n");
         }
     }
 
     // Runs code in the paused frame: its locals are the script's %locals.
-    void run(const std::string& code) {
+    void run(const std::string& code, int depth = 0) {
         TorqueScript* ts = script();
         if (!ts) return;
         const bool wasPaused = paused;
         paused = true;   // no breaks inside the evaluation
-        if (!frames.empty() && frames.back().vmLocals) ts->executeWithLocals(code, *frames.back().vmLocals);
+        // Copy the frame metadata before evaluation pushes frames of its own.
+        const Frame frame = depth >= 0 && static_cast<size_t>(depth) < frames.size()
+            ? frames[frames.size() - 1 - static_cast<size_t>(depth)] : Frame{};
+        if (frame.vmLocals) ts->executeWithLocals(code, *frame.vmLocals, frame.keysHaveSigil);
         else ts->execute(code, "eval");
-        paused = wasPaused;
+        paused = state == Connected && wasPaused;
     }
 
-    void evaluate(const std::string& tag, const std::string& expression) {
-        run("$dbgResult = " + expression + ";");
+    void evaluate(const std::string& tag, int depth, const std::string& expression) {
+        run("$dbgResult = \"\"; $dbgResult = " + expression + ";", depth);
         TorqueScript* ts = script();
         std::string value = ts ? ts->getGlobal("$dbgResult").toString() : std::string();
         send("EVALOUT " + tag + " " + (value.empty() ? std::string("\"\"") : value) + "\r\n");
@@ -456,9 +528,9 @@ struct Debugger {
     }
 
     // OBJTAGLIST: the object's fields with values, sorted, escaped.
-    void objectTagList(const std::string& tag, const std::string& expression) {
+    void objectTagList(const std::string& tag, int depth, const std::string& expression) {
+        run("$dbgResult = \"\"; $dbgResult = (" + expression + ").getId();", depth);
         send("OBJTAGLISTOUT " + tag);
-        run("$dbgResult = (" + expression + ").getId();");
         TorqueScript* ts = script();
         ScriptObject* object = ts ? ScriptEngine::instance().findObject(ts->getGlobal("$dbgResult").toString().c_str())
                                   : nullptr;
@@ -506,12 +578,13 @@ struct Debugger {
         }
         auto it = breakpoints.find({lower(file), line});
         if (it == breakpoints.end()) return;
-        paused = true;
-        run("$dbgResult = " + it->second.condition + ";");
+        const auto key = it->first;
+        const std::string condition = it->second.condition;
+        run("$dbgResult = false; $dbgResult = " + condition + ";");
         TorqueScript* ts = script();
-        const bool hit = ts && ts->getGlobal("$dbgResult").toBool();
-        paused = false;
-        if (!hit) return;
+        if (state != Connected || !ts || !ts->getGlobal("$dbgResult").toBool()) return;
+        it = breakpoints.find(key);
+        if (it == breakpoints.end()) return;
         Breakpoint& bp = it->second;
         if (++bp.curCount < bp.passCount) return;
         bp.curCount = 0;
@@ -539,19 +612,29 @@ void ensureListening() {
 
 } // namespace
 
-void setTelnetParameters(int port, const std::string& consolePass, const std::string& listenPass) {
+void setTelnetParameters(int port, const std::string& consolePass, const std::string& listenPass, bool localOnly) {
     ensureListening();
-    telnet().setParameters(port, consolePass, listenPass);
+    telnet().setParameters(port, consolePass, listenPass, localOnly);
 }
 
-void setDebugParameters(int port, const std::string& password) {
+void setDebugParameters(int port, const std::string& password, bool localOnly) {
     ensureListening();
-    debugger().setParameters(port, password);
+    debugger().setParameters(port, password, localOnly);
+}
+
+std::string listenerAddress(Interface protocol) {
+    if (protocol == Interface::Telnet) {
+        const auto& listener = telnet();
+        return listener.listener == kInvalid ? "" : listener.address + ":" + std::to_string(listener.port);
+    }
+    const auto& listener = debugger();
+    return listener.listener == kInvalid ? "" : listener.address + ":" + std::to_string(listener.port);
 }
 
 void process() {
     telnet().process();
     debugger().process();
+    pumpRemoteLinks();
     while (!postedLines().empty()) {
         const std::string line = postedLines().front();
         postedLines().pop_front();
@@ -560,9 +643,9 @@ void process() {
 }
 
 void pushFrame(const std::string& file, const std::string& function,
-               std::unordered_map<std::string, VMValue>* vmLocals) {
+               std::unordered_map<std::string, VMValue>* vmLocals, bool keysHaveSigil) {
     Debugger& d = debugger();
-    d.frames.push_back({file, function, 0, vmLocals});
+    d.frames.push_back({file, function, 0, vmLocals, keysHaveSigil});
     if (d.state == Debugger::NotConnected || d.paused) return;
     // TelnetDebugger::pushStackFrame: stepping over a call.
     if (d.breakOnNext && d.stackPopBreakIndex > -1 && (int)d.frames.size() > d.stackPopBreakIndex)

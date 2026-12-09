@@ -15,6 +15,9 @@ struct Sink {
     std::function<bool(uint64_t client, const std::string& message)> send;
     // Bytes queued for a client and not yet on the wire.
     std::function<size_t(uint64_t client)> backlog;
+    // Ask an opted-in viewer to reconnect when rebuilding is cheaper than
+    // keeping more skipped resource updates in memory.
+    std::function<void(uint64_t client)> resync;
 };
 
 struct Stats {
@@ -29,8 +32,10 @@ public:
     static Stream& get();
     void setSink(Sink sink);
     // Any thread.
-    void addClient(uint64_t id);
+    void addClient(uint64_t id, uint8_t snapshotTextureMode = 0);
     void removeClient(uint64_t id);
+    // Cumulative binary packets replayed, zero opts in on a fresh socket.
+    void acknowledge(uint64_t id, uint64_t packets);
     size_t clientCount() const;
     // GL thread only. Unlike the client count, this reflects clients adopted
     // at the frame boundary, not mid-frame joins or disconnects.

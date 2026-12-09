@@ -1,4 +1,5 @@
 #include "render/dif_loader.h"
+#include "render/modern_interior.h"
 #include "core/console.h"
 #include "core/engine.h"
 #include "fs/file_system.h"
@@ -820,6 +821,9 @@ static bool interiorToMeshes(DIFInterior& interior,
         mesh.materialIdx = (int32_t)group; // lightmap binding (looks up materialLightmapIndex)
         mesh.interiorZone = zone;
         mesh.interiorOutsideVisible = outsideVisible;
+        const size_t material = interior.surfaces[surfIdxs.front()].textureIndex;
+        mesh.interiorFixture = material < interior.matNames.size() &&
+            ModernInterior::fixtureMaterial(interior.matNames[material]);
 
         struct VertKey {
             float x, y, z;

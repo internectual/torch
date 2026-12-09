@@ -1,5 +1,4 @@
 #include "render/terrain_clip.h"
-#include "core/hook_options.h"
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/dts_loader.h"
@@ -8,6 +7,9 @@
 #include "render/dif_lighting_instance.h"
 #include "render/material_parity.h"
 #include "render/fog_math.h"
+#include "render/modern_lighting.h"
+#include "render/modern_surfaces.h"
+#include "sim/engine_crc.h"
 #include "render/dts_detail.h"
 #include "game/animation_parity.h"
 #include "core/engine.h"
@@ -78,9 +80,15 @@ void TerrainBlock::reset() {
         splatMap2.destroy();
         gameGrid.destroy();
         lightmap.destroy();
+        shoreHeights.destroy();
+        modernSurfaceAtlas.destroy();
     }
     detailTextures.clear();
     normalTextures.clear();
+    modernSurfacePaths.clear();
+    modernSurfaceMask = 0;
+    modernSurfaceAttempted = false;
+    bounceTintsReady = false;
     textureNames.clear();
     splatPixels0.clear();
     splatPixels1.clear();
@@ -101,7 +109,12 @@ void TerrainBlock::loadMaterialTextures() {
     if (hasGL) {
         for (auto& texture:detailTextures) texture.destroy();
         for (auto& texture:normalTextures) texture.destroy();
+        modernSurfaceAtlas.destroy();
     }
+    modernSurfacePaths.clear();
+    modernSurfaceMask = 0;
+    modernSurfaceAttempted = false;
+    bounceTintsReady = false;
     detailTextures.clear();
     normalTextures.clear();
     if (!hasGL) return;
@@ -109,6 +122,7 @@ void TerrainBlock::loadMaterialTextures() {
     static const char* exts[]={".png",".bm8",".jpg",".jpeg",".gif",".bmp",".tga",".dds"};
     for (const auto& material:textureNames) {
         Texture texture;
+        std::string surfacePath;
         std::vector<std::string> paths;
         if (material.compare(0,8,"terrain.")==0) paths.push_back("textures/terrain/"+material.substr(8));
         else { paths.push_back("textures/terrain/"+material); paths.push_back("textures/"+material); }
@@ -117,11 +131,16 @@ void TerrainBlock::loadMaterialTextures() {
                 std::string candidate=path;
                 if (pass) for (char& c:candidate) c=(char)std::tolower((unsigned char)c);
                 for (const char* ext:exts) {
-                    const auto data=fs.read((candidate+ext).c_str());
+                    const std::string source = candidate + ext;
+                    const auto data = fs.read(source.c_str());
                     if (data.empty()) continue;
                     if (std::strcmp(ext,".bm8")==0) texture.loadBM8(data.data(),data.size());
                     else texture.load(data.data(),data.size());
-                    if (texture.loaded) break;
+                    if (texture.loaded) {
+                        surfacePath = ModernSurfaces::companionPath(
+                            source, EngineCrc::calculate(data.data(), data.size()) ^ 0xffffffffu);
+                        break;
+                    }
                 }
             }
         }
@@ -134,9 +153,112 @@ void TerrainBlock::loadMaterialTextures() {
             glTexParameterf(GL_TEXTURE_2D,GL_TEXTURE_MAX_ANISOTROPY_EXT,Renderer::textureAnisotropy());
         }
         detailTextures.push_back(std::move(texture));
+        modernSurfacePaths.push_back(std::move(surfacePath));
         normalTextures.emplace_back();
     }
     while (normalTextures.size()<6) normalTextures.emplace_back();
+}
+
+void TerrainBlock::prepareModernSurfaceAtlas() {
+    if (modernSurfaceAttempted) return;
+    modernSurfaceAttempted = true;
+    auto& fs = Engine::instance().fs();
+    namespace Surface = ModernSurfaces;
+    std::vector<uint8_t> atlas;
+    for (int layer = 0; layer < Surface::Layers && layer < (int)modernSurfacePaths.size(); ++layer) {
+        const auto& path = modernSurfacePaths[layer];
+        if (path.empty()) continue;
+        const auto bytes = fs.read(path.c_str());
+        int w, h, channels;
+        if (bytes.empty() || bytes.size() > 512 * 1024 ||
+            !stbi_info_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &channels) ||
+            w != Surface::Tile || h != Surface::Tile || channels != 4) continue;
+        auto* pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &channels, 4);
+        if (!pixels) continue;
+        if (atlas.empty()) atlas.resize(Surface::Width * Surface::Height * 4, 128);
+        for (int y = 0; y < Surface::Slot; ++y)
+            for (int x = 0; x < Surface::Slot; ++x) {
+                const int i = (Surface::paddedSource(y) * Surface::Tile + Surface::paddedSource(x)) * 4;
+                std::memcpy(atlas.data() + Surface::atlasPixel(layer, x, y), pixels + i, 4);
+            }
+        stbi_image_free(pixels);
+        modernSurfaceMask |= 1u << layer;
+        Console::instance().printf(LogLevel::Info, "Modern terrain: loaded %s", path.c_str());
+    }
+    if (atlas.empty()) return;
+    glActiveTexture(GL_TEXTURE14);
+    modernSurfaceAtlas.loadRaw(atlas.data(), Surface::Width, Surface::Height, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 6);
+}
+
+Point3F TerrainBlock::sampleBounceTint(float wx, float wz) {
+    constexpr Point3F neutral{0.35f, 0.35f, 0.35f};
+    if (!loaded || size < 2 || squareSize <= 0.0f) return neutral;
+    if (!bounceTintsReady) {
+        bounceTintsReady = true;
+        GLint previous = 0, packBuffer = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+        glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+        bounceTints.fill(neutral);
+        // Once per material load: the existing final mip is the actual
+        // mounted terrain paint averaged by the GPU. Only the resulting
+        // bounce uniform is sent to Vision; no new texture format is needed.
+        for (size_t i = 0; !packBuffer && i < bounceTints.size() && i < detailTextures.size(); ++i) {
+            auto& tex = detailTextures[i];
+            if (!tex.loaded || tex.width < 1 || tex.height < 1) continue;
+            int level = 0;
+            for (int width = std::max(tex.width, tex.height); width > 1; width /= 2) ++level;
+            glBindTexture(GL_TEXTURE_2D, tex.id);
+            GLint w = 0, h = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_WIDTH, &w);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_HEIGHT, &h);
+            if (w != 1 || h != 1) continue;
+            uint8_t rgba[4]{};
+            glGetTexImage(GL_TEXTURE_2D, level, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            bounceTints[i] = {rgba[0] / 255.0f, rgba[1] / 255.0f, rgba[2] / 255.0f};
+        }
+        glBindTexture(GL_TEXTURE_2D, (GLuint)previous);
+    }
+    const int x = (int)std::floor((wx - worldOffset.x) / squareSize);
+    const int z = (int)std::floor((worldOffset.z - wz) / squareSize);
+    const auto wrap = [this](int a) { return (a % size + size) % size; };
+    const size_t pixel = ((size_t)wrap(z) * size + wrap(x)) * 4;
+    Point3F mix{};
+    unsigned sum = 0;
+    for (size_t i = 0; i < bounceTints.size(); ++i) {
+        const auto& splat = i < 4 ? splatPixels0 : splatPixels1;
+        const size_t offset = pixel + i % 4;
+        const unsigned weight = offset < splat.size() ? splat[offset] : 0;
+        mix.x += weight * bounceTints[i].x;
+        mix.y += weight * bounceTints[i].y;
+        mix.z += weight * bounceTints[i].z;
+        sum += weight;
+    }
+    if (!sum) return neutral;
+    return {mix.x / sum, mix.y / sum, mix.z / sum};
+}
+
+bool TerrainBlock::prepareShoreHeights() {
+    if (shoreHeights.loaded) return true;
+    if (!loaded || size < 2 || size > 1024 || squareSize <= 0.0f ||
+        heights.size() != (size_t)size * size) return false;
+    float high;
+    heightRange(shoreHeightLow, high);
+    shoreHeightSpan = std::max(high - shoreHeightLow, 1.0f);
+    std::vector<uint8_t> bytes(heights.size() * 4, 255);
+    for (size_t i = 0; i < heights.size(); ++i) {
+        const uint16_t h = ModernSurfaces::encodeHeight(heights[i] * heightScale,
+                                                      shoreHeightLow, shoreHeightSpan);
+        bytes[i * 4] = (uint8_t)(h >> 8);
+        bytes[i * 4 + 1] = (uint8_t)h;
+        bytes[i * 4 + 2] = i < emptySquares.size() && emptySquares[i] ? 0 : 255;
+    }
+    glActiveTexture(GL_TEXTURE3);
+    shoreHeights.loadRaw(bytes.data(), size, size, 4);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return shoreHeights.loaded;
 }
 
 bool TerrainBlock::buildMaterialMap() {
@@ -153,6 +275,7 @@ bool TerrainBlock::buildMaterialMap() {
 }
 
 void TerrainBlock::generateMesh() {
+    if (shoreHeights.loaded) shoreHeights.destroy();
     if (heights.empty()) return;
 
     // Preserve the native terrain sample grid. Downsampling the 256x256 TER
@@ -546,6 +669,7 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
     if (detailCap > 0 && detailCap < loadLayers) loadLayers = detailCap;
     if (SDL_GL_GetCurrentContext()) for (int i = 0; i < loadLayers; i++) {
         Texture tex;
+        std::string surfacePath;
         // Convert terrain.X.Y.Z → textures/terrain/X.Y.Z
         // Also try textures/terrain/ prefix for names like "LushWorld.RockLight"
         std::string search = textureNames[i];
@@ -560,12 +684,15 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
         for (const auto& sp : searchPaths) {
             bool found = false;
             for (auto* ext : exts) {
-                auto d = fs.read((sp + ext).c_str());
+                const std::string source = sp + ext;
+                auto d = fs.read(source.c_str());
                 if (!d.empty()) {
                     if (std::strcmp(ext, ".bm8") == 0)
                         tex.loadBM8(d.data(), d.size());
                     else
                         tex.load(d.data(), d.size());
+                    if (tex.loaded) surfacePath = ModernSurfaces::companionPath(source,
+                        EngineCrc::calculate(d.data(), d.size()) ^ 0xffffffffu);
                     found = true;
                     break;
                 }
@@ -574,12 +701,15 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
                 std::string lower = sp;
                 for (auto& c : lower) c = std::tolower(c);
                 for (auto* ext : exts) {
-                    auto d = fs.read((lower + ext).c_str());
+                    const std::string source = lower + ext;
+                    auto d = fs.read(source.c_str());
                     if (!d.empty()) {
                         if (std::strcmp(ext, ".bm8") == 0)
                             tex.loadBM8(d.data(), d.size());
                         else
                             tex.load(d.data(), d.size());
+                        if (tex.loaded) surfacePath = ModernSurfaces::companionPath(source,
+                            EngineCrc::calculate(d.data(), d.size()) ^ 0xffffffffu);
                         found = true;
                         break;
                     }
@@ -588,6 +718,7 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
             if (tex.loaded) break;
         }
         detailTextures.push_back(std::move(tex));
+        modernSurfacePaths.push_back(std::move(surfacePath));
         if (!detailTextures.back().loaded)
             Console::instance().printf(LogLevel::Warn,
                 "Terrain: required detail texture '%s' could not be loaded",
@@ -698,7 +829,7 @@ bool TerrainBlock::saveToFile(const std::string& filename) const {
 }
 
 void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const ColorF& fogColor, float fogDensity, const Point3F* lightDir,
-                           const ColorF* sunColor, const ColorF* ambient, float fogStart, float fogEnd) {
+                           const ColorF* sunColor, const ColorF* ambient, float fogStart, float fogEnd, const Sky* modernSky) {
     auto* shader = ShaderManager::getTerrainShader();
     if (!shader) return;
     shader->bind();
@@ -716,9 +847,11 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
         }
         shader->setUniform((std::string("uFogVolume") + std::to_string(i)).c_str(), packed);
     }
+    float terrainTop = 0.0f;
     {
-        float lo, hi;
-        heightRange(lo, hi);
+        float lo;
+        heightRange(lo, terrainTop);
+        const float hi = terrainTop;
         const float rowStep = std::max(0.0f, (hi - lo) / 64.0f);
         shader->setUniform("uFogRowBase", lo + rowStep * 0.5f);
         shader->setUniform("uFogRowStep", rowStep);
@@ -730,6 +863,40 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
     }
     if (sunColor) shader->setUniform("uSunColor", Point3F{sunColor->r, sunColor->g, sunColor->b});
     if (ambient) shader->setUniform("uAmbient", Point3F{ambient->r, ambient->g, ambient->b});
+
+    shader->setUniform("uModernLighting", (int32_t)(modernSky != nullptr));
+    shader->setUniform("uCloudShadowMap", (int32_t)12);
+    float shadowStrength = 0.0f;
+    if (modernSky) {
+        const Sky& sky = *modernSky;
+        shader->setUniform("uSkyFillTint", Point3F{sky.fogColor.r, sky.fogColor.g, sky.fogColor.b});
+        const auto& game = Engine::instance().game();
+        const double weatherTime = game.gameTime();
+        const double scrollTime = ModernLighting::sceneSeconds(game.isDemoPlaying(),
+            game.isLiveClient(), game.gameTime(), game.getDemoTime());
+        if (lightDir && sky.prefSkyOn && sky.prefCloudsOn && sky.cloudLayersVisible) {
+            for (size_t i = 0; i < sky.cloudLayers.size() && (int)i < sky.prefCloudLayers; ++i) {
+                const auto& layer = sky.cloudLayers[i];
+                if (!layer.texture.loaded) continue;
+                const auto projection = ModernLighting::cloudProjection(
+                    *lightDir, sky.windX, sky.windY, layer.speed, layer.height,
+                    sky.visibleDistance, terrainTop, sky.cloudOpacity(weatherTime), scrollTime);
+                if (projection.strength <= 0.0f) continue;
+                glActiveTexture(GL_TEXTURE12);
+                glBindTexture(GL_TEXTURE_2D, layer.texture.id);
+                shader->setUniform("uCloudShadowProjection", projection.plane);
+                shader->setUniform("uCloudShadowOffset", projection.offset);
+                shadowStrength = projection.strength;
+                break;  // The first visible layer gives a single-tap shadow.
+            }
+        }
+    }
+    shader->setUniform("uCloudShadowStrength", shadowStrength);
+
+    if (modernSky) prepareModernSurfaceAtlas();
+    if (modernSky && modernSurfaceAtlas.loaded) modernSurfaceAtlas.bind(14);
+    shader->setUniform("uSurfaceAtlas", (int32_t)14);
+    shader->setUniform("uSurfaceMask", (int32_t)(modernSky && modernSurfaceAtlas.loaded ? modernSurfaceMask : 0));
 
     if (splatMap.loaded) splatMap.bind(0);
     if (splatMap2.loaded) splatMap2.bind(7);
@@ -1452,7 +1619,7 @@ void Sky::load(const std::vector<std::string>& faces) {
     glEnableVertexAttribArray(0);
 }
 
-void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
+void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, bool modernLighting) {
     const double weatherTime=Engine::instance().hasGame()?Engine::instance().game().gameTime():0.0;
     if (stormFogTransition&&stormFogDuration>0.0&&weatherTime-stormFogStartTime>=stormFogDuration) {
         stormFogTransition=false;
@@ -1484,6 +1651,7 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
     // is unavailable; do not leave the frame clear-color exposed.
     const bool drawCubemap = useSkyTextures && prefSkyOn && loaded && cubemap;
     shader->setUniform("uUseGradient", (int32_t)(drawCubemap ? 0 : 1));
+    shader->setUniform("uModernSky", (int32_t)(modernLighting && drawCubemap));
     shader->setUniform("uGradTop", Point3F{solidColor.r, solidColor.g, solidColor.b});
     shader->setUniform("uGradBot", Point3F{solidColor.r, solidColor.g, solidColor.b});
     shader->setUniform("uFogColor", Point3F{fogColor.r, fogColor.g, fogColor.b});
@@ -1547,17 +1715,9 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
     shader->setUniform("uFogBands", ColorF{h0, h1, a0, a1});
     shader->setUniform("uSkyRadius", radius);
     {
-        // The "Rotate the sky" checkbox gates everything. When on, $pref::skyRotationSpeed has
-        // authority (0 means no rotation); the hook speed only applies when the pref is undefined.
         float speed = 0.0f;
-        auto& hook = HookOptions::instance();
-        if (hook.getBool("render.sky_rotation")) {
-            std::string pref;
-            if (auto* ts = Engine::instance().script().ts())
-                pref = ts->getGlobal("$pref::skyRotationSpeed").toString();
-            speed = pref.empty() ? hook.getFloat("render.sky_rotation_speed")
-                                 : EyeCandy::skyRotationSpeed(pref);
-        }
+        if (auto* ts = Engine::instance().script().ts())
+            speed = EyeCandy::skyRotationSpeed(ts->getGlobal("$pref::skyRotationSpeed").toString());
         rotation.advance(speed, Engine::instance().timer().now());
         shader->setUniform("uSkyRotation", Point2F{std::cos(rotation.angle), std::sin(rotation.angle)});
     }
@@ -1615,7 +1775,10 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight) {
             cloudShader->setUniform("uCloudOpacity",cloudFade);
             // Cloud::updateCoord: offset += wind x speed x (elapsed ms / 32),
             // wrapped to [0, 1).
-            const float ticks = Engine::instance().game().gameTime() * 1000.0f / 32.0f;
+            const auto& game = Engine::instance().game();
+            const float scrollTime = modernLighting ? ModernLighting::sceneSeconds(game.isDemoPlaying(),
+                game.isLiveClient(), game.gameTime(), game.getDemoTime()) : game.gameTime();
+            const float ticks = scrollTime * 1000.0f / 32.0f;
             float windU = windY, windV = -windX;
             const float windLength = std::sqrt(windU * windU + windV * windV);
             if (windLength > 0.0f) { windU /= windLength; windV /= windLength; }
@@ -2210,6 +2373,10 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     if (shader) shader->setUniform("uShadowStrength", r.shadowsActive ? 0.6f : 0.0f);
     shader->setUniform("uDebugInterior", (int32_t)(cachedEnvFlag("TORCH_DIF_RED") ? 1 : 0));
     shader->setUniform("uInterior", (int32_t)(isInterior ? 1 : 0));
+    if (isInterior) {
+        shader->setUniform("uModernInterior", (int32_t)modernInteriorDraw);
+        if (modernInteriorDraw) shader->setUniform("uInteriorGroundBounce", modernTerrainBounce);
+    }
     shader->setUniform("uInteriorOutsideVisible", (int32_t)0);
     shader->setUniform("uShapeLightMode", (int32_t)lighting.mode);
     shader->setUniform("uShapeLightColor", Point3F{lighting.color.r, lighting.color.g, lighting.color.b});
@@ -2294,6 +2461,8 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
         if (shader) shader->setUniform("uTint", ColorF{1, 1, 1, alphaScale});
         if (shader) shader->setUniform("uInteriorOutsideVisible",
             (int32_t)(isInterior && mesh.interiorOutsideVisible ? 1 : 0));
+        if (shader && isInterior && modernInteriorDraw)
+            shader->setUniform("uInteriorFixture", (int32_t)mesh.interiorFixture);
         if (mi < skins.size() && skins[mi].hasSkin) {
             updateSkinnedMesh(mesh, skins[mi], nodeWorld, defaultTransforms);
             r.setModel(baseModel);
@@ -2510,6 +2679,8 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     glDisable(GL_BLEND);
     glCullFace(GL_BACK);
     glEnable(GL_CULL_FACE);
+    if (shader && isInterior && modernInteriorDraw)
+        shader->setUniform("uModernInterior", (int32_t)0);
     if (auto* fogShader = ShaderManager::getDefaultShader()) { fogShader->setUniform("uFogAdditive", (int32_t)0); fogShader->setUniform("uUVShift", Point3F{0, 0, 0}); }
     } catch (const std::exception& e) {
         fprintf(stderr, "DBG DTSShape::render EXCEPTION: %s\n", e.what());
@@ -2974,6 +3145,10 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
     shader->setUniform("uView", r.view);
     shader->setUniform("uCamPos", r.cameraPos);
     shader->setUniform("uInterior", (int32_t)(isInterior ? 1 : 0));
+    if (isInterior) {
+        shader->setUniform("uModernInterior", (int32_t)modernInteriorDraw);
+        if (modernInteriorDraw) shader->setUniform("uInteriorGroundBounce", modernTerrainBounce);
+    }
     if (shader) shader->setUniform("uShadowStrength", r.shadowsActive ? 0.6f : 0.0f);
     shader->setUniform("uShapeLightMode", (int32_t)lighting.mode);
     shader->setUniform("uShapeLightColor", Point3F{lighting.color.r, lighting.color.g, lighting.color.b});
@@ -3065,6 +3240,8 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
         mesh.setFrame(frame);
         if (shader) shader->setUniform("uInteriorOutsideVisible",
             (int32_t)(isInterior && mesh.interiorOutsideVisible ? 1 : 0));
+        if (shader && isInterior && modernInteriorDraw)
+            shader->setUniform("uInteriorFixture", (int32_t)mesh.interiorFixture);
         // Apply skinned mesh deformation if needed
         if (mi < skins.size() && skins[mi].hasSkin) {
             updateSkinnedMesh(mesh, skins[mi], nodeWorld, defaultTransforms);
@@ -3282,5 +3459,7 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
     glDisable(GL_BLEND);
     glCullFace(GL_BACK);
     glEnable(GL_CULL_FACE);
+    if (shader && isInterior && modernInteriorDraw)
+        shader->setUniform("uModernInterior", (int32_t)0);
     if (auto* fogShader = ShaderManager::getDefaultShader()) { fogShader->setUniform("uFogAdditive", (int32_t)0); fogShader->setUniform("uUVShift", Point3F{0, 0, 0}); }
 }

@@ -97,12 +97,16 @@ private:
     float monoScale = 1.0f;
     float rowH = 20, pad = 8;
     std::vector<Rect> clipStack;
+    std::string hoverHelp;
     float pxScale = 1.0f;
     int winPxH = 0;
 
     // Tabs and per-tab state
     int rightTab = 0, bottomTab = 0;
     float settingsScroll = 0, visionScroll = 0;
+    std::string skySpeedInput;
+    float lastSkySpeed = 0.5f;
+    bool skySpeedInvalid = false;
     // Objects
     std::unordered_set<std::string> expanded;
     std::string selected;
@@ -127,6 +131,8 @@ private:
     // a Torch port, mode 1 connects to another instance or server.
     int linkMode[2] = {0, 0};
     std::string linkHost[2], linkPort[2], linkPass[2];
+    std::string linkReadPass, linkError[2], linkInput[2];
+    float linkScroll[2] = {-1, -1}, linkOutput[2] = {};
     // Console
     std::vector<uint32_t> filtered;
     size_t scanned = 0;
@@ -177,13 +183,16 @@ private:
     void clipEnd();
     void applyClip(const Rect& a);
     bool pointerIn(const Rect& a) const;
+    void help(const Rect& a, const char* message);
+    void drawHelp(float width, float height);
     bool button(const Rect& a, const char* label, bool enabled = true);
     bool checkbox(const Rect& a, const char* label, bool& value);
     // Horizontal slider; true when the value changed. step > 0 snaps to it.
     bool slider(const Rect& a, const char* idText, float& value, float minimum, float maximum, float step);
     bool radio(const Rect& a, const char* label, int& value, int me);
     int tabBar(const Rect& a, const std::vector<std::string>& names, int active);
-    bool textField(const Rect& a, const char* id, std::string& value, const char* hint = "", bool masked = false);
+    bool textField(const Rect& a, const char* id, std::string& value, const char* hint = "", bool masked = false,
+                   bool rightAligned = false);
     void group(const Rect& a, const char* title);
     // Vertical scrollbar down the right edge of the viewport.
     void scrollBar(const Rect& track, float total, float visible, float& offset, const char* id);

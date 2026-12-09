@@ -181,8 +181,18 @@ controller slot when control is enabled. Close the controlling tab before
 connecting another. The read-only Vision feed is available without a token.
 Serve Vision only on trusted networks because it uses HTTP.
 
+When a browser falls behind, Vision skips stale draws while preserving ordered
+resource updates. It resumes with a current frame rather than replaying an
+ever-growing queue. This does not affect Torch's native rendering.
+
 The browser replays the same game draw calls on WebGL2, including snapshots for
-late connections. It is not a video stream. ReShade is suspended on both
+late connections. Large snapshots are sent in paced chunks so a slow browser
+can finish the initial load without being flooded by newer frames. Updated
+viewers reuse byte-identical texture uploads within a snapshot. The 32 MiB
+temporary cache now drops the least recently reused entries instead of
+clearing everything when it fills. The host still supports the earlier
+clear-all cache format and original inline uploads. This does not change
+texture quality or the native renderer. It is not a video stream. ReShade is suspended on both
 canvases while a browser streams the game. Changes in **Effects** still apply
 when the last viewer disconnects or you stop Vision. The tactical map alone
 does not suspend ReShade. Desktop-only effects such as wireframe and wide
@@ -250,6 +260,135 @@ Compute shader passes (`ComputeShader`, `DispatchSizeX/Y/Z`, `storage` textures,
 
 Not supported: ReShade add-ons (`.addon` DLLs use ReShade's Windows host API). Depth is re-encoded for ReShade's linearisation, which
 assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
+
+### Modern lighting (opt-in)
+
+In the Developer Panel (Pause), open **Settings → Render modifiers → Modern
+lighting**. Classic is the default. Modern adds subtle sky exposure, terrain
+sky fill and moving shadows from the first visible stock cloud layer. This is
+a rendering-only setting: the existing fog ranges, baked terrain shadows,
+sky rotation, and game data are unchanged. It respects the Sky and Clouds
+options and does not affect the commander map. The panel modifies
+`$pref::Torch::ModernLighting` directly; normal client preference export on exit
+saves it. Set it to `0` to restore Classic without restarting. In offline
+recordings, Modern cloud motion and its terrain shadow follow the playhead,
+as do the added water ripples, shoreline swash, grass, and tree sway.
+
+Modern also adds rippled sky reflections and terrain-aware shallows to normal
+water seen from above. Water levels, collision, underwater rendering, lava,
+quicksand, and Classic are unchanged. Without a loaded skybox the water keeps
+its stock environment map.
+
+Modern also brightens recognised DIF lamp lenses according to the active
+lightmap and adds a small amount of terrain-coloured bounce to exterior-facing
+surfaces near the ground. It does not change the baked, animated, or alarm
+lightmaps, and does not fill enclosed rooms with terrain light.
+
+Two extra checkboxes under **Render modifiers** are off by default and
+require Modern lighting. **Shadowed fog** samples the existing sun shadow map
+along the view ray; it varies illumination without changing mission fog
+ranges, density, or culling. It falls back to standard fog when dynamic
+shadows are unavailable. **Weather surfaces** adds rain wetness (not snow or
+sand) and brief lightning illumination driven by existing local strikes or
+decoded retail lightning events. The stock particle, bolt, thunder, and
+simulation paths are unchanged. Both options save on normal client exit.
+
+**Ground cover** is a separate opt-in under **Render modifiers**. It uses
+terrain materials to place short wind-animated grass and small stones, without
+new assets. Placement stays fixed for each mission as the camera moves or a
+recording seeks. Cover is render-only and does not draw during live connections
+or in the commander view. It needs Modern lighting, and saves on normal exit.
+
+**World post-processing** is off by default and requires Modern lighting. It
+adds a small exposure lift, a soft highlight rolloff and subtle bloom to the
+3D scene before the HUD and menus are drawn. It works in native OpenGL 3.3
+and Vision's WebGL2 player, including map previews and recordings. It uses
+the existing scene color (not an HDR render or automatic exposure) and is
+independent of the optional ReShade pipeline, which can still affect the HUD.
+The checkbox saves through normal client preferences.
+
+**Modern tree canopies** is a separate opt-in under **Render modifiers**.
+The existing lush tree models (`borg15`–`borg19`) get gentle, wind-driven sway
+that leaves their bases still, and soft backlighting on their leaf cards.
+No trees are planted or replaced; collision, authored placement, LOD and
+texture transparency stay stock. The effect requires Modern lighting and
+is limited to offline maps and recordings, not live connections or the
+commander view. The checkbox saves on normal exit.
+
+Terrain relief is optional per material. Place a tileable **128×128 RGBA PNG**
+next to the logical source texture in a mounted mod (or in that mod’s VL2).
+Name it "source.ext.torch-xxxxxxxx.surface.png", where "xxxxxxxx" is the
+lowercase ZIP/zlib CRC32 of the **actual resolved source file bytes**. For
+example, "textures/terrain/grass.png.torch-1a2b3c4d.surface.png".
+The channels are tangent-space normal X and Y (R/G, neutral 128, Y increases
+with texture V), roughness (B, 128 neutral), and height (A, 128 neutral).
+Channels are treated as data, not sRGB. Modern blends them using the original
+terrain splat weights and fades the detail with distance. Missing, mismatched,
+or invalid maps leave the stock surface in place. Reload the mission after
+adding or changing maps. No companion art is required or bundled.
+
+### Rendering smoke test (Linux)
+
+With the retail assets, Node.js with Puppeteer, Xvfb, xdotool, curl and Python 3
+installed, run this opt-in integration check from the repository root:
+
+```sh
+TORCH_PUPPETEER=/path/to/node_modules/puppeteer \
+  xvfb-run -a bash tests/modern_rendering_smoke.sh build/torch /path/to/Tribes2/base
+```
+
+It exercises the full Modern stack on RiverDance, Classic bypass, a stalled
+Vision viewer and a window resize. The fixture only opens loopback listeners
+and uses temporary preferences and synthetic terrain detail. Set
+`TORCH_KEEP_RENDER_SMOKE=1` to keep its native screenshots and log. Pass a
+retail 25034 recording as a third argument to instead check Modern cloud and
+water timing across a pause and backward seek. Use a recording at least 12
+seconds long with visible moving clouds; set `TORCH_REPLAY_REQUIRE_WATER=1`
+for a water fixture such as Damnation. Set `TORCH_SNAPSHOT_STRESS=1` to
+withhold the browser's initial replay acknowledgements and check that only a
+small batch arrives before it responds. `TORCH_SNAPSHOT_LEGACY=1` tests the
+older viewer behavior without replay acknowledgements or texture references.
+Set `TORCH_SNAPSHOT_REQUIRE_TEXTURE_REFS=1` with the stress test to verify
+that the compact snapshot format is used, and
+`TORCH_SNAPSHOT_REQUIRE_EVICTIONS=1` to check that entries were evicted.
+`TORCH_SNAPSHOT_CLEAR=1` tests the earlier clear-all cache protocol instead.
+Use `TORCH_SNAPSHOT_MIXED=1` instead of the other snapshot modes to open
+all three protocol versions together on a recording such as Damnation. It checks that both older viewers
+finish loading while the newest is stalled, then verifies recovery and seeking
+in the newest viewer. With the rainy Damnation fixture, set
+`TORCH_REPLAY_REQUIRE_SPRITES=1` to verify that batched sprite draws resume.
+
+### Native rendering benchmark (Linux)
+
+Use the same fixed RiverDance fixture to compare Classic, Modern, and the
+individual add-ons without running Vision. The fixture includes synthetic terrain
+detail maps and rain. Set `TORCH_BENCH_STOCK=1` to omit those companion maps.
+The benchmark starts offscreen, so it won't open a desktop window:
+
+```sh
+TORCH_RENDER_BENCH=1 bash tests/modern_rendering_smoke.sh build/torch /path/to/Tribes2/base
+```
+
+It prints the renderer and median/95th-percentile frame intervals at 1920×1080.
+Each sample waits for OpenGL to finish before presentation; that wait is counted
+under `swap`, not `render`. Use `TORCH_BENCH_WIDTH` and `TORCH_BENCH_HEIGHT`
+to set a different resolution and `TORCH_KEEP_RENDER_SMOKE=1` to retain the
+raw CSV. For a short Classic/Modern comparison, set
+`TORCH_BENCH_ORDER=classic,all,all,classic`. Compare runs on the same driver,
+resolution, and fixture with no other renderer competing for the GPU.
+
+To time just the world post-processing pass on a deterministic synthetic
+image, without loading a map, build `torch_world_post_test` and run:
+
+```sh
+SDL_VIDEODRIVER=offscreen build/torch_world_post_test --benchmark
+```
+
+This reports GPU time for the color copy, bloom, and color grade together at
+1080p, an odd viewport size, and 4K. The normal test still checks the viewport,
+depth/stencil state, and multisample resolve. Run with `--fingerprint` instead
+to compare the test fixture’s RGBA output before and after a change on the same
+driver.
 
 ## Spectator tools and performance options
 
@@ -513,6 +652,56 @@ explicit Demo-mode client, while `isDemoPlaying()` is true only during `.rec`
 playback. Selecting another build with `-t2-build` updates the build identifier,
 demo tag, and DSO marker; it does not by itself add support for that build's
 network packet or script-bytecode formats.
+
+### Remote console and script debugger
+
+Open the Developer Panel with **Pause**, then choose **Telnet** or **Debugger**.
+In **Connect** mode, enter the host, port, and password of a running retail
+Tribes 2 or Torch client/server. Enable its listener with the normal
+TorqueScript commands in its local console:
+
+```ts
+telnetSetParameters(28010, "console-password", "read-only-password");
+dbgSetParameters(28011, "debugger-password");
+```
+
+On Torch, the optional read-only password receives console output but cannot
+execute commands, and a port of 0 stops the listener. Use distinct, nonempty
+passwords. In Torch's **Listen** mode, existing Telnet and TorqueScript debugger
+tools can connect without changes. The debugger tab shows the remote stack
+when paused and provides Continue and step controls. The command field also
+accepts the retail commands, for example:
+
+```text
+FILELIST
+BREAKLIST scripts/example.cs
+BRKSET scripts/example.cs 42 false 0 true
+EVAL watch 0 %value
+CONTINUE
+```
+
+Debugger frame 0 is the current frame; frame 1 is its caller. Setting a
+breakpoint does not execute the script. Trigger the code normally, or use a
+debugger console command (`CEVAL`) when appropriate.
+
+#### Connect securely with SSH
+
+These retail protocols do not encrypt passwords or commands. Torch listens on
+`127.0.0.1` by default. If the machine running the listener already has SSH
+access, run this on the machine running your console or debugger tool:
+
+```sh
+ssh -N -L 127.0.0.1:28010:127.0.0.1:28010 \
+       -L 127.0.0.1:28011:127.0.0.1:28011 user@game-host
+```
+
+Keep the SSH session open and point Torch, your Telnet client, or your existing
+debugger at `127.0.0.1` on the forwarded port. SSH carries the unchanged retail
+protocol inside the tunnel; Torch does not run an SSH server. When tunneling to
+a stock Tribes 2 host, firewall its legacy ports from untrusted networks as
+well. For direct legacy access on a trusted LAN, Torch's script entry points
+honor an explicit local IPv4 address set in `$Torch::RemoteDebugBind` before
+enabling the listener. The Developer Panel always listens on loopback.
 
 ### Compiling TorqueScript
 

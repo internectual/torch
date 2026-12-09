@@ -63,6 +63,13 @@
 #include "game/sky_parity.h"
 #include <SDL3/SDL.h>
 #include "render/renderer.h"
+#include "render/modern_interior.h"
+#include "render/modern_weather.h"
+#include "render/modern_ground_cover.h"
+#include "render/modern_canopy.h"
+#include "render/modern_lighting.h"
+#include "render/world_post.h"
+#include "render/fog_math.h"
 #include "render/dts_animation.h"
 #include "render/texture_frames.h"
 #include "render/shader.h"
@@ -1900,6 +1907,7 @@ void World::cleanupMission() {
     }
     ScriptEngine::instance().clearMissionObjects();
     clearEffects();
+    groundCover.reset();
     terrainBlock.reset();
     skyBox.reset();
     Engine::instance().renderer().clearMissingTextureCache();
@@ -2009,6 +2017,8 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
 
     // A mission load replaces the native scene graph. Do not let static world
     // geometry or terrain from the previous mission survive a transition.
+    groundCover.reset();
+    groundCoverSeed = GroundCover::missionSeed(mapName ? mapName : misPath.c_str());
     terrainBlock.reset();
     skyBox.reset();
     if (SDL_GL_GetCurrentContext()) {
@@ -4465,6 +4475,84 @@ void World::render(const Point3F& cameraPos, float dt) {
     // Render sky first (behind everything, depth writes off); the commander
     // map's pass (renderScene(TerrainObjectType | InteriorObjectType |
     // WaterObjectType)) has none.
+    auto* lightingScript = Engine::instance().script().ts();
+    const bool modernLighting = !commanderPass && lightingScript &&
+        lightingScript->getGlobal("$pref::Torch::ModernLighting").toBool();
+    const bool modernCanopies = ModernCanopy::allowed(modernLighting,
+        modernLighting && lightingScript->getGlobal(ModernCanopy::preference).toBool(),
+        commanderPass, game.isLiveClient() || game.isConnected());
+    const float modernClock = ModernLighting::sceneSeconds(game.isDemoPlaying(), game.isLiveClient(),
+                                                            game.gameTime(), game.getDemoTime());
+    const bool modernWeather = modernLighting &&
+        lightingScript->getGlobal("$pref::Torch::WeatherSurfaces").toBool();
+    const bool shadowedFog = modernLighting && fog.enabled && !game.isMapperMode() &&
+        r.shadowsActive && r.shadowDepthTex &&
+        lightingScript->getGlobal("$pref::Torch::ShadowedFog").toBool();
+    const float wet = modernWeather
+        ? ModernWeather::rainCoverage(precipitation.active, precipitation.visible,
+                                      precipitation.type, precipitation.percentage) : 0.0f;
+    Point3F flashPosition{}, flashColor{};
+    float flashRadius = 180.0f, flashScore = 0.0f;
+    auto flash = [&](Point3F pos, ColorF color, float radius, float amount) {
+        if (!std::isfinite(color.r) || !std::isfinite(color.g) || !std::isfinite(color.b)) return;
+        const float score = amount * ModernWeather::flashFalloff(pos, cameraPos, radius * 1.6f);
+        if (score <= flashScore) return;
+        flashScore = score;
+        flashPosition = pos;
+        flashRadius = radius;
+        flashColor = {0.23f * amount * std::clamp(color.r, 0.0f, 1.0f),
+                      0.23f * amount * std::clamp(color.g, 0.0f, 1.0f),
+                      0.23f * amount * std::clamp(color.b, 0.0f, 1.0f)};
+    };
+    // Script-triggered strikes can arrive between the simulation and
+    // render clocks. Start the display pulse on the first eligible frame
+    // instead of letting a slow frame consume it before it can be drawn.
+    if (scriptedWeatherFlashPending && !commanderPass) {
+        weatherFlash.started = game.gameTime();
+        scriptedWeatherFlashPending = false;
+    }
+    if (modernWeather && lightningEnabled) {
+        if (weatherFlash.started >= 0.0f)
+            flash(weatherFlash.origin, weatherFlash.color, weatherFlash.radius,
+                  ModernWeather::flashEnvelope(game.gameTime() - weatherFlash.started));
+        if (!game.isDemoPlaying() && !game.isLiveClient()) {
+            for (const auto& bolt : effectLightnings) {
+                if (!bolt.enabled || bolt.life <= 0.0f) continue;
+                Point3F origin{bolt.end.x, bolt.end.y + 16.0f, bolt.end.z};
+                // Light the ground beneath the visible bolt, without changing
+                // its stock endpoints. The sky pulse reaches across the storm,
+                // not merely across its authored target-selection radius.
+                if (terrainBlock.loaded && terrainBlock.contains(origin.x, origin.z))
+                    origin.y = terrainBlock.sampleHeight(origin.x, origin.z) + 16.0f;
+                const float span = std::max(std::fabs(bolt.scale.x), std::fabs(bolt.scale.y));
+                flash(origin, bolt.color, std::clamp(140.0f + 0.36f * span, 120.0f, 440.0f),
+                      ModernWeather::flashEnvelope(0.12f - bolt.life));
+            }
+        }
+    }
+    if (shadowedFog) {
+        glActiveTexture(GL_TEXTURE5);
+        glBindTexture(GL_TEXTURE_2D, r.shadowDepthTex);
+        glActiveTexture(GL_TEXTURE0);
+    }
+    for (auto* program : {ShaderManager::getDefaultShader(), ShaderManager::getTerrainShader(),
+                          ShaderManager::getWaterShader()}) {
+        if (!program) continue;
+        program->bind();
+        program->setUniform("uShadowMap", (int32_t)5);
+        program->setUniform("uShadowedFog", (int32_t)shadowedFog);
+        if (shadowedFog) program->setUniform("uShadowMatrix", r.shadowMatrix());
+        program->setUniform("uWeatherWet", wet);
+        program->setUniform("uWeatherFlash", flashColor);
+        if (flashScore > 0.0f) {
+            program->setUniform("uWeatherFlashOrigin", flashPosition);
+            program->setUniform("uWeatherFlashRadius", flashRadius);
+        }
+    }
+    if (auto* sky = ShaderManager::getSkyShader()) {
+        sky->bind();
+        sky->setUniform("uSkyFlash", flashScore * 0.12f);
+    }
     if (!commanderPass) {
     glDepthMask(GL_FALSE);
     skyBox.fogColor = fog.color;
@@ -4479,7 +4567,7 @@ void World::render(const Point3F& cameraPos, float dt) {
     for (const auto& volume : fogVolumes)
         skyBox.fogVolumes.push_back({volume.visibleDistance, volume.minHeight,
                                      volume.maxHeight, volume.percentage});
-    skyBox.render(r.view, r.projection, cameraPos.y);
+    skyBox.render(r.view, r.projection, cameraPos.y, modernLighting);
     glDepthMask(GL_TRUE);
     }
 
@@ -4501,7 +4589,40 @@ void World::render(const Point3F& cameraPos, float dt) {
         Point3F terrainLight = sunLightDirUsed ? sunLightDir : Point3F{0.5f, 0.7f, 0.5f};
         bool mapperNoFog = Engine::instance().game().isMapperMode() || commanderPass;
         terrainBlock.render(cameraPos, fog.enabled && !mapperNoFog, fog.color, fog.density, &terrainLight,
-                            sunColorUsed ? &sunColor : nullptr, &sunAmbient, effectiveFogStart, effectiveFogEnd);
+                            sunColorUsed ? &sunColor : nullptr, &sunAmbient, effectiveFogStart, effectiveFogEnd,
+                            modernLighting ? &skyBox : nullptr);
+        const bool coverRequested = modernLighting &&
+            lightingScript->getGlobal("$pref::Torch::GroundCover").toBool();
+        if (GroundCover::allowed(modernLighting, coverRequested, commanderPass,
+                                game.isLiveClient() || game.isConnected())) {
+            if (!groundCover) groundCover = std::make_unique<GroundCover::Pass>(groundCoverSeed);
+            ColorF air[3]{};
+            for (size_t i = 0; i < 3 && i < fogVolumes.size(); ++i) {
+                const auto& band = fogVolumes[i];
+                if (fogVolumeIsUsable({band.visibleDistance, band.minHeight, band.maxHeight, band.percentage}))
+                    air[i] = {band.visibleDistance > 0.0f ? 1.0f / band.visibleDistance : 0.0f,
+                              band.minHeight, band.maxHeight, std::clamp(band.percentage, 0.0f, 1.0f)};
+            }
+            float windLength = std::hypot(skyBox.windX, skyBox.windY);
+            Point2F breeze{0.4f, 0.13f};
+            if (windLength > 1e-3f && std::isfinite(windLength)) {
+                const float gain = std::min(windLength, 1.8f) / windLength;
+                breeze = {skyBox.windX * gain, -skyBox.windY * gain};
+            }
+            groundCover->draw(r, terrainBlock, cameraPos, terrainLight, sunAmbient, sunColor,
+                              fog.enabled && !mapperNoFog, fog.color, effectiveFogStart,
+                              effectiveFogEnd, air, breeze,
+                              modernClock,
+                              [&](Point3F at) {
+                // No decorative cover inside lakes or through DIF floors.
+                if (waterSurfaceAt(at.x, -at.z) >= at.y - 0.12f) return true;
+                if (lightProbeTris.empty()) return false;
+                float hitTime;
+                Point3F hit, normal;
+                return lightProbeGrid.raycast(lightProbeTris, {at.x, at.y + 0.08f, at.z},
+                                             {0, 1, 0}, 14.0f, hitTime, hit, normal);
+            });
+        }
     }
 
     if (profileDemo) {
@@ -4636,7 +4757,7 @@ void World::render(const Point3F& cameraPos, float dt) {
         // translucent world geometry on the far side of this boundary.
         if (!waterRendered && obj.translucent) {
             r.flushSpriteBatch();
-            renderWater();
+            renderWater(modernLighting);
             waterRendered = true;
         }
         if (obj.itemPickup && !obj.itemActive) continue;
@@ -4781,13 +4902,55 @@ void World::render(const Point3F& cameraPos, float dt) {
                 lighting.prepare(*obj.shape, Engine::instance().game().gameTime());
                 obj.shape->interiorLightingInstance = &lighting;
             }
+            if (obj.shape->isInterior) {
+                obj.shape->modernInteriorDraw = modernLighting;
+                obj.shape->modernTerrainBounce = {0, 0, 0, 0};
+                if (modernLighting && terrainBlock.loaded) {
+                    // Sample around the footprint so a building's own baked
+                    // shadow doesn't black out the light from adjacent ground.
+                    const float offset = std::clamp(obj.shape->boundsRadius() * 0.7f, 6.0f, 36.0f);
+                    const Point3F neighbors[] = {{offset,0,0}, {-offset,0,0}, {0,0,offset}, {0,0,-offset}};
+                    ColorF bounce{0, 0, 0, 0};
+                    int count = 0;
+                    for (const auto& d : neighbors) {
+                        const float x = pos.x + d.x, z = pos.z + d.z;
+                        if (!terrainBlock.contains(x, z) || terrainBlock.isEmptySquare(x, z)) continue;
+                        const ColorF sample = ModernInterior::terrainBounce(terrainBlock.sampleBounceTint(x, z),
+                            terrainBlock.sampleHeight(x, z), terrainBlock.sampleLightmapNdotL(x, z), sunColor, sunAmbient);
+                        bounce.r += sample.r; bounce.g += sample.g; bounce.b += sample.b; bounce.a += sample.a;
+                        ++count;
+                    }
+                    if (count) obj.shape->modernTerrainBounce = {bounce.r / count, bounce.g / count,
+                                                                  bounce.b / count, bounce.a / count};
+                }
+            }
+            // Draw only existing stock tree shapes, with their original
+            // transform/culling/LOD. No collision, animation thread or ghost
+            // state is changed; the shader scope ends before the next object.
+            ColorF canopy{};
+            if (modernCanopies && obj.tsStatic && obj.shape->nativeDTS && obj.shape->hasHeaderBounds &&
+                obj.animName.empty() && ModernCanopy::nativeLushTree(obj.shapeName) &&
+                std::any_of(obj.shape->materialNames.begin(), obj.shape->materialNames.end(),
+                            ModernCanopy::nativeFoliageSlot)) {
+                canopy = ModernCanopy::drawParams(model * obj.shape->upOrientation(),
+                    obj.shape->headerBoundsMin, obj.shape->headerBoundsMax, getTorchWindVelocity(), modernClock);
+            }
+            if (canopy.a > 0.0f) {
+                defShader->bind();
+                defShader->setUniform("uModernCanopy", canopy);
+            }
             const int requestedDetail=obj.interiorDetailLevel>=0?obj.interiorDetailLevel:DTSShape::SelectDetail;
             if (!obj.animName.empty())
                 obj.shape->renderAnimation(obj.animName.c_str(), obj.animTime, nullptr, 0,
                                            requestedDetail);
             else
                 obj.shape->render(requestedDetail);
+            if (canopy.a > 0.0f) {
+                defShader->bind();
+                defShader->setUniform("uModernCanopy", ColorF{});
+            }
             obj.shape->interiorLightingInstance = nullptr;
+            obj.shape->modernInteriorDraw = false;
             for (auto& [index,texture]:interiorSkinRestore) {
                 obj.shape->materialTextures[index].destroy();
                 obj.shape->materialTextures[index]=std::move(texture);
@@ -4997,7 +5160,7 @@ void World::render(const Point3F& cameraPos, float dt) {
     if (commanderPass) {
         if (!waterRendered) {
             r.flushSpriteBatch();
-            renderWater();
+            renderWater(modernLighting);
         }
         return;
     }
@@ -5090,7 +5253,7 @@ skip_grid:
 
     if (!waterRendered) {
         r.flushSpriteBatch();
-        renderWater();
+        renderWater(modernLighting);
     }
 
     // Render projectiles as sprites after the water transition.
@@ -6434,6 +6597,8 @@ void World::clearEffects() {
     effectExplosionShapes.clear();
     effectDecals.clear();
     effectLightnings.clear();
+    weatherFlash = {};
+    scriptedWeatherFlashPending = false;
     effectLights.clear();
     effectCameraShakes.clear();
 }
@@ -7319,9 +7484,19 @@ bool World::setPrecipitationBox(float width, float height) {
     return true;
 }
 
+void World::noteWeatherStrike(Point3F position, ColorF color, float radius, float now) {
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z) ||
+        !std::isfinite(now) || !std::isfinite(radius)) return;
+    weatherFlash = {position, color, now, std::clamp(radius, 60.0f, 440.0f)};
+}
+
 bool World::setLightningEnabled(bool enabled) {
     lightningEnabled = enabled;
-    if (!enabled) for (auto& lightning : effectLightnings) lightning.life = 0.0f;
+    if (!enabled) {
+        for (auto& lightning : effectLightnings) lightning.life = 0.0f;
+        weatherFlash = {};
+        scriptedWeatherFlashPending = false;
+    }
     return true;
 }
 
@@ -7332,6 +7507,14 @@ bool World::strikeLightning() {
         if (!lightning.enabled) continue;
         lightning.age = lightning.nextStrike;
         lightning.nextStrike = 0.0f;
+        if (!struck) {
+            Point3F origin = lightning.pos;
+            if (terrainBlock.loaded && terrainBlock.contains(origin.x, origin.z))
+                origin.y = terrainBlock.sampleHeight(origin.x, origin.z) + 16.0f;
+            const float span = std::max(std::fabs(lightning.scale.x), std::fabs(lightning.scale.y));
+            noteWeatherStrike(origin, lightning.color, 140.0f + 0.36f * span, 0.0f);
+            scriptedWeatherFlashPending = true;
+        }
         struck = true;
     }
     return struck;
@@ -7469,12 +7652,14 @@ void World::renderPrecipitation() {
     }
 }
 
-void World::renderWater() {
+void World::renderWater(bool modernLighting) {
     if (waterBodies.empty()) return;
 
     auto& r = Engine::instance().renderer();
-    // fluid::m_Seconds runs on the platform's virtual clock.
-    const float seconds = Engine::instance().game().gameTime();
+    // Keep the stock compositor and water waves on the platform clock.
+    // Only the added reflection ripples and shoreline swash are replay-timed.
+    const auto& game = Engine::instance().game();
+    const float seconds = game.gameTime();
     const Point3F cam = r.cameraPos;
     // The eye in fluid space: Torque XY + 1024.
     const Point3F eye{cam.x + 1024.0f, -cam.z + 1024.0f, cam.y};
@@ -7486,7 +7671,38 @@ void World::renderWater() {
     waterShdr->setUniform("uView", r.view);
     waterShdr->setUniform("uCamPos", cam);
     waterShdr->setUniform("uSeconds", seconds);
+    if (modernLighting)
+        waterShdr->setUniform("uModernSeconds", ModernLighting::sceneSeconds(game.isDemoPlaying(),
+            game.isLiveClient(), seconds, game.getDemoTime()));
     waterShdr->setUniform("uEye", eye);
+    waterShdr->setUniform("uWaterSky", (int32_t)2);
+    waterShdr->setUniform("uShoreHeights", (int32_t)3);
+    const bool reflectSky = modernLighting && skyBox.loaded && skyBox.cubemap &&
+                            skyBox.useSkyTextures && skyBox.prefSkyOn;
+    if (reflectSky) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_CUBE_MAP, skyBox.cubemap);
+        waterShdr->setUniform("uReflectionRotation",
+            Point2F{std::cos(skyBox.rotation.angle), std::sin(skyBox.rotation.angle)});
+    }
+    waterShdr->setUniform("uReflectSky", (int32_t)reflectSky);
+    const bool shoreHeights = modernLighting && terrainBlock.prepareShoreHeights();
+    if (shoreHeights) {
+        terrainBlock.shoreHeights.bind(3);
+        waterShdr->setUniform("uTerrainGrid",
+            Point3F{terrainBlock.worldOffset.x, terrainBlock.worldOffset.z, terrainBlock.squareSize});
+        waterShdr->setUniform("uHeightDecode",
+            Point2F{terrainBlock.shoreHeightLow, terrainBlock.shoreHeightSpan});
+        const float span = terrainBlock.size * terrainBlock.squareSize;
+        const auto& blocks = terrainBlock.repeatBlocks;
+        waterShdr->setUniform("uShoreBounds",
+            ColorF{terrainBlock.worldOffset.x + blocks[0] * span,
+                   terrainBlock.worldOffset.z + (blocks[2] - 1) * span,
+                   terrainBlock.worldOffset.x + (blocks[1] + 1) * span,
+                   terrainBlock.worldOffset.z + blocks[3] * span});
+    }
+    waterShdr->setUniform("uUseShoreHeights", (int32_t)shoreHeights);
+    glActiveTexture(GL_TEXTURE0);
     for (int i = 0; i < 3; ++i) {
         ColorF packed{};
         if (i < (int)fogVolumes.size() && fogVolumes[i].visibleDistance > 0.0f) {
@@ -7585,6 +7801,14 @@ void World::renderWater() {
         const float waveFactor = body.waveMagnitude * 0.25f;
         const float surfaceAtEye = body.level +
             (std::sin(eye.x * 0.05f + seconds) + std::sin(eye.y * 0.05f + seconds)) * waveFactor;
+        // Lava, quicksand, wireframe inspection, and underwater views retain
+        // the original compositor. These additions never affect fluid state.
+        const bool modernWater = modernLighting && body.liquidType >= 0 && body.liquidType <= 3
+                                 && !body.wireframe && eye.z > surfaceAtEye && opacity > 0.0f;
+        waterShdr->setUniform("uModernWater", (int32_t)modernWater);
+        if (modernWater)
+            waterShdr->setUniform("uShoreWidth", body.shoreDepth > 0.0f
+                ? std::clamp(body.shoreDepth, 0.75f, 8.0f) : 2.5f);
         waterShdr->setUniform("uSurfaceZ", body.level);
         waterShdr->setUniform("uWaveFactor", waveFactor);
         waterShdr->setUniform("uOpacity", opacity);
@@ -8555,6 +8779,38 @@ void Game::update(float dt) {
                         // GravityEvent::process: the server connection's
                         // gravity becomes the client's.
                         if (ev.hasGravity) setGravity(ev.gravity);
+                        if (w && ev.lightningSource >= 0) {
+                            const auto& ghosts = demoParser->getGhostTracker();
+                            const auto* storm = ghosts.getGhost(ev.lightningSource);
+                            if (storm && ghostClassIs(storm->className, "Lightning")) {
+                                auto field = [&](const char* fieldName) -> std::string {
+                                    for (const auto& [key, value] : storm->sceneProps)
+                                        if (key == fieldName) return value;
+                                    return {};
+                                };
+                                const std::string location = field("position");
+                                if (!location.empty()) {
+                                    const Point3F extent = parsePos(field("scale"));
+                                    Point3F strike = ModernWeather::strikeOrigin(
+                                        Math::torquePointToYUp(parsePos(location)), extent,
+                                        ev.lightningX, ev.lightningY);
+                                    if (w->terrain()->contains(strike.x, strike.z))
+                                        strike.y = w->terrain()->sampleHeight(strike.x, strike.z) + 16.0f;
+                                    const auto* target = ev.lightningTarget >= 0
+                                        ? ghosts.getGhost(ev.lightningTarget) : nullptr;
+                                    if (target && target->hasPosition) {
+                                        strike = Math::torquePointToYUp({target->renderPos.x,
+                                            target->renderPos.y, target->renderPos.z});
+                                        strike.y += 12.0f;
+                                    }
+                                    ColorF color{0.84f, 0.90f, 1.0f, 1.0f};
+                                    const auto paint = field("color");
+                                    if (!paint.empty()) std::sscanf(paint.c_str(), "%f %f %f", &color.r, &color.g, &color.b);
+                                    w->noteWeatherStrike(strike, color, 140.0f + 0.36f * std::max(extent.x, extent.y),
+                                                         gameTime());
+                                }
+                            }
+                        }
                         // Handle audio events
                         if (ev.directAudioProfile && ev.audioProfileId >= 0) {
                             auto& audio = Engine::instance().audio();
@@ -12960,6 +13216,16 @@ void Game::render(float dt) {
     }
     if (eng.hasGuiRenderer())
         eng.guiRenderer().captureCommanderTv(commanderFeed);
+    // Grade the completed world color only, never an offscreen monitor, a
+    // commander feed, or the HUD/GUI (including translucent HUD elements).
+    if (w && worldShown && !commanderFeed && !shapeViewerActive && !testShapeLoaded) {
+        if (auto* ts = eng.script().ts(); ts &&
+            ts->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+            ts->getGlobal(WorldPost::preference).toBool()) {
+            r.flushSpriteBatch();
+            WorldPost::render();
+        }
+    }
     // The HUD switches to its 2D projection, so it draws after every 3D
     // pass (world, demo and live ghosts).
     // Several world renderers change the blend function for additive passes;

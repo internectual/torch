@@ -180,6 +180,7 @@ set(TORCH_ENGINE_SOURCES
     src/script/script_engine.cpp
     src/script/console_extras.cpp
     src/script/remote_debug.cpp
+    src/script/remote_link.cpp
     src/game/show_tool.cpp
     src/script/render_modifiers.cpp
     src/postfx/postfx_runtime.cpp
@@ -223,6 +224,8 @@ set(TORCH_ENGINE_SOURCES
     src/render/mesh.cpp
     src/render/terrain.cpp
     src/render/terrain_holes.cpp
+    src/render/modern_ground_cover.cpp
+    src/render/world_post.cpp
     src/render/font.cpp
     src/render/sky.cpp
     src/render/dts_loader.cpp
@@ -728,6 +731,14 @@ torch_add_unit_test(torch_menu_parity_test torch_menu_parity tests/menu_parity_t
 torch_add_unit_test(torch_item_visibility_test torch_item_visibility
     tests/item_visibility_test.cpp)
 
+add_executable(torch_remote_link_probe tests/remote_link_probe.cpp src/script/remote_link.cpp)
+target_include_directories(torch_remote_link_probe PRIVATE src)
+target_link_libraries(torch_remote_link_probe PRIVATE Threads::Threads)
+add_test(NAME torch_remote_interop
+    COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/remote_interop_test.py
+        $<TARGET_FILE:torch_remote_link_probe> $<TARGET_FILE:torch_server>)
+set_tests_properties(torch_remote_interop PROPERTIES TIMEOUT 105)
+
 add_test(NAME torch_runtime_lifecycle
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_lifecycle_test.sh
         $<TARGET_FILE:torch> $<TARGET_FILE:torch_server>)
@@ -826,6 +837,17 @@ target_link_libraries(torch_dts_triggers_test PRIVATE PkgConfig::GLEW OpenGL::GL
 torch_add_unit_test(torch_remote_command_test torch_remote_command tests/remote_command_test.cpp)
 
 torch_add_unit_test(torch_eye_candy_test torch_eye_candy tests/eye_candy_test.cpp)
+torch_add_unit_test(torch_snapshot_texture_cache_test torch_snapshot_texture_cache
+    tests/snapshot_texture_cache_test.cpp)
+torch_add_unit_test(torch_modern_canopy_test torch_modern_canopy
+    tests/modern_canopy_test.cpp src/core/math.cpp)
+torch_add_unit_test(torch_world_post_test torch_world_post
+    tests/world_post_test.cpp tests/console_stub.cpp src/render/world_post.cpp
+    src/vision/gl_stream.cpp src/vision/gl_proto.cpp)
+target_link_libraries(torch_world_post_test PRIVATE PkgConfig::SDL3 PkgConfig::GLEW
+    OpenGL::GL ZLIB::ZLIB Threads::Threads)
+set_tests_properties(torch_world_post PROPERTIES
+    ENVIRONMENT "SDL_VIDEODRIVER=offscreen" SKIP_RETURN_CODE 77 TIMEOUT 15)
 torch_add_unit_test(torch_render_rules_test torch_render_rules tests/render_rules_test.cpp)
 torch_add_unit_test(torch_object_cull_test torch_object_cull tests/object_cull_test.cpp)
 torch_add_unit_test(torch_view_screen_test torch_view_screen tests/view_screen_test.cpp)

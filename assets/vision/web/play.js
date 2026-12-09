@@ -20,12 +20,19 @@ const SCRATCH_UNIT = Math.min(31, gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_
 
 // ---- the mirror's objects, by the native ids torch uses ---------------------------------
 const texInfo = new Map();
+const snapshotTextureData = new Map();
+let snapshotTextureBytes = 0;
+const snapshotTextureBudget = 32 * 1024 * 1024;
+function clearSnapshotTextures() {
+    snapshotTextureData.clear();
+    snapshotTextureBytes = 0;
+}
 const tex = new Map(), buf = new Map(), vao = new Map(), fbo = new Map(), rbo = new Map(), smp = new Map(), shd = new Map(), prg = new Map();
 const cur = { unit: 0, elem0: null, vao: null, array: null, drawFbo: null, readFbo: null, program: null, rbo: null };
 let suppress = false;
 const warned = new Set();
 const warn = (key, text) => { if (!warned.has(key)) { warned.add(key); console.warn('torch player:', text); } };
-const stats = { frames: 0, ops: 0, bytes: 0, glErrors: 0 };
+const stats = { frames: 0, ops: 0, bytes: 0, glErrors: 0, textureReferences: 0, textureEvictions: 0 };
 
 const T2D = 0x0DE1, TCUBE = 0x8513;
 const obj = (map, id) => (id ? map.get(id) || null : null);
@@ -153,6 +160,9 @@ const handlers = {
     BindSampler(unit, id) { gl.bindSampler(unit, obj(smp, id)); },
     BindBufferBase(t, i, id) { gl.bindBufferBase(t, i, obj(buf, id)); },
     DrawArrays(m, first, n) { if (!suppress && cur.program) gl.drawArrays(m, first, n); },
+    DrawArraysInstanced(m, first, n, instances) {
+        if (!suppress && cur.program) gl.drawArraysInstanced(m, first, n, instances);
+    },
     DrawElements(m, n, t, off) { if (!suppress && cur.program) gl.drawElements(m, n, t, off); },
     BlitFramebuffer(a, b, c, d, e, f, g, h, mask, filter) { if (!suppress) gl.blitFramebuffer(a, b, c, d, e, f, g, h, mask >>> 0, filter); },
     CopyTexSubImage2D(t, l, xo, yo, x, y, w, h) { if (!suppress) gl.copyTexSubImage2D(t, l, xo, yo, x, y, w, h); },
@@ -194,6 +204,36 @@ const handlers = {
         const f = fixFormat(internal, format, type);
         { let ti = texInfo.get(id); if (!ti) texInfo.set(id, ti = { levels: {} }); ti.levels[target + ':' + level] = [w, h, internal, data.length]; }
         withTexture(id, target, () => gl.texImage2D(target, level, f.internal, w, h, 0, f.format, f.type, pixelArray(data, f.type, type, internal)));
+    },
+    SnapshotTexData(key, data) {
+        if (snapshotTextureData.has(key) || data.length > snapshotTextureBudget - snapshotTextureBytes) {
+            stats.glErrors++;
+            console.error('Torch Vision: invalid snapshot texture cache entry', key);
+            return;
+        }
+        // Own just the bytes we need, not the rest of the decoded packet.
+        snapshotTextureData.set(key, data.slice());
+        snapshotTextureBytes += data.length;
+    },
+    SnapshotTexImage2D(id, target, level, internal, w, h, border, format, type, key) {
+        const data = snapshotTextureData.get(key);
+        if (!data) {
+            stats.glErrors++;
+            console.error('Torch Vision: missing snapshot texture data', key);
+            return;
+        }
+        handlers.TexImage2D(id, target, level, internal, w, h, border, format, type, data);
+        stats.textureReferences++;
+    },
+    SnapshotTexClear() { clearSnapshotTextures(); },
+    SnapshotTexDrop(keys) {
+        for (const key of keys) {
+            const data = snapshotTextureData.get(key);
+            if (!data) continue;
+            snapshotTextureBytes -= data.length;
+            snapshotTextureData.delete(key);
+            stats.textureEvictions++;
+        }
     },
     TexSubImage2D(id, target, level, x, y, w, h, format, type, data) {
         const f = fixFormat(0, format, type);
@@ -256,6 +296,7 @@ const handlers = {
         withVao(v, () => { gl.bindBuffer(gl.ARRAY_BUFFER, obj(buf, b)); gl.vertexAttribPointer(idx, size, type, !!norm, stride, offset); });
     },
     EnableVertexAttrib(v, idx) { withVao(v, () => gl.enableVertexAttribArray(idx)); },
+    VertexAttribDivisor(v, idx, divisor) { withVao(v, () => gl.vertexAttribDivisor(idx, divisor)); },
     DisableVertexAttrib(v, idx) { withVao(v, () => gl.disableVertexAttribArray(idx)); },
     VaoElementBuffer(v, b) { withVao(v, () => gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, obj(buf, b))); },
     Uniform(p, loc, kind, data) {
@@ -344,7 +385,27 @@ const query = new URLSearchParams(location.search);
 const tokenForm = $('token-form'), tokenInput = $('access-token');
 let accessToken = query.get('token') || '';
 let ws = null, mode = 'view', control = false, relative = false, backoff = 500, lastStatsAt = performance.now(), lastFrames = 0, lastBytes = 0, fps = 0, kbps = 0;
-let chain = Promise.resolve();
+function resetStreamObjects() {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindVertexArray(null);
+    gl.useProgram(null);
+    for (const [objects, remove] of [
+        [vao, gl.deleteVertexArray], [fbo, gl.deleteFramebuffer], [rbo, gl.deleteRenderbuffer],
+        [buf, gl.deleteBuffer], [tex, gl.deleteTexture], [smp, gl.deleteSampler],
+    ]) {
+        for (const object of objects.values()) remove.call(gl, object);
+        objects.clear();
+    }
+    for (const { prog } of prg.values()) gl.deleteProgram(prog);
+    for (const { sh } of shd.values()) gl.deleteShader(sh);
+    prg.clear();
+    shd.clear();
+    texInfo.clear();
+    clearSnapshotTextures();
+    gl.activeTexture(gl.TEXTURE0);
+    Object.assign(cur, { unit: 0, elem0: null, vao: null, array: null, drawFbo: null, readFbo: null, program: null, rbo: null });
+    suppress = false;
+}
 
 function setMessage(text) { msg.textContent = text || ''; msg.classList.toggle('on', !!text); }
 
@@ -375,13 +436,23 @@ tokenForm.addEventListener('submit', (event) => {
 function connect() {
     const route = query.get("control") === "1" ? "/ws/control" : "/ws/play";
     const encodedToken = encodeURIComponent(accessToken).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + route + (encodedToken ? '?token=' + encodedToken : '');
+    // Older hosts ignore the optional snapshot capability; they still
+    // send the original inline texture data and op codes.
+    const url = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + route +
+        '?snaptex=1&snaptexevict=1' + (encodedToken ? '&token=' + encodedToken : '');
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => { backoff = 500; setMessage('waiting for the first game frame…'); };
     const socket = ws;
-    let ready = false, opened = false;
-    socket.addEventListener('open', () => { opened = true; });
+    let ready = false, opened = false, applied = 0;
+    let chain = Promise.resolve();
+    socket.onopen = () => {
+        opened = true;
+        backoff = 500;
+        resetStreamObjects();
+        setMessage('waiting for the first game frame…');
+        // Old servers ignore this. New servers pace draws by the viewer.
+        socket.send(JSON.stringify({ t: 'renderAck', n: 0 }));
+    };
     socket.onclose = async () => {
         control = false;
         held.clear();
@@ -398,7 +469,12 @@ function connect() {
     };
     ws.onerror = () => {};
     ws.onmessage = (e) => {
-        if (typeof e.data === 'string') return onText(JSON.parse(e.data));
+        if (typeof e.data === 'string') {
+            const event = JSON.parse(e.data);
+            if (event.t === 'renderResync') socket.close();
+            else onText(event);
+            return;
+        }
         const u8 = new Uint8Array(e.data);
         stats.bytes += u8.byteLength;
         chain = chain.then(async () => {
@@ -408,6 +484,7 @@ function connect() {
             if (ws !== socket || socket.readyState !== 1 || gl.isContextLost()) return;
             const before = stats.frames;
             const processed = replay(body);
+            socket.send(JSON.stringify({ t: 'renderAck', n: ++applied }));
             if (body.byteLength > 1 << 20) console.log('packet ' + (u8.byteLength >> 10) + ' KB -> ' + (body.byteLength >> 10) + ' KB: inflate ' + (t1 - t0).toFixed(0) + ' ms, replay ' + (performance.now() - t1).toFixed(0) + ' ms');
             if (processed && !ready && stats.frames > before) { ready = true; setMessage(''); }
         }).catch((err) => console.error('torch player:', err));

@@ -306,7 +306,10 @@ struct Host::Impl {
                 c->wsId = nextWsId++;
                 c->in.clear();
                 const uint64_t id = c->wsId;
-                if (wsHandler.onOpen) { auto cb = wsHandler.onOpen; deferred.push_back([cb, id] { cb(id); }); }
+                if (wsHandler.onOpen) {
+                    auto cb = wsHandler.onOpen;
+                    deferred.push_back([cb, id, query] { cb(id, query); });
+                }
                 return;
             }
         }
@@ -585,6 +588,20 @@ bool Host::wsSend(uint64_t id, const std::string& payload, bool binary) {
             if (c.ws && c.wsId == id && !c.closeAfterWrite) { found = &c; break; }
         if (!found) return false;
         found->out += Impl::wsFrame(payload, binary ? 0x2 : 0x1);
+    }
+    impl->wake();
+    return true;
+}
+
+bool Host::wsClose(uint64_t id) {
+    {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        auto it = std::find_if(impl->conns.begin(), impl->conns.end(), [id](const Conn& c) {
+            return c.ws && c.wsId == id && !c.closeAfterWrite;
+        });
+        if (it == impl->conns.end()) return false;
+        it->out += Impl::wsFrame("", 0x8);
+        it->closeAfterWrite = true;
     }
     impl->wake();
     return true;

@@ -26,7 +26,7 @@ enum Op : uint8_t {
     OpClearDepth, OpClearStencil, OpClear, OpStencilFunc, OpStencilOp, OpStencilMask,
     OpPolygonOffset, OpLineWidth, OpPolygonMode, OpBindFramebuffer, OpBindRenderbuffer,
     OpUseProgram, OpBindVertexArray, OpBindBuffer, OpActiveTexture, OpBindTexture, OpBindSampler,
-    OpBindBufferBase, OpDrawArrays, OpDrawElements, OpBlitFramebuffer, OpCopyTexSubImage2D,
+    OpBindBufferBase, OpDrawArrays, OpDrawElements, OpBlitFramebuffer, OpCopyTexSubImage2D, OpDrawArraysInstanced = 36,
     // ---- resources ------------------------------------------------------
     OpGenTextures = 40, OpDeleteTextures, OpGenBuffers, OpDeleteBuffers, OpGenVertexArrays,
     OpDeleteVertexArrays, OpGenFramebuffers, OpDeleteFramebuffers, OpGenRenderbuffers,
@@ -36,7 +36,9 @@ enum Op : uint8_t {
     OpTexParameterf, OpSamplerParameteri, OpSamplerParameterf, OpGenerateMipmap,
     OpRenderbufferStorage, OpFramebufferTexture2D, OpFramebufferRenderbuffer, OpDrawBuffers,
     OpReadBufferFbo, OpBufferData, OpBufferSubData, OpVertexAttribPointer, OpEnableVertexAttrib,
-    OpDisableVertexAttrib, OpVaoElementBuffer, OpUniform,
+    OpDisableVertexAttrib, OpVaoElementBuffer, OpUniform, OpVertexAttribDivisor = 81,
+    // Optional snapshot texture payloads, negotiated with snaptex=1.
+    OpSnapshotTexData = 82, OpSnapshotTexImage2D, OpSnapshotTexClear, OpSnapshotTexDrop = 85,
     // ---- frame ----------------------------------------------------------
     OpCanvas = 100, OpPresent, OpSuppress,
     OpMax

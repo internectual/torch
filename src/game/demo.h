@@ -617,6 +617,9 @@ struct NetEventInfo {
     uint32_t missionCrc = 0;
     // GravityEvent: the server's Player/Item gravity.
     bool hasGravity = false;
+    int lightningSource = -1;
+    int lightningTarget = -1;
+    float lightningX = 0.0f, lightningY = 0.0f;
     float gravity = 0.0f;
     // GhostingMessageEvent: message (-1 when not one), sequence, ghost count.
     int ghostMessage = -1;

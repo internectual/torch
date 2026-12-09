@@ -79,6 +79,7 @@ struct MeshData {
     int32_t nodeIndex = -1;     // DTS node index (-1 = no node)
     int32_t interiorZone = -1;  // DIF zone owning this mesh; -1 for non-interior meshes
     bool interiorOutsideVisible = false;
+    bool interiorFixture = false;
     bool uploaded = false;
     void upload();
     void updateGPU();
@@ -314,6 +315,10 @@ struct DTSShape {
     // The instance being drawn (its alarm mode and animated lightmaps);
     // set by the caller per draw, null for the static normal lightmaps.
     const DIFLightingInstance* interiorLightingInstance = nullptr;
+    // Set for one world draw; neither the DIF lightmaps nor the shared
+    // animated/alarm state are modified by this optional presentation layer.
+    bool modernInteriorDraw = false;
+    ColorF modernTerrainBounce{0, 0, 0, 0};
     // The lightmap texture a mesh binds in the current lighting mode, 0 for none.
     uint32_t lightmapTexture(const MeshData& mesh) const;
     struct InteriorPlane { Point3F normal; float d = 0.0f; };
@@ -422,6 +427,8 @@ struct ShadowCaptureDraw {
     bool translucent = false;
 };
 
+struct Sky;
+
 struct TerrainBlock {
     // load() reads only the heightfield (the server's collision copy).
     bool collisionOnly = false;
@@ -446,6 +453,17 @@ struct TerrainBlock {
     std::vector<RenderTile> renderTiles;
 
     std::vector<Texture> detailTextures;
+    std::vector<std::string> modernSurfacePaths;
+    Texture modernSurfaceAtlas;
+    uint32_t modernSurfaceMask = 0;
+    bool modernSurfaceAttempted = false;
+    Texture shoreHeights;
+    std::array<Point3F, 6> bounceTints{};
+    bool bounceTintsReady = false;
+    Point3F sampleBounceTint(float wx, float wz);
+    float shoreHeightLow = 0.0f, shoreHeightSpan = 1.0f;
+    bool prepareShoreHeights();
+    void prepareModernSurfaceAtlas();
     // TerrainBlock.detailTexture: one texture drawn over the terrain near the
     // eye after fog, 62 texels per metre across the block.
     uint32_t overlayDetailTexture = 0;
@@ -505,7 +523,8 @@ struct TerrainBlock {
     // interior shadows into the terrain lightmap at mission load).
     void bakeLightmap(const std::function<bool(const Point3F&)>& occludedByInterior = {});
     void render(const Point3F& cameraPos, bool fogEnabled = false, const ColorF& fogColor = {0.5f, 0.6f, 0.7f, 1.0f}, float fogDensity = 0.005f, const Point3F* lightDir = nullptr,
-                const ColorF* sunColor = nullptr, const ColorF* ambient = nullptr, float fogStart = -1.0f, float fogEnd = -1.0f);
+                const ColorF* sunColor = nullptr, const ColorF* ambient = nullptr, float fogStart = -1.0f, float fogEnd = -1.0f,
+                const Sky* modernSky = nullptr);
 
     Point3F lightDir{0.5f, 0.8f, 0.6f}; // normalized: points FROM scene toward sun; used for lightmap+bakeLightmap
 };
@@ -531,7 +550,7 @@ struct Sky {
     EyeCandy::SkyRotation rotation;
     void reset();
     void load(const std::vector<std::string>& faces);
-    void render(const MatrixF& view, const MatrixF& proj, float cameraHeight = 0.0f);
+    void render(const MatrixF& view, const MatrixF& proj, float cameraHeight = 0.0f, bool modernLighting = false);
 
     // Cloud layers (from DML lines 7-9)
     // Sky cloud layers (Cloud::setPoints / calcAlpha): a 5x5 dome of

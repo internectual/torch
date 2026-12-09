@@ -163,13 +163,13 @@ int main() {
         std::string wantToken = "s3cret";
         Vision::Host::WebSocketHandler h;
         h.authorize = [&](const std::string& q) { return q == "token=" + wantToken; };
-        h.onOpen = [&](uint64_t id) { std::lock_guard<std::mutex> l(mu); opened.push_back(id); };
+        h.onOpen = [&](uint64_t id, const std::string&) { std::lock_guard<std::mutex> l(mu); opened.push_back(id); };
         h.onMessage = [&](uint64_t, const std::string& m, bool bin) { std::lock_guard<std::mutex> l(mu); messages.push_back((bin ? "B:" : "T:") + m); };
         h.onClose = [&](uint64_t id) { std::lock_guard<std::mutex> l(mu); closed.push_back(id); };
         host.setWebSocket("/ws/play", h);
         Vision::Host::WebSocketHandler playControl;
         playControl.authorize = [](const std::string& q) { return q == "token=control"; };
-        playControl.onOpen = [&](uint64_t id) { host.wsSend(id, "control-ready", false); };
+        playControl.onOpen = [&](uint64_t id, const std::string&) { host.wsSend(id, "control-ready", false); };
         host.setWebSocket("/ws/control", std::move(playControl));
         auto upgrade = [&](const std::string& path, const std::string& origin) {
             int fd = connectTo(port);
@@ -269,12 +269,31 @@ int main() {
         CHECK(!readFor(fd, 1500, "\x88").empty());
         close(fd);
 
+        // A server-requested resync closes the socket using an ordinary
+        // Close frame, even for a page that doesn't know the replay protocol.
+        size_t previousOpened;
+        { std::lock_guard<std::mutex> l(mu); previousOpened = opened.size(); }
+        fd = upgrade("/ws/play?token=s3cret", origin);
+        readFor(fd, 1500, "\r\n\r\n");
+        uint64_t serverClosed = 0;
+        for (int i = 0; i < 60 && !serverClosed; ++i) {
+            { std::lock_guard<std::mutex> l(mu); if (opened.size() > previousOpened) serverClosed = opened.back(); }
+            if (!serverClosed) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        CHECK(serverClosed != 0);
+        CHECK(host.wsSend(serverClosed, "tail", true));
+        CHECK(host.wsClose(serverClosed));
+        CHECK(!host.wsSend(serverClosed, "too late", true));
+        const auto finalMessages = readFor(fd, 1500, std::string("\x88\x00", 2));
+        CHECK(finalMessages == std::string("\x82\x04tail\x88\x00", 8));
+        close(fd);
+
         // Input ownership must be revoked as soon as Close is read, even
         // while a slow browser still has a game snapshot queued for output.
         auto closingId = std::make_shared<std::atomic<uint64_t>>(0);
         auto disconnected = std::make_shared<std::atomic<bool>>(false);
         Vision::Host::WebSocketHandler closingHandler;
-        closingHandler.onOpen = [&host, closingId](uint64_t id) {
+        closingHandler.onOpen = [&host, closingId](uint64_t id, const std::string&) {
             host.wsSend(id, std::string(8 * 1024 * 1024, 'S'), true);
             *closingId = id;
         };

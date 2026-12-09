@@ -87,12 +87,19 @@ inline bool radarProject(float dx, float dy, float range, float cx, float cy, fl
 
 // $pref::skyRotationSpeed in radians per second: a number in [-20, 20];
 // anything else is 0, no rotation.
-inline float skyRotationSpeed(const std::string& text) {
-    if (text.empty()) return 0.0f;
+inline bool parseSkyRotationSpeed(const std::string& text, float& speed) {
     char* end = nullptr;
-    const float speed = std::strtof(text.c_str(), &end);
-    return end != text.c_str() && !*end && std::isfinite(speed) &&
-        speed >= -20.0f && speed <= 20.0f ? speed : 0.0f;
+    const float value = std::strtof(text.c_str(), &end);
+    if (end == text.c_str() || *end || !std::isfinite(value) || value < -20.0f || value > 20.0f)
+        return false;
+    speed = value;
+    return true;
+}
+
+inline float skyRotationSpeed(const std::string& text) {
+    float speed = 0.0f;
+    parseSkyRotationSpeed(text, speed);
+    return speed;
 }
 
 // The sky box's angle about the vertical axis. It advances by wall-clock

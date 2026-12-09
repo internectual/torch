@@ -406,10 +406,6 @@ const std::unordered_map<std::string, std::function<VMValue(const std::vector<VM
 // === TSLocals ===
 void TSLocals::push() { scopes.push_back({}); }
 void TSLocals::pop() { if (!scopes.empty()) scopes.pop_back(); }
-const std::unordered_map<std::string, VMValue>& TSLocals::top() const {
-    static const std::unordered_map<std::string, VMValue> none;
-    return scopes.empty() ? none : scopes.back();
-}
 void TSLocals::set(const std::string& name, const VMValue& val) {
     if (scopes.empty()) return;
     for (auto& [stored, value] : scopes.back()) {
@@ -2561,7 +2557,7 @@ VMValue TorqueScript::executeNested(const std::string& source, const std::string
     impl->errorOccurred = false;
     impl->resolveParentNext = false;
     impl->tokenize(source);
-    RemoteDebug::pushFrame(path, "");
+    RemoteDebug::pushFrame(path, "", &impl->locals.top(), false);
     VMValue result = impl->parseProgram();
     RemoteDebug::popFrame();
     if (impl->returning) {
@@ -2686,7 +2682,7 @@ VMValue TorqueScript::execute(const std::string& source, const std::string& file
     impl->errorOccurred = false;
     impl->resolveParentNext = false;
     impl->tokenize(source);
-    RemoteDebug::pushFrame(filename, "");
+    RemoteDebug::pushFrame(filename, "", &impl->locals.top(), false);
     VMValue r = impl->parseProgram();
     RemoteDebug::popFrame();
     impl->execDepth--;
@@ -2812,12 +2808,13 @@ VMValue TorqueScript::executeFile(const std::string& path) {
 }
 
 VMValue TorqueScript::executeWithLocals(const std::string& source,
-                                        std::unordered_map<std::string, VMValue>& vmLocals) {
+                                        std::unordered_map<std::string, VMValue>& vmLocals, bool keysHaveSigil) {
     impl->locals.push();
     for (const auto& [name, value] : vmLocals)
         impl->locals.set(!name.empty() && name[0] == '%' ? name.substr(1) : name, value);
     VMValue result = execute(source, "eval");
-    for (const auto& [name, value] : impl->locals.top()) vmLocals["%" + name] = value;
+    for (const auto& [name, value] : impl->locals.top())
+        vmLocals[keysHaveSigil ? "%" + name : name] = value;
     impl->locals.pop();
     return result;
 }
@@ -3146,7 +3143,8 @@ VMValue TorqueScript::callFunction(const std::string& name, const std::vector<VM
         Console::instance().printf(LogLevel::Debug, "TS: calling function '%s' (%s, %zu bytes body)", name.c_str(), func.filename.c_str(), func.body.size());
         impl->tokenize(func.body, func.line);
         const size_t scope = name.rfind("::");
-        RemoteDebug::pushFrame(func.filename, scope == std::string::npos ? name : name.substr(scope + 2));
+        RemoteDebug::pushFrame(func.filename, scope == std::string::npos ? name : name.substr(scope + 2),
+                               &impl->locals.top(), false);
         result = impl->parseProgram();
         RemoteDebug::popFrame();
         Console::instance().printf(LogLevel::Debug, "TS: function '%s' returned", name.c_str());

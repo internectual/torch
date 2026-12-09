@@ -1,5 +1,6 @@
 #include "render/renderer.h"
 #include "render/shader.h"
+#include "render/world_post.h"
 #include "core/engine.h"
 #include "core/platform.h"
 #include "core/console.h"
@@ -195,6 +196,7 @@ void Renderer::endShadowPass() {
 
 void Renderer::shutdown() {
     if (!initialized && !impl->glewInit) return;
+    WorldPost::shutdown();
     spriteBatchFlush();
     if (shadowFbo) glDeleteFramebuffers(1, &shadowFbo);
     if (shadowDepthTex) glDeleteTextures(1, &shadowDepthTex);
@@ -546,7 +548,7 @@ void Renderer::spriteBatchFlush() {
 
     glBindVertexArray(spriteVAO);
     glBindBuffer(GL_ARRAY_BUFFER, spriteVBO);
-    glBufferData(GL_ARRAY_BUFFER, spriteBatchBuf.size() * sizeof(float), spriteBatchBuf.data(), GL_DYNAMIC_DRAW);
+    GLS_uploadDrawVertices(spriteBatchBuf.size() * sizeof(float), spriteBatchBuf.data());
 
     // Quads are wound for front-facing with culling OFF. Preserve every state
     // changed here: effects and GUI use the same accumulator but different GL

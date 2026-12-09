@@ -1,4 +1,5 @@
 #include "render/dif_lighting.h"
+#include "render/modern_interior.h"
 #include <cassert>
 #include <cmath>
 
@@ -104,5 +105,19 @@ int main() {
     assert(near(clock.lightingTime(25.0), 10.0));
     assert(clock.setAlarm(true, 30.0));
     assert(near(clock.lightingTime(31.0), 6.0));
+    using namespace ModernInterior;
+    assert(fixtureMaterial("lush/BE_ELIG03.png"));
+    assert(fixtureMaterial("Lush/BE_ITELIG01"));
+    assert(fixtureMaterial("badlands/BD_ELIG03a.PNG"));
+    assert(fixtureMaterial("be_elig02_nd"));
+    assert(!fixtureMaterial("white_wall.png"));
+    assert(!fixtureMaterial("lush/BE_EligPaint"));
+    assert(!fixtureMaterial("longprefix_ELIG02"));
+    const ColorF bounce = terrainBounce({0.2f, 0.5f, 0.1f}, 42.0f, 0.6f,
+                                       {1,1,1,1}, {0.1f,0.1f,0.1f,1});
+    assert(bounce.g > bounce.r && bounce.r > bounce.b && bounce.a == 42.0f);
+    const ColorF shaded = terrainBounce({0.2f, 0.5f, 0.1f}, 42.0f, 0.0f,
+                                        {1,1,1,1}, {0.1f,0.1f,0.1f,1});
+    assert(shaded.g > 0.0f && shaded.g < bounce.g && shaded.a == bounce.a);
     return 0;
 }

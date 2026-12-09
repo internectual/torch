@@ -178,6 +178,8 @@ private:
     void loadWeaponModel();
 };
 
+namespace GroundCover { class Pass; }
+
 class World {
 public:
     struct PhysicalZoneEffect {
@@ -523,6 +525,8 @@ public:
 private:
     bool commanderPass = false;
     TerrainBlock terrainBlock;
+    std::unique_ptr<GroundCover::Pass> groundCover;
+    uint32_t groundCoverSeed = 0;
     Sky skyBox;
     CollisionMesh interiorCollision;
 
@@ -717,6 +721,14 @@ private:
     };
     std::vector<EffectLightning> effectLightnings;
     bool lightningEnabled = true;
+    struct WeatherFlash {
+        Point3F origin{};
+        ColorF color{1, 1, 1, 1};
+        float started = -1.0f;
+        float radius = 180.0f;
+    };
+    WeatherFlash weatherFlash;
+    bool scriptedWeatherFlashPending = false;
 
     struct EffectLight {
         Point3F pos{};
@@ -831,6 +843,7 @@ public:
     bool setPrecipitationBox(float width, float height);
     bool setLightningEnabled(bool enabled);
     bool strikeLightning();
+    void noteWeatherStrike(Point3F position, ColorF color, float radius, float now);
 
     // Water rendering
     struct WaterState {
@@ -869,7 +882,7 @@ public:
     };
     WaterState water;
     std::vector<WaterState> waterBodies;
-    void renderWater();
+    void renderWater(bool modernLighting = false);
     bool toggleWaterWireframe(const std::string& name);
 
 private:

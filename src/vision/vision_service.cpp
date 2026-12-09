@@ -171,9 +171,16 @@ size_t Service::playClients() const {
 
 void Service::handlePlayInput(uint64_t id, const std::string& m) {
     std::lock_guard<std::mutex> lock(playMutex);
-    if (controller != id || !Engine::instance().hasPlatform()) return;
+    if (!playIds.count(id)) return;
     std::string t;
     if (!jsonField(m, "t", t)) return;
+    if (t == "renderAck") {
+        const double packets = jsonNum(m, "n", -1);
+        if (packets >= 0 && packets <= 9007199254740991.0 && packets == std::floor(packets))
+            GLS::Stream::get().acknowledge(id, static_cast<uint64_t>(packets));
+        return;
+    }
+    if (controller != id || !Engine::instance().hasPlatform()) return;
     Platform::RemoteInput in;
     if (t == "key") {
         in.kind = Platform::RemoteInput::Key;
@@ -307,7 +314,7 @@ void Service::startHost() {
             }
             return false;
         };
-        h.onOpen = [this, mode = activeMode, wantsControl](uint64_t id) {
+        h.onOpen = [this, mode = activeMode, wantsControl](uint64_t id, const std::string& query) {
             host->wsSend(id, std::string("{\"t\":\"hello\",\"mode\":\"") + mode + "\"}", false);
             if (mode == "off") return;
             {
@@ -316,7 +323,10 @@ void Service::startHost() {
                 if (wantsControl && mode == "control" && !controller) controller = id;
             }
             forcePlayState = true;
-            GLS::Stream::get().addClient(id);
+            const std::string options = "&" + query + "&";
+            const uint8_t snapshotTextureMode = options.find("&snaptex=1&") == std::string::npos ? 0
+                : options.find("&snaptexevict=1&") == std::string::npos ? 1 : 2;
+            GLS::Stream::get().addClient(id, snapshotTextureMode);
         };
         h.onMessage = [this](uint64_t id, const std::string& m, bool binary) { if (!binary) handlePlayInput(id, m); };
         h.onClose = [this](uint64_t id) {
@@ -336,6 +346,9 @@ void Service::startHost() {
         GLS::Sink sink;
         sink.send = [this](uint64_t id, const std::string& msg) { return host && host->wsSend(id, msg, true); };
         sink.backlog = [this](uint64_t id) { return host ? host->wsBacklog(id) : (size_t)0; };
+        sink.resync = [this](uint64_t id) {
+            if (host) host->wsClose(id);
+        };
         GLS::Stream::get().setSink(std::move(sink));
     }
     std::string err;

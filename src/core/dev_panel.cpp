@@ -1,6 +1,8 @@
 #include "core/hook_options.h"
 #include "postfx/postfx_runtime.h"
 #include "core/dev_panel.h"
+#include "render/world_post.h"
+#include "render/modern_canopy.h"
 #include "core/config.h"
 #include "core/console.h"
 #include "core/engine.h"
@@ -8,7 +10,10 @@
 #include "core/timer.h"
 #include "render/renderer.h"
 #include "script/script_engine.h"
+#include "script/torquescript.h"
+#include "script/remote_debug.h"
 #include "core/t2_version.h"
+#include "game/eye_candy.h"
 #include "won/cd_key.h"
 #include "won/won_irc.h"
 #include "won/won_runtime.h"
@@ -18,9 +23,11 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <sstream>
 #include <string_view>
 #include <functional>
 #include <sys/stat.h>
@@ -112,6 +119,42 @@ void DevPanel::clipEnd() {
 
 bool DevPanel::pointerIn(const Rect& a) const {
     return a.contains(in.mx, in.my) && (clipStack.empty() || clipStack.back().contains(in.mx, in.my));
+}
+
+void DevPanel::help(const Rect& a, const char* message) {
+    if (pointerIn(a) && !in.down) hoverHelp = message;
+}
+
+void DevPanel::drawHelp(float width, float height) {
+    if (hoverHelp.empty()) return;
+    constexpr float inset = 7, margin = 4;
+    const float maxLine = std::max(1.0f, std::min(420.0f, width - 2 * (inset + margin)));
+    std::istringstream words(hoverHelp);
+    std::vector<std::string> lines;
+    std::string line, word;
+    float longest = 0.0f;
+    auto add = [&] {
+        longest = std::max(longest, textWidth(ui, line));
+        lines.push_back(std::move(line));
+        line.clear();
+    };
+    while (words >> word) {
+        auto candidate = line.empty() ? word : line + " " + word;
+        if (!line.empty() && textWidth(ui, candidate) > maxLine) add();
+        line = line.empty() ? fit(ui, word, maxLine) : std::move(candidate);
+    }
+    if (!line.empty()) add();
+    if (lines.empty()) return;
+    const float lineH = ui->charHeight + 3;
+    const float w = longest + inset * 2, h = lineH * lines.size() + inset * 2;
+    const float x = std::clamp(in.mx + 14, margin, std::max(margin, width - w - margin));
+    const float below = in.my + 18;
+    const float y = std::clamp(below + h + margin <= height ? below : in.my - h - 8,
+                               margin, std::max(margin, height - h - margin));
+    fill({x, y, w, h}, kBg.r, kBg.g, kBg.b);
+    outline({x, y, w, h}, kDim.r, kDim.g, kDim.b);
+    for (size_t i = 0; i < lines.size(); ++i)
+        text(ui, lines[i], x + inset, y + inset + i * lineH, kText.r, kText.g, kText.b);
 }
 
 bool DevPanel::keyPressed(int scancode) const {
@@ -240,6 +283,8 @@ int DevPanel::tabBar(const Rect& a, const std::vector<std::string>& names, int a
         const std::string label = fit(uiBold, names[i], std::max(0.0f, tw - 6));
         text(uiBold, label, t.x + (tw - textWidth(uiBold, label)) * 0.5f,
              t.y + (t.h - uiBold->charHeight) * 0.5f + 1, tc.r, tc.g, tc.b);
+        if (names[i] == "Settings")
+            help(t, "Pause closes the Developer Panel. Hold Alt in game to use the pointer here.");
         if (inside && in.pressed) result = (int)i;
         x += tw + 2;
     }
@@ -253,18 +298,23 @@ void DevPanel::group(const Rect& a, const char* title) {
     text(uiBold, title, a.x + 13, a.y - uiBold->charHeight * 0.5f, kAccent.r, kAccent.g, kAccent.b);
 }
 
-bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, const char* hint, bool masked) {
+bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, const char* hint, bool masked, bool rightAligned) {
     const uint32_t id = idOf(idText);
     const bool inside = pointerIn(a);
     bool entered = false;
-    const float tx = a.x + 6, ty = a.y + (a.h - ui->charHeight) * 0.5f;
+    auto textX = [&] {
+        if (!rightAligned) return a.x + 6;
+        const float tw = textWidth(ui, masked ? std::string(value.size(), '*') : value);
+        return std::max(a.x + 6, a.right() - 6 - tw);
+    };
+    const float ty = a.y + (a.h - ui->charHeight) * 0.5f;
     if (in.pressed && inside) {
         pressClaimed = true;
         if (focusId != id) { focusId = id; Engine::instance().platform().startTextInput(); }
         // Put the caret at the click.
         caret = (int)value.size();
         for (size_t i = 0; i <= value.size(); ++i) {
-            if (tx + textWidth(ui, masked ? std::string(i, '*') : value.substr(0, i)) >= in.mx) { caret = (int)i; break; }
+            if (textX() + textWidth(ui, masked ? std::string(i, '*') : value.substr(0, i)) >= in.mx) { caret = (int)i; break; }
         }
         caretTime = in.time;
     }
@@ -298,6 +348,7 @@ bool DevPanel::textField(const Rect& a, const char* idText, std::string& value, 
     outline(a, focused ? kAccent.r : inside ? kDim.r : kBorder.r, focused ? kAccent.g : inside ? kDim.g : kBorder.g,
             focused ? kAccent.b : inside ? kDim.b : kBorder.b);
     clipBegin({a.x + 1, a.y + 1, a.w - 2, a.h - 2});
+    const float tx = textX();
     if (value.empty() && !focused) text(ui, hint, tx, ty, kDim.r, kDim.g, kDim.b, 0.8f);
     // Keep the caret in view for long values.
     const auto display = masked ? std::string(value.size(), '*') : value;
@@ -526,7 +577,8 @@ void DevPanel::drawSessionTab(const Rect& area) {
     const float fieldH = rowH + 2;
     float y = area.y + pad * 2;
     // Launch
-    const float launchH = pad * 3 + fieldH * 2 + rowH + 4;
+    const float buttonH = rowH + 4;
+    const float launchH = (pad + 4) + 2 * (fieldH + pad) + buttonH + pad;
     group({area.x + pad, y, area.w - pad * 2, launchH}, "Launch");
     float iy = y + pad + 4;
     const float labelW = std::max(textWidth(ui, "Init script"), textWidth(ui, "Arguments")) + 12;
@@ -540,7 +592,8 @@ void DevPanel::drawSessionTab(const Rect& area) {
     textField({fx, iy, fw, fieldH}, "init-args", argsText, "launch arguments");
     if (hooks.cmdArgs && focusId == idOf("init-args")) *hooks.cmdArgs = argsText;
     iy += fieldH + pad;
-    const bool launch = button({fx, iy, 96, rowH + 4}, "Launch", !initPath.empty());
+    help({fx, iy, 96, buttonH}, "Run the selected initialization script with these arguments.");
+    const bool launch = button({fx, iy, 96, buttonH}, "Launch", !initPath.empty());
     if (launch || (enter && focusId == idOf("init-path"))) {
         Console::instance().setVariable("initScript", initPath.c_str());
         if (hooks.launchScript) hooks.launchScript(initPath);
@@ -598,7 +651,8 @@ void DevPanel::drawVisionTab(const Rect& area) {
             applyHookOption("vision.enable", on ? "1" : "0");
         ry += rowH;
         bool all = options.getBool("vision.bind_all");
-        if (checkbox({rx, ry, rw, rowH}, "Reachable from other machines (default: this machine only)", all))
+        help({rx, ry, rw, rowH}, "Allow connections from other machines. By default Vision listens on this machine only.");
+        if (checkbox({rx, ry, rw, rowH}, "Allow remote access", all))
             applyHookOption("vision.bind_all", all ? "1" : "0");
         ry += rowH;
         const float labelW = textWidth(ui, "Port") + 12;
@@ -626,7 +680,8 @@ void DevPanel::drawVisionTab(const Rect& area) {
         const int before = mode;
         radio({rx, ry, rw, rowH}, "Game canvas", mode, 0);
         ry += rowH;
-        radio({rx, ry, rw, rowH}, "Vision here; game canvas in browser", mode, 1);
+        help({rx, ry, rw, rowH}, "Show Vision in this window and the game canvas in the browser.");
+        radio({rx, ry, rw, rowH}, "Vision", mode, 1);
         if (mode != before) applyHookOption("vision.view", mode ? "canvas" : "off");
         y += h + pad;
     }
@@ -660,12 +715,14 @@ void DevPanel::drawVisionTab(const Rect& area) {
         const float label = 90;
         text(ui, "Assets", rx, ry + 4, kDim.r, kDim.g, kDim.b);
         if (focusId != idOf("vision-root")) visionRoot = options.get("vision.web_root");
-        if (textField({rx + label, ry, rw - label, rowH}, "vision-root", visionRoot, "Bundled (Enter to set)"))
+        help({rx, ry, rw, rowH}, "Folder containing the Vision page. Leave blank for bundled assets. Press Enter to apply.");
+        if (textField({rx + label, ry, rw - label, rowH}, "vision-root", visionRoot, "Bundled"))
             applyHookOption("vision.web_root", visionRoot);
         ry += rowH;
         text(ui, "Game token", rx, ry + 4, kDim.r, kDim.g, kDim.b);
         if (focusId != idOf("vision-token")) visionToken = options.get("vision.token");
-        if (textField({rx + label, ry, rw - label, rowH}, "vision-token", visionToken, "Optional (Enter to set)", true))
+        help({rx, ry, rw, rowH}, "Optional game access token. If remote access is enabled, a blank token is generated automatically. Press Enter to apply.");
+        if (textField({rx + label, ry, rw - label, rowH}, "vision-token", visionToken, "Optional", true))
             applyHookOption("vision.token", visionToken);
         y += h + pad;
     }
@@ -732,8 +789,11 @@ void DevPanel::drawEffectsTab(const Rect& area) {
             const float rx = gx + pad, nameWidth = 88;
             text(ui, labels[i], rx, ry + 4, kDim.r, kDim.g, kDim.b);
             if (focusId != idOf(keys[i])) effectPaths[i] = options.get(keys[i]);
+            help({rx, ry, gw - 2 * pad, rowH}, i == 0
+                 ? "Preset name or file path. Press Enter to load, or clear it and press Enter to unload."
+                 : "Folder path. Leave blank to use the default, and press Enter to apply.");
             if (textField({rx + nameWidth, ry, gw - 2 * pad - nameWidth, rowH},
-                          keys[i], effectPaths[i], i == 0 ? "None (Enter to set)" : "Default (Enter to set)")) {
+                          keys[i], effectPaths[i], i == 0 ? "None" : "Default")) {
                 if (i == 0 && effectPaths[i].empty()) fx.unload();
                 applyHookOption(keys[i], effectPaths[i]);
             }
@@ -766,7 +826,8 @@ void DevPanel::drawEffectsTab(const Rect& area) {
         {
             const bool celLoaded = currentName == "Torch-Cel.ini";
             bool cel = celLoaded && options.getBool("postfx.enabled");
-            if (checkbox({rx, ry, rw, rowH}, "Cel-shade look (client-only)", cel)) {
+            help({rx, ry, rw, rowH}, "Load the bundled Torch Cel preset. This affects your client only.");
+            if (checkbox({rx, ry, rw, rowH}, "Cel-shade look", cel)) {
                 if (cel) {
                     if (fx.installBundled("Torch-Cel.ini") && fx.loadPreset("Torch-Cel.ini")) {
                         applyHookOption("postfx.preset", "Torch-Cel.ini");
@@ -924,8 +985,9 @@ void DevPanel::drawSettingsTab(const Rect& area) {
         return result;
     }();
     const auto sectionAdvance = [this](size_t rows) { return pad * 4 + rowH * (float)rows; };
-    float total = pad * 3 + sectionAdvance(3) * 2 + sectionAdvance(5) + rowH;
-    for (const auto& [groupName, rows] : groups) total += sectionAdvance(rows.size());
+    float total = pad * 3 + sectionAdvance(3) * 2 + sectionAdvance(5);
+    for (const auto& [groupName, rows] : groups)
+        total += sectionAdvance(rows.size() + (groupName == "Render modifiers"));
     if (in.wheel && pointerIn(area)) settingsScroll -= in.wheel * rowH * 3;
     // Resolve the wheel and thumb position before drawing or hit-testing rows.
     scrollBar(area, total, area.h, settingsScroll, "settings-scroll");
@@ -981,28 +1043,20 @@ void DevPanel::drawSettingsTab(const Rect& area) {
     {
         auto& options = HookOptions::instance();
         for (const auto& [groupName, rows] : groups) {
-            const float h = pad * 2 + rowH * (float)rows.size();
+            const bool hasSky = groupName == "Render modifiers";
+            const size_t rowCount = rows.size() + (hasSky ? 7 : 0);
+            const float h = pad * 2 + rowH * (float)rowCount;
             group({area.x + pad, y, groupW, h}, groupName.data());
             float oy = y + pad;
             for (const HookOptionInfo* option : rows) {
                 const HookOptionInfo& info = *option;
                 const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
                 if (info.type == HookOptionInfo::Bool) {
+                    const bool cull = std::string_view(info.key) == "render.object_cull";
+                    if (cull) help(row, "Skip off-screen static shapes. Experimental performance option.");
                     bool on = options.getBool(info.key);
-                    if (checkbox(row, info.label, on)) applyHookOption(info.key, on ? "1" : "0");
-                } else if (info.type == HookOptionInfo::Float) {
-                    // Step buttons: the panel has no slider widget.
-                    const float step = 0.05f;
-                    const float value = options.getFloat(info.key);
-                    char label[96];
-                    snprintf(label, sizeof(label), "%s: %g", info.label, value);
-                    text(ui, label, row.x, row.y + (row.h - ui->charHeight) * 0.5f, kText.r, kText.g, kText.b);
-                    const float bw = rowH + 6;
-                    if (button({row.right() - bw * 3 - 8, oy, bw, rowH}, "-", true))
-                        applyHookOption(info.key, std::to_string(value - step));
-                    if (button({row.right() - bw * 2 - 4, oy, bw, rowH}, "+", true))
-                        applyHookOption(info.key, std::to_string(value + step));
-                    if (button({row.right() - bw, oy, bw, rowH}, "0", true)) applyHookOption(info.key, "0");
+                    if (checkbox(row, cull ? "Skip off-screen static shapes" : info.label, on))
+                        applyHookOption(info.key, on ? "1" : "0");
                 } else {
                     // Path options are edited in torch.cfg (hook.<key>); show the current value.
                     const std::string v = options.get(info.key);
@@ -1010,7 +1064,75 @@ void DevPanel::drawSettingsTab(const Rect& area) {
                 }
                 oy += rowH;
             }
-            y += sectionAdvance(rows.size());
+            if (hasSky) {
+                constexpr const char* pref = "$pref::skyRotationSpeed";
+                constexpr const char* editId = "sky-rotation-speed";
+                const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
+                auto* ts = Engine::instance().script().ts();
+                const std::string current = ts ? ts->getGlobal(pref).toString() : std::string();
+                const float speed = EyeCandy::skyRotationSpeed(current);
+                if (speed != 0.0f) lastSkySpeed = speed;
+                if (focusId != idOf(editId)) {
+                    skySpeedInput = current.empty() ? "0" : current;
+                    skySpeedInvalid = false;
+                }
+                const float fieldW = std::min(74.0f, row.w * 0.24f);
+                const float fieldX = row.right() - fieldW;
+                const float toggleW = std::min(textWidth(ui, "Rotate the sky") + ui->charHeight + 10, row.w - fieldW - 9);
+                const float nameMax = std::max(0.0f, fieldX - (row.x + toggleW) - 10);
+                if (nameMax >= 12.0f) {
+                    const float nameScale = std::clamp(nameMax / textWidth(ui, pref), 0.72f, 1.0f);
+                    const auto name = fit(ui, pref, nameMax, nameScale);
+                    text(ui, name, fieldX - 5 - textWidth(ui, name, nameScale),
+                         oy + (rowH - ui->charHeight * nameScale) * 0.5f, kDim.r, kDim.g, kDim.b, 1, nameScale);
+                }
+                bool on = speed != 0.0f;
+                if (checkbox({row.x, oy, toggleW, rowH}, "Rotate the sky", on) && ts) {
+                    ts->setGlobal(pref, VMValue(on ? lastSkySpeed : 0.0f));
+                    skySpeedInput = ts->getGlobal(pref).toString();
+                }
+                if (textField({fieldX, oy + 1, fieldW, rowH - 2}, editId, skySpeedInput, "", false, true) && ts) {
+                    float edited = 0.0f;
+                    skySpeedInvalid = !EyeCandy::parseSkyRotationSpeed(skySpeedInput, edited);
+                    if (!skySpeedInvalid) {
+                        ts->setGlobal(pref, VMValue(edited));
+                        focusId = 0;
+                    }
+                }
+                help(row, skySpeedInvalid
+                    ? "Invalid sky rotation speed. Enter a number from -20 to 20."
+                    : "Sky rotation speed (radians/sec): $pref::skyRotationSpeed. Zero stops rotation; negative reverses it. Enter a value from -20 to 20. Saved on exit.");
+
+                constexpr const char* lightingPref = "$pref::Torch::ModernLighting";
+                bool modern = ts && ts->getGlobal(lightingPref).toBool();
+                const Rect lightingRow{row.x, row.y + rowH, row.w, rowH};
+                const float modernW = textWidth(ui, "Modern lighting") + ui->charHeight + 10;
+                if (checkbox({lightingRow.x, lightingRow.y, modernW, rowH}, "Modern lighting", modern) && ts)
+                    ts->setGlobal(lightingPref, VMValue((int32_t)modern));
+                const char* mode = modern ? "Modern" : "Classic";
+                text(ui, mode, lightingRow.right() - textWidth(ui, mode), lightingRow.y + 4,
+                     kDim.r, kDim.g, kDim.b);
+                help(lightingRow, "$pref::Torch::ModernLighting: opt-in sky and terrain lighting, optional terrain surface maps, and water reflections and shallows, and DIF lighting. Classic is the default. Saved on exit.");
+                auto modifierOption = [&](float dy, const char* label, const char* key, const char* tip) {
+                    const Rect bounds{row.x, row.y + rowH * dy, row.w, rowH};
+                    bool enabled = ts && ts->getGlobal(key).toBool();
+                    if (checkbox(bounds, label, enabled) && ts)
+                        ts->setGlobal(key, VMValue((int32_t)enabled));
+                    help(bounds, tip);
+                };
+                modifierOption(2, "Shadowed fog", "$pref::Torch::ShadowedFog",
+                    "Sample air lighting along the view ray from the sun shadow map. Fog range and density stay stock. Requires Modern lighting and dynamic shadows.");
+                modifierOption(3, "Weather surfaces", "$pref::Torch::WeatherSurfaces",
+                    "Rain wets terrain and outside-facing surfaces; lightning adds a short light pulse. Requires Modern lighting. Saved on exit.");
+                modifierOption(4, "Ground cover", "$pref::Torch::GroundCover",
+                    "Adds grass tufts and small stones in offline maps and recordings. Render-only; disabled in live matches and the commander view. Requires Modern lighting.");
+                modifierOption(5, "World post-processing", WorldPost::preference,
+                    "Applies a small exposure lift, highlight rolloff and soft bloom to the world before the HUD and menus. Requires Modern lighting. Saved on exit.");
+                modifierOption(6, "Modern tree canopies", ModernCanopy::preference,
+                    "Adds wind sway and softer backlit leaves to supported stock lush trees. Offline maps and recordings only. Requires Modern lighting. Saved on exit.");
+
+            }
+            y += sectionAdvance(rowCount);
         }
     }
     // Panel text size
@@ -1021,10 +1143,6 @@ void DevPanel::drawSettingsTab(const Rect& area) {
     radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Small", uiSizeMode, 1);
     ry += rowH;
     radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Large", uiSizeMode, 2);
-    y += sectionAdvance(3);
-    // Hint
-    text(ui, "Pause closes the panel. Hold Alt in game to use the pointer here.", area.x + pad + 2, y,
-         kDim.r, kDim.g, kDim.b, 0.9f);
 }
 
 void DevPanel::drawConsoleTab(const Rect& area) {
@@ -1053,7 +1171,8 @@ void DevPanel::drawConsoleTab(const Rect& area) {
     const Rect input{area.x + pad, area.bottom() - pad - inputH, area.w - pad * 2, inputH};
     text(uiBold, ">", input.x + 2, input.y + (inputH - uiBold->charHeight) * 0.5f, kAccent.r, kAccent.g, kAccent.b);
     Rect field{input.x + 16, input.y, input.w - 16, inputH};
-    const bool entered = textField(field, "console-input", consoleInput, "Type a console command (@ asks the AI helper)");
+    help(field, "Enter a console command. Start with @ to ask the AI helper.");
+    const bool entered = textField(field, "console-input", consoleInput, "Console command");
     if (focusId == idOf("console-input")) {
         for (int key : in.keys) {
             if (key == SCANCODE_UP && !history.empty()) {
@@ -1183,83 +1302,151 @@ void DevPanel::drawInspectorTab(const Rect& area) {
 }
 
 void DevPanel::drawLinkOptions(const Rect& area, int which) {
-    const char* what = which == 0 ? "telnet" : "debugger";
+    const auto protocol = which == 0 ? RemoteDebug::Interface::Telnet : RemoteDebug::Interface::Debugger;
     const float fieldH = rowH + 2;
     const float groupW = area.w - pad * 2;
     float y = area.y + pad * 2;
-    // Mode
     group({area.x + pad, y, groupW, pad * 2 + rowH * 2}, "Mode");
     float ry = y + pad;
-    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH},
-          which == 0 ? "Listen: open a port for Torch's telnet interface"
-                     : "Listen: open a port for Torch's debugger interface",
-          linkMode[which], 0);
+    help({area.x + pad * 2, ry, groupW - pad * 2, rowH},
+         "Accept a connection to Torch on localhost. The legacy protocol is plaintext; use SSH forwarding for remote access.");
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Listen", linkMode[which], 0);
     ry += rowH;
-    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH},
-          which == 0 ? "Connect: attach to a Tribes 2 server's telnet interface"
-                     : "Connect: attach to a Tribes 2 server's debugger",
-          linkMode[which], 1);
+    help({area.x + pad * 2, ry, groupW - pad * 2, rowH},
+         "Attach to a Tribes 2 server or client. The legacy protocol is plaintext; use a trusted network or SSH forwarding.");
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Connect", linkMode[which], 1);
     y += pad * 2 + rowH * 2 + pad * 2;
 
-    // Settings for the chosen mode
     const bool connect = linkMode[which] == 1;
-    const int fields = connect ? 3 : 2;
+    const bool telnet = which == 0;
+    const int fields = (connect || telnet) ? 3 : 2;
     const float boxH = pad * 2 + fields * (fieldH + pad) + rowH + 4;
-    group({area.x + pad, y, groupW, boxH}, connect ? "Connect" : "Listen");
-    const float labelW = textWidth(ui, "Password") + 12;
+    group({area.x + pad, y, groupW, boxH}, connect ? "Connect" : "Listen on localhost");
+    const float labelW = textWidth(ui, "Read-only") + 14;
     const float fx = area.x + pad * 2 + labelW, fw = groupW - pad * 2 - labelW;
     float iy = y + pad + 4;
     char id[48];
-    auto row = [&](const char* label, const char* key, std::string& value, const char* hint) {
+    auto row = [&](const char* label, const char* key, std::string& value, const char* hint, bool mask = false) {
         text(ui, label, area.x + pad * 2, iy + (fieldH - ui->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
         snprintf(id, sizeof(id), "link%d-%s", which, key);
-        textField({fx, iy, fw, fieldH}, id, value, hint);
+        textField({fx, iy, fw, fieldH}, id, value, hint, mask);
         iy += fieldH + pad;
     };
-    if (connect) row("Host", "host", linkHost[which], "address of the Tribes 2 server");
-    row("Port", "port", linkPort[which], "port");
-    row("Password", "pass", linkPass[which], std::string(which == 0 ? "telnet" : "debugger").c_str());
-    // The link code is not written yet, so the action stays disabled.
-    button({fx, iy, 150, rowH + 4}, connect ? "Connect" : "Start listening", false);
+    if (connect) row("Host", "host", linkHost[which], "127.0.0.1");
+    row("Port", "port", linkPort[which], "1–65535");
+    row("Password", "pass", linkPass[which], "Password", true);
+    if (telnet && !connect) row("Read-only", "readpass", linkReadPass, "Optional monitor password", true);
+
+    const auto& view = RemoteDebug::remoteView(protocol);
+    const std::string address = RemoteDebug::listenerAddress(protocol);
+    const bool active = connect ? view.active : !address.empty();
+    if (button({fx, iy, 150, rowH + 4}, active ? (connect ? "Disconnect" : "Stop listening")
+                                            : (connect ? "Connect" : "Start listening"))) {
+        int port = 0;
+        const auto& value = linkPort[which];
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), port);
+        const auto validPassword = [](const std::string& pass) {
+            return !pass.empty() && pass.size() <= 32 && pass.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+        };
+        linkError[which].clear();
+        if (active) {
+            if (connect) RemoteDebug::disconnectRemote(protocol);
+            else if (telnet) RemoteDebug::setTelnetParameters(0, "", "", true);
+            else RemoteDebug::setDebugParameters(0, "", true);
+        } else if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || port < 1 || port > 65535) {
+            linkError[which] = "Enter a port between 1 and 65535.";
+        } else if (!validPassword(linkPass[which]) &&
+                   !(telnet && !connect && linkPass[which].empty() && validPassword(linkReadPass))) {
+            linkError[which] = "Enter a password (1–32 bytes).";
+        } else if (telnet && !connect &&
+                   (!linkReadPass.empty() && (!validPassword(linkReadPass) || linkReadPass == linkPass[which]))) {
+            linkError[which] = "Use a distinct, valid read-only password.";
+        } else if (connect) {
+            RemoteDebug::connectRemote(protocol, linkHost[which].empty() ? "127.0.0.1" : linkHost[which],
+                                       port, linkPass[which]);
+        } else {
+            if (telnet) RemoteDebug::setTelnetParameters(port, linkPass[which], linkReadPass, true);
+            else RemoteDebug::setDebugParameters(port, linkPass[which], true);
+            if (RemoteDebug::listenerAddress(protocol).empty())
+                linkError[which] = "Could not bind port. See Console for details.";
+        }
+    }
     y += boxH + pad * 2;
-    text(ui, "Status: idle", area.x + pad + 2, y, kText.r, kText.g, kText.b);
+    const std::string listening = RemoteDebug::listenerAddress(protocol);
+    const std::string status = connect ? view.status : (listening.empty() ? "Not listening" : "Listening on " + listening);
+    help({area.x + pad, y, groupW, rowH}, "The legacy protocol is plaintext. Use a trusted network or SSH forwarding.");
+    text(ui, "Status: " + status, area.x + pad + 2, y, kText.r, kText.g, kText.b);
     y += rowH;
-    text(ui, std::string("The ") + what + " link is not implemented yet; these settings are kept for it.",
-         area.x + pad + 2, y, kDim.r, kDim.g, kDim.b, 0.9f);
+    if (!linkError[which].empty())
+        text(ui, linkError[which], area.x + pad + 2, y, kDim.r, kDim.g, kDim.b, 0.9f);
 }
 
 void DevPanel::drawLinkView(const Rect& area, int which) {
+    const bool telnet = which == 0;
+    const auto protocol = telnet ? RemoteDebug::Interface::Telnet : RemoteDebug::Interface::Debugger;
+    const auto& view = RemoteDebug::remoteView(protocol);
     const float barH = rowH + pad;
-    text(uiBold, "Status: not connected", area.x + pad + 2, area.y + (barH - uiBold->charHeight) * 0.5f + 1,
+    const std::string listener = RemoteDebug::listenerAddress(protocol);
+    const std::string status = linkMode[which] == 1 || listener.empty() ? view.status : "Listening on " + listener;
+    text(uiBold, "Status: " + status, area.x + pad + 2, area.y + (barH - uiBold->charHeight) * 0.5f + 1,
          kText.r, kText.g, kText.b);
     fill({area.x, area.y + barH, area.w, 1}, kBorder.r, kBorder.g, kBorder.b);
-    if (which == 0) {
-        // Remote console output above, a command line below.
-        const float inputH = rowH + 6;
-        const Rect input{area.x + pad, area.bottom() - pad - inputH, area.w - pad * 2, inputH};
-        const Rect list{area.x + pad, area.y + barH + pad * 0.5f, area.w - pad * 2,
-                        input.y - pad * 0.5f - (area.y + barH + pad * 0.5f)};
-        fill(list, kField.r, kField.g, kField.b);
-        outline(list, kBorder.r, kBorder.g, kBorder.b);
-        text(ui, "Output from the remote console will appear here.", list.x + 8, list.y + 8, kDim.r, kDim.g, kDim.b, 0.8f);
-        fill(input, kPane.r, kPane.g, kPane.b);
-        outline(input, kBorder.r, kBorder.g, kBorder.b);
-        text(uiBold, ">", input.x + 6, input.y + (inputH - uiBold->charHeight) * 0.5f, kDim.r, kDim.g, kDim.b);
-        text(ui, "Commands for the remote console", input.x + 22, input.y + (inputH - ui->charHeight) * 0.5f,
-             kDim.r, kDim.g, kDim.b, 0.7f);
-    } else {
-        // Stack trace of the attached debugger session.
-        const Rect list{area.x + pad, area.y + barH + pad * 0.5f, area.w - pad * 2,
-                        area.h - barH - pad * 1.5f};
-        fill(list, kField.r, kField.g, kField.b);
-        outline(list, kBorder.r, kBorder.g, kBorder.b);
-        fill({list.x + 1, list.y + 1, list.w - 2, rowH}, kBg.r, kBg.g, kBg.b);
-        const float yText = list.y + 1 + (rowH - uiBold->charHeight) * 0.5f;
-        text(uiBold, "Frame", list.x + 8, yText, kDim.r, kDim.g, kDim.b);
-        text(uiBold, "Function", list.x + 70, yText, kDim.r, kDim.g, kDim.b);
-        text(uiBold, "File : Line", list.x + std::min(list.w * 0.5f, 420.0f), yText, kDim.r, kDim.g, kDim.b);
-        text(ui, "Not attached. The call stack of the paused script appears here.", list.x + 8, list.y + rowH + 10,
-             kDim.r, kDim.g, kDim.b, 0.8f);
+    float y = area.y + barH + pad * 0.5f;
+    if (!telnet && view.ready) {
+        float x = area.x + pad;
+        for (const auto& [label, command] :
+             {std::pair{"Continue", "CONTINUE"}, {"Step in", "STEPIN"}, {"Step over", "STEPOVER"}, {"Step out", "STEPOUT"}}) {
+            const float width = textWidth(ui, label) + 20;
+            if (button({x, y, width, rowH}, label, view.paused))
+                RemoteDebug::sendRemoteCommand(protocol, command);
+            x += width + 4;
+        }
+        y += rowH + 3;
+        const int frames = std::min<int>(view.stack.size(), std::max(0, (int)(area.h / rowH) / 3));
+        for (int i = 0; i < frames; ++i) {
+            const auto& frame = view.stack[i];
+            text(ui, std::to_string(i) + "  " + frame.function + "   " + frame.file + ":" + frame.line,
+                 area.x + pad + 5, y + 2, kText.r, kText.g, kText.b, 0.85f);
+            y += rowH;
+        }
+    }
+    const float inputH = rowH + 6;
+    const Rect input{area.x + pad, area.bottom() - pad - inputH, area.w - pad * 2, inputH};
+    const Rect list{area.x + pad, y, area.w - pad * 2, std::max(0.0f, input.y - pad * 0.5f - y)};
+    fill(list, kField.r, kField.g, kField.b);
+    outline(list, kBorder.r, kBorder.g, kBorder.b);
+    if (list.h > 0) {
+        const int count = static_cast<int>(view.output.size()) + !view.partial.empty();
+        const float content = count * rowH;
+        float& offset = linkScroll[which];
+        if (linkOutput[which] != content || offset < 0) {
+            if (offset < 0 || offset >= std::max(0.0f, linkOutput[which] - list.h - rowH))
+                offset = std::max(0.0f, content - list.h);
+            linkOutput[which] = content;
+        }
+        if (in.wheel && list.contains(in.mx, in.my)) offset -= in.wheel * rowH * 3;
+        const char* id = telnet ? "link-telnet-log" : "link-debugger-log";
+        scrollBar(list, content, list.h, offset, id);
+        clipBegin({list.x + 1, list.y + 1, list.w - 14, list.h - 2});
+        if (!count)
+            text(ui, "Remote output will appear here.", list.x + 6, list.y + 3, kDim.r, kDim.g, kDim.b);
+        for (int i = std::max(0, (int)(offset / rowH)); i < count; ++i) {
+            const float ty = list.y + i * rowH - offset;
+            if (ty >= list.bottom()) break;
+            const auto& line = i < (int)view.output.size() ? view.output[i] : view.partial;
+            text(ui, line, list.x + 6, ty + 2, kText.r, kText.g, kText.b, 0.86f);
+        }
+        clipEnd();
+    }
+    if (view.ready) {
+        const char* id = telnet ? "link-telnet-input" : "link-debugger-input";
+        if (textField(input, id, linkInput[which], telnet ? "TorqueScript command"
+                                                         : "Debugger command (FILELIST, BRKSET, EVAL, CEVAL…)") &&
+            RemoteDebug::sendRemoteCommand(protocol, linkInput[which])) {
+            linkInput[which].clear();
+            caret = 0;
+            linkScroll[which] = -1;
+        }
     }
 }
 
@@ -1409,11 +1596,13 @@ void DevPanel::drawWonTab(const Rect& area) {
         field(cy, "CD key product", "won-product", u.product, "Tribes2", labelW);
         field(cy, "MOTD editors", "won-motd", u.motdEditors, "names, comma separated", labelW);
         field(cy, "Store folders", "won-stores", u.storeDirs, "more folders with public/private.store", labelW);
-        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Enroll unknown logins (local mode)", u.autoEnroll);
+        help({gx + pad, cy, gw - pad * 2, rowH}, "Automatically enroll unknown logins when the local emulator is active.");
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Enroll unknown logins", u.autoEnroll);
         cy += radioStep;
         checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Fetch/refresh TribesNext accounts on login", u.refreshTn);
         cy += radioStep;
-        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Allow Create Account (TribesNext creations are permanent)", u.allowCreate);
+        help({gx + pad, cy, gw - pad * 2, rowH}, "Allow account creation. TribesNext account creations are permanent.");
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Allow account creation", u.allowCreate);
         cy += radioStep;
         checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Hosted servers require a TribesNext login (T2CSRI)", u.serverAuth);
         cy += radioStep;
@@ -1499,9 +1688,8 @@ void DevPanel::drawWonTab(const Rect& area) {
         float cy = y + pad + 6;
         textField({gx + pad, cy, gw - pad * 2, fieldH}, "won-cdkey", u.cdKey, "XXXX-XXXX-XXXX-XXXX-XXXX");
         cy += fieldStep;
-        if (u.cdKey.empty()) {
-            text(ui, "Type a key to check it, or generate one.", gx + pad, cy, kDim.r, kDim.g, kDim.b);
-        } else {
+        help({gx + pad, cy - fieldStep, gw - pad * 2, fieldH}, "Enter a CD key to validate it, or use Generate.");
+        if (!u.cdKey.empty()) {
             const won::CdKeyCheck c = won::checkCdKey(u.cdKey, product);
             text(ui, c.valid ? "Valid for " + product : "Invalid: " + c.reason, gx + pad, cy,
                  c.valid ? kOk.r : kBad.r, c.valid ? kOk.g : kBad.g, c.valid ? kOk.b : kBad.b);
@@ -1518,6 +1706,8 @@ void DevPanel::drawWonTab(const Rect& area) {
         const float labelW = 128;
         const float h = pad * 2 + fieldStep * 3 + radioStep + 6;
         group({gx, y, gw, h}, "Targeted Tribes 2 release");
+        help({gx + pad, y - ui->charHeight * 0.5f, gw - pad * 2, rowH},
+             "Sets the identifiers Torch reports and checks. It does not add support for other builds' formats.");
         float cy = y + pad + 6;
         field(cy, "Build identifier", "t2-build", u.build, "25034", labelW);
         field(cy, "Demo header tag", "t2-demotag", u.demoTag, "0x00330004", labelW);
@@ -1551,9 +1741,6 @@ void DevPanel::drawWonTab(const Rect& area) {
             }
         }
         y += h + pad;
-        text(ui, fit(ui, "Sets what Torch reports and checks; other builds' formats are not parsed.", gw - pad),
-             gx + pad, y - pad + 2, kDim.r, kDim.g, kDim.b);
-        y += rowH;
     }
 
     // ---- Services ----
@@ -1716,6 +1903,7 @@ void DevPanel::draw(Renderer& rend, Platform& plat, int32_t winW, int32_t winH, 
     pxScale = winW > 0 ? (float)pxW / (float)winW : 1.0f;
     pressClaimed = false;
     clipStack.clear();
+    hoverHelp.clear();
 
     // Fonts
     int sz = pxH < 900 ? 12 : pxH < 1200 ? 13 : pxH < 1500 ? 14 : 16;
@@ -1756,6 +1944,7 @@ void DevPanel::draw(Renderer& rend, Platform& plat, int32_t winW, int32_t winH, 
     // Frame around the game view.
     fill({glW - 1, 0, 1, glH}, kAccent.r, kAccent.g, kAccent.b, 0.8f);
     fill({0, glH, glW + 1, 1}, kAccent.r, kAccent.g, kAccent.b, 0.8f);
+    drawHelp((float)winW, (float)winH);
     rend.flushSpriteBatch();
 
     if (in.pressed && !pressClaimed) focusId = 0;

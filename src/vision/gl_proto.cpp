@@ -23,6 +23,7 @@ const OpInfo kOps[] = {
     {OpBindTexture, "BindTexture", "ii", false}, {OpBindSampler, "BindSampler", "ii", false},
     {OpBindBufferBase, "BindBufferBase", "iii", false}, {OpDrawArrays, "DrawArrays", "iii", false},
     {OpDrawElements, "DrawElements", "iiii", false},
+    {OpDrawArraysInstanced, "DrawArraysInstanced", "iiii", false},
     {OpBlitFramebuffer, "BlitFramebuffer", "iiiiiiiiii", false},
     {OpCopyTexSubImage2D, "CopyTexSubImage2D", "iiiiiiii", false},
 
@@ -48,9 +49,14 @@ const OpInfo kOps[] = {
     {OpBufferData, "BufferData", "iiiib", true}, {OpBufferSubData, "BufferSubData", "iiib", true},
     {OpVertexAttribPointer, "VertexAttribPointer", "iiiiiiii", true},
     {OpEnableVertexAttrib, "EnableVertexAttrib", "ii", true},
+    {OpVertexAttribDivisor, "VertexAttribDivisor", "iii", true},
     {OpDisableVertexAttrib, "DisableVertexAttrib", "ii", true},
     {OpVaoElementBuffer, "VaoElementBuffer", "ii", true}, {OpUniform, "Uniform", "iiib", true},
 
+    {OpSnapshotTexData, "SnapshotTexData", "ib", true},
+    {OpSnapshotTexImage2D, "SnapshotTexImage2D", "iiiiiiiiii", true},
+    {OpSnapshotTexClear, "SnapshotTexClear", "", true},
+    {OpSnapshotTexDrop, "SnapshotTexDrop", "I", true},
     {OpCanvas, "Canvas", "ii", false}, {OpPresent, "Present", "iii", false}, {OpSuppress, "Suppress", "i", false},
 };
 const OpInfo* gIndex[256];

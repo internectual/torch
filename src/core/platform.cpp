@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
+#include <string_view>
 
 struct Platform::Impl {
     SDL_Window* window = nullptr;
@@ -519,13 +521,21 @@ void Platform::swapBuffers() {
         if (localCanvas && onLocalCanvasDraw) onLocalCanvasDraw();
     }
     auto& telemetry = FrameTelemetry::get();
-    const double swapStart = telemetry.enabled() ? Timer::now() : 0.0;
+    const bool measuring = telemetry.enabled();
+    const double swapStart = measuring ? Timer::now() : 0.0;
+    // Opt-in for offscreen benchmarks: report completed work, not just how
+    // quickly the driver queues frames. The wait is charged to swap_ms.
+    static const bool syncTiming = [] {
+        const char* setting = std::getenv("TORCH_FRAMETIMING_SYNC_GL");
+        return setting && std::string_view(setting) == "1";
+    }();
+    if (measuring && syncTiming) glFinish();
     if (renderFront) {
         glFlush();
     } else {
         SDL_GL_SwapWindow(impl->window);
     }
-    if (telemetry.enabled()) {
+    if (measuring) {
         const double swapEnd = Timer::now();
         telemetry.frameEnd(swapEnd, (swapEnd - swapStart) * 1000.0);
     }

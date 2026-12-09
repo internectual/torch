@@ -1,4 +1,5 @@
 #include "game/water_parity.h"
+#include "render/modern_surfaces.h"
 #include <cassert>
 #include <vector>
 
@@ -49,5 +50,16 @@ int main() {
     assert(fluidRepIndex(2048.0f) == 1);
     assert(fluidRepIndex(-1.0f) == -1);
     assert(fluidRepIndex(-2048.0f) == -2);
+    using namespace ModernSurfaces;
+    assert(companionPath("textures/terrain/grass.png", 0x42) ==
+           "textures/terrain/grass.png.torch-00000042.surface.png");
+    assert(companionPath("textures/terrain/grass.png", 0x42) !=
+           companionPath("textures/terrain/grass.png", 0x43));
+    assert(paddedSource(64) == 0 && paddedSource(191) == 127 &&
+           paddedSource(63) == 127 && paddedSource(192) == 0);
+    assert(atlasPixel(0, 0, 0) == 0 && atlasPixel(5, 255, 255) == Width * Height * 4 - 4);
+    assert(encodeHeight(-4, 0, 100) == 0 && encodeHeight(101, 0, 100) == 65535);
+    const auto h = encodeHeight(71.4642f, 24.0f, 265.0f);
+    assert(std::abs(24.0f + 265.0f * (float)h / 65535.0f - 71.4642f) < 0.003f);
     return 0;
 }

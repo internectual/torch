@@ -33,13 +33,15 @@ public:
     // string (the access token). Callbacks run on the host thread, outside its lock.
     struct WebSocketHandler {
         std::function<bool(const std::string& query)> authorize;
-        std::function<void(uint64_t id)> onOpen;
+        std::function<void(uint64_t id, const std::string& query)> onOpen;
         std::function<void(uint64_t id, const std::string& message, bool binary)> onMessage;
         std::function<void(uint64_t id)> onClose;
     };
     void setWebSocket(const std::string& path, WebSocketHandler handler);
     // Queue one message for a client (false when it is gone). Thread-safe.
     bool wsSend(uint64_t id, const std::string& payload, bool binary = true);
+    // Flush already-queued complete messages, then send a WebSocket Close.
+    bool wsClose(uint64_t id);
     size_t wsBacklog(uint64_t id) const;  // bytes queued and not yet written
     size_t wsClientCount() const;
 

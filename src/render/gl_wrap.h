@@ -46,6 +46,7 @@ void bindTexture(GLenum t, GLuint id);
 void bindSampler(GLuint unit, GLuint s);
 void bindBufferBase(GLenum t, GLuint i, GLuint b);
 void drawArrays(GLenum m, GLint first, GLsizei n);
+void drawArraysInstanced(GLenum m, GLint first, GLsizei n, GLsizei count);
 void drawElements(GLenum m, GLsizei n, GLenum t, const void* offset);
 void multiDrawElements(GLenum m, const GLsizei* counts, GLenum t, const void* const* offsets, GLsizei n);
 void blitFramebuffer(GLint a, GLint b, GLint c, GLint d, GLint e, GLint f, GLint g, GLint h, GLbitfield mask, GLenum filter);
@@ -75,10 +76,11 @@ void framebufferRenderbuffer(GLenum target, GLenum att, GLenum rbtarget, GLuint 
 void drawBuffer(GLenum mode);
 void drawBuffers(GLsizei n, const GLenum* bufs);
 void readBuffer(GLenum mode);
-void bufferData(GLenum t, GLsizeiptr size, const void* data, GLenum usage);
+void bufferData(GLenum t, GLsizeiptr size, const void* data, GLenum usage, bool drawOnly = false);
 void bufferSubData(GLenum t, GLintptr off, GLsizeiptr size, const void* data);
 void vertexAttribPointer(GLuint idx, GLint size, GLenum type, GLboolean norm, GLsizei stride, const void* ptr);
 void enableVertexAttrib(GLuint idx, bool value);
+void vertexAttribDivisor(GLuint idx, GLuint divisor);
 void uniform(int kind, GLint loc, GLsizei count, const void* data);
 void pixelStorei(GLenum pname, GLint v);
 }  // namespace GLS
@@ -117,6 +119,10 @@ inline void GLS_glActiveTexture(GLenum u) { glActiveTexture(u); if (GLS::on) GLS
 inline void GLS_glBindTexture(GLenum t, GLuint id) { glBindTexture(t, id); if (GLS::on) GLS::bindTexture(t, id); }
 inline void GLS_glBindSampler(GLuint unit, GLuint s) { glBindSampler(unit, s); if (GLS::on) GLS::bindSampler(unit, s); }
 inline void GLS_glBindBufferBase(GLenum t, GLuint i, GLuint b) { glBindBufferBase(t, i, b); if (GLS::on) GLS::bindBufferBase(t, i, b); }
+inline void GLS_glDrawArraysInstanced(GLenum m, GLint first, GLsizei n, GLsizei count) {
+    glDrawArraysInstanced(m, first, n, count);
+    if (GLS::on) GLS::drawArraysInstanced(m, first, n, count);
+}
 inline void GLS_glDrawArrays(GLenum m, GLint first, GLsizei n) { glDrawArrays(m, first, n); if (GLS::on) GLS::drawArrays(m, first, n); }
 inline void GLS_glDrawElements(GLenum m, GLsizei n, GLenum t, const void* o) { glDrawElements(m, n, t, o); if (GLS::on) GLS::drawElements(m, n, t, o); }
 inline void GLS_glMultiDrawElements(GLenum m, const GLsizei* c, GLenum t, const void* const* o, GLsizei n) { glMultiDrawElements(m, c, t, o, n); if (GLS::on) GLS::multiDrawElements(m, c, t, o, n); }
@@ -158,8 +164,18 @@ inline void GLS_glDrawBuffer(GLenum m) { glDrawBuffer(m); if (GLS::on) GLS::draw
 inline void GLS_glDrawBuffers(GLsizei n, const GLenum* b) { glDrawBuffers(n, b); if (GLS::on) GLS::drawBuffers(n, b); }
 inline void GLS_glReadBuffer(GLenum m) { glReadBuffer(m); if (GLS::on) GLS::readBuffer(m); }
 inline void GLS_glBufferData(GLenum t, GLsizeiptr s, const void* d, GLenum u) { glBufferData(t, s, d, u); if (GLS::on) GLS::bufferData(t, s, d, u); }
+// A dedicated scratch VBO whose contents are replaced in full before every
+// draw. Keep the upload with the draw, not in the skipped-frame resources.
+inline void GLS_uploadDrawVertices(GLsizeiptr size, const void* data) {
+    glBufferData(GL_ARRAY_BUFFER, size, data, GL_DYNAMIC_DRAW);
+    if (GLS::on) GLS::bufferData(GL_ARRAY_BUFFER, size, data, GL_DYNAMIC_DRAW, true);
+}
 inline void GLS_glBufferSubData(GLenum t, GLintptr o, GLsizeiptr s, const void* d) { glBufferSubData(t, o, s, d); if (GLS::on) GLS::bufferSubData(t, o, s, d); }
 inline void GLS_glVertexAttribPointer(GLuint i, GLint s, GLenum t, GLboolean n, GLsizei st, const void* p) { glVertexAttribPointer(i, s, t, n, st, p); if (GLS::on) GLS::vertexAttribPointer(i, s, t, n, st, p); }
+inline void GLS_glVertexAttribDivisor(GLuint i, GLuint divisor) {
+    glVertexAttribDivisor(i, divisor);
+    if (GLS::on) GLS::vertexAttribDivisor(i, divisor);
+}
 inline void GLS_glEnableVertexAttribArray(GLuint i) { glEnableVertexAttribArray(i); if (GLS::on) GLS::enableVertexAttrib(i, true); }
 inline void GLS_glDisableVertexAttribArray(GLuint i) { glDisableVertexAttribArray(i); if (GLS::on) GLS::enableVertexAttrib(i, false); }
 inline void GLS_glUniform1i(GLint l, GLint v) { glUniform1i(l, v); if (GLS::on) GLS::uniform(5, l, 1, &v); }
@@ -233,6 +249,8 @@ inline void GLS_glPixelStorei(GLenum p, GLint v) { glPixelStorei(p, v); if (GLS:
 #define glBindSampler GLS_glBindSampler
 #undef glBindBufferBase
 #define glBindBufferBase GLS_glBindBufferBase
+#undef glDrawArraysInstanced
+#define glDrawArraysInstanced GLS_glDrawArraysInstanced
 #undef glDrawArrays
 #define glDrawArrays GLS_glDrawArrays
 #undef glDrawElements
@@ -319,6 +337,8 @@ inline void GLS_glPixelStorei(GLenum p, GLint v) { glPixelStorei(p, v); if (GLS:
 #define glBufferSubData GLS_glBufferSubData
 #undef glVertexAttribPointer
 #define glVertexAttribPointer GLS_glVertexAttribPointer
+#undef glVertexAttribDivisor
+#define glVertexAttribDivisor GLS_glVertexAttribDivisor
 #undef glEnableVertexAttribArray
 #define glEnableVertexAttribArray GLS_glEnableVertexAttribArray
 #undef glDisableVertexAttribArray

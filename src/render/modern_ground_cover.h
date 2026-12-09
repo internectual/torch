@@ -1,0 +1,79 @@
+#pragma once
+
+#include "core/math.h"
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string_view>
+
+class Renderer;
+struct TerrainBlock;
+
+namespace GroundCover {
+constexpr float tileSpan = 32.0f;
+constexpr float drawRadius = 114.0f;
+constexpr int samplesPerAxis = 7;
+
+inline bool allowed(bool modern, bool requested, bool commander, bool live) {
+    return modern && requested && !commander && !live;
+}
+
+inline uint32_t mixBits(uint32_t v) {
+    v = (v ^ (v >> 16)) * 0x7feb352du;
+    v = (v ^ (v >> 15)) * 0x846ca68bu;
+    return v ^ (v >> 16);
+}
+
+inline uint32_t missionSeed(std::string_view name) {
+    const auto slash = name.find_last_of("/\\");
+    if (slash != std::string_view::npos) name.remove_prefix(slash + 1);
+    if (name.size() >= 4) {
+        const auto ext = name.substr(name.size() - 4);
+        if (ext[0] == '.' && (ext[1] == 'm' || ext[1] == 'M') &&
+            (ext[2] == 'i' || ext[2] == 'I') && (ext[3] == 's' || ext[3] == 'S'))
+            name.remove_suffix(4);
+    }
+    uint32_t v = 2166136261u;
+    for (unsigned char ch : name) {
+        if (ch >= 'A' && ch <= 'Z') ch = ch + 'a' - 'A';
+        v = (v ^ ch) * 16777619u;
+    }
+    return mixBits(v);
+}
+
+inline uint32_t tileSeed(uint32_t mission, int x, int z) {
+    return mixBits(mission ^ mixBits(uint32_t(x) + 0x9168ef8bu) ^
+                           mixBits(uint32_t(z) + 0xccac2e65u));
+}
+inline float random01(uint32_t& state) {
+    state += 0x9e3779b9u;
+    return (mixBits(state) >> 8) * (1.0f / 16777216.0f);
+}
+
+struct Patch { float x, z, pick, angle, scale, color; };
+
+inline Patch candidate(uint32_t& state, int tileX, int tileZ, int column, int row) {
+    constexpr float step = tileSpan / samplesPerAxis;
+    return {tileX * tileSpan + (column + 0.08f + random01(state) * 0.84f) * step,
+            tileZ * tileSpan + (row + 0.08f + random01(state) * 0.84f) * step,
+            random01(state), random01(state) * 6.283185307f, random01(state), random01(state)};
+}
+
+enum class Material { None, Plant, Stone };
+Material materialKind(std::string_view name);
+
+class Pass {
+public:
+    explicit Pass(uint32_t seed);
+    ~Pass();
+    Pass(const Pass&) = delete;
+    Pass& operator=(const Pass&) = delete;
+    using Exclusion = std::function<bool(Point3F)>;
+    void draw(Renderer&, TerrainBlock&, Point3F camera, Point3F sun, ColorF ambient,
+              ColorF sunlight, bool fog, ColorF fogColor, float fogStart, float fogEnd,
+              const ColorF (&volumes)[3], Point2F wind, float seconds, const Exclusion&);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+} // namespace GroundCover

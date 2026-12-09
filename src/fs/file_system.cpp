@@ -210,7 +210,7 @@ bool FileSystem::readFile(const char* path, std::vector<uint8_t>& data) {
     const size_t dot = requested.find_last_of('.');
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
         static constexpr const char* textureExtensions[] = {
-            ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
+            ".webp", ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
         for (const char* extension : textureExtensions) {
             const std::string candidate = requested + extension;
             if (readFile(candidate.c_str(), data)) return true;
@@ -231,7 +231,7 @@ bool FileSystem::readTextureFile(const char* path, std::vector<uint8_t>& data,
             const size_t dot = std::string(path).find_last_of('.');
             if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
                 static constexpr const char* textureExtensions[] = {
-                    ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
+                    ".webp", ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
                 for (const char* extension : textureExtensions) {
                     std::vector<uint8_t> candidateData;
                     const std::string candidate = std::string(path) + extension;
@@ -249,7 +249,7 @@ bool FileSystem::readTextureFile(const char* path, std::vector<uint8_t>& data,
     const size_t dot = requested.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) return false;
     static constexpr const char* textureExtensions[] = {
-        ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
+        ".webp", ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
     for (const char* extension : textureExtensions) {
         const std::string candidate = requested + extension;
         if (readFile(candidate.c_str(), data)) {
@@ -295,7 +295,7 @@ bool FileSystem::fileExists(const char* path) const {
     const size_t dot = requested.find_last_of('.');
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
         static constexpr const char* textureExtensions[] = {
-            ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
+            ".webp", ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
         for (const char* extension : textureExtensions)
             if (fileExists((requested + extension).c_str())) return true;
     }

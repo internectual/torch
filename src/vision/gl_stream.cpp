@@ -3,6 +3,7 @@
 #include "core/console.h"
 #include "render/gl_wrap.h"
 #include "vision/gl_proto.h"
+#include "vision/snapshot_texture_cache.h"
 
 #include <zlib.h>
 
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <set>
 #include <mutex>
 #include <thread>
@@ -30,7 +32,10 @@ namespace {
 constexpr size_t kChunk = 4u << 20;          // flush a packet mid-frame past this many bytes
 constexpr size_t kSnapChunk = 6u << 20;
 constexpr size_t kBacklogFull = 2u << 20;    // a client with more queued than this gets resource ops only
-constexpr size_t kBacklogDrop = 96u << 20;   // ... and past this it is dropped (it reconnects)
+constexpr size_t kBacklogDrop = 96u << 20;
+constexpr uint64_t kInFlight = 3;
+constexpr size_t kPendingResources = 24u << 20;
+constexpr size_t kBootstrapResources = 96u << 20; // headroom while a large snapshot is being applied
 constexpr GLuint kMaxId = 16384;             // ids probed when enumerating driver objects
 
 std::thread::id gGlThread;
@@ -38,17 +43,33 @@ bool gThreadSet = false;
 Sink gSink;
 Writer gAll, gRes, gDump;
 bool gHasDump = false;
+using UniformKey = std::pair<GLuint, GLint>;
+struct UniformWrite { UniformKey key; size_t begin, end; };
+std::vector<UniformWrite> gUniformWrites;
+bool gUniformBarrier = false;
 unsigned gPresentFbo = 0;
 int gW = 0, gH = 0;
 
 struct Client {
     uint64_t id = 0;
     bool needSnapshot = true;
+    uint8_t snapshotTextureMode = 0;
     bool stale = true;   // its GL state does not match the start of the next full packet
+    bool flow = false;
+    uint64_t sent = 0, applied = 0;
+    bool bootstrapping = true;
+    std::shared_ptr<const std::vector<std::string>> snapshot;
+    size_t snapshotCursor = 0;
+    uint64_t firstFramePacket = 0;
+    std::string resources;
+    std::map<UniformKey, std::string> uniforms;
+    size_t uniformBytes = 0;
 };
 std::mutex gMutex;
 std::vector<Client> gClients;
-std::vector<uint64_t> gAdd, gRemove;
+std::vector<std::pair<uint64_t, uint8_t>> gAdd;
+std::vector<uint64_t> gRemove;
+std::set<uint64_t> gRequestedFlow;
 std::atomic<size_t> gClientCount{0};
 Stats gStats;
 std::mutex gStatsMutex;
@@ -71,9 +92,9 @@ bool ok() { return gThreadSet && std::this_thread::get_id() == gGlThread; }
 // One op written to both streams (the resource stream only for resource ops).
 struct E {
     bool res;
-    explicit E(Op o) {
+    explicit E(Op o, bool drawOnly = false) {
         const OpInfo* i = opInfo(o);
-        res = i && i->resource;
+        res = !drawOnly && i && i->resource;
         gAll.op(o);
         if (res) gRes.op(o);
     }
@@ -151,18 +172,35 @@ bool readFormat(GLint internal, GLenum& fmt, GLenum& type) {
 }
 
 struct SnapOut {
-    // Snapshot packets go to the clients that asked for one, in chunks.
-    std::vector<uint64_t> to;
-    size_t sent = 0;
+    // Capture one immutable resource snapshot for viewers joining this
+    // frame. Sending it is paced separately from the GL readback.
+    std::vector<std::string> chunks;
+    size_t bytes = 0, reusedBytes = 0, reusedLevels = 0;
+    explicit SnapOut(uint8_t mode) : textureRefs(mode > 0),
+        textures(32u << 20, mode >= 2 ? SnapshotTextureCache::Policy::EvictOldest
+                                     : SnapshotTextureCache::Policy::Clear) {}
+    bool textureRefs;
+    SnapshotTextureCache textures;
+    void uploadTexture(GLuint id, GLenum target, GLint level, GLint internal, GLint w, GLint h,
+                       GLenum fmt, GLenum type, const std::string& data) {
+        SnapshotTextureCache::Result cached;
+        if (textureRefs && target == GL_TEXTURE_2D && type == GL_UNSIGNED_BYTE &&
+            data.size() >= 4096 && data.size() <= (8u << 20))
+            cached = textures.findOrStore(static_cast<uint32_t>(
+                crc32(0, reinterpret_cast<const Bytef*>(data.data()), static_cast<uInt>(data.size()))), data);
+        if (cached.clear) E{OpSnapshotTexClear};
+        if (!cached.evicted.empty()) E(OpSnapshotTexDrop).ids(cached.evicted.data(), cached.evicted.size());
+        if (cached.stored) E(OpSnapshotTexData).u(cached.key).b(data.data(), data.size());
+        else if (cached.key) { reusedBytes += data.size(); ++reusedLevels; }
+        E upload(cached.key ? OpSnapshotTexImage2D : OpTexImage2D);
+        upload.u(id).i(target).i(level).i(internal).i(w).i(h).i(0).i(fmt).i(type);
+        if (cached.key) upload.u(cached.key);
+        else upload.b(data.data(), data.size());
+    }
     void flush() {
         if (gRes.size() == 0) return;
-        const std::string msg = pack(gRes.buf);
-        sent += msg.size();
-        for (uint64_t c : to) if (gSink.send) gSink.send(c, msg);
-        {
-            std::lock_guard<std::mutex> lock(gStatsMutex);
-            gStats.bytes += msg.size() * to.size();
-        }
+        chunks.push_back(pack(gRes.buf));
+        bytes += chunks.back().size();
         gRes.buf.clear();
         gAll.buf.clear();
     }
@@ -314,7 +352,7 @@ void snapshot(SnapOut& out) {
                     glGetTexImage(faceTarget, level, fmt, type, &data[0]);
                     if (glGetError() != GL_NO_ERROR) data.clear();
                 }
-                E(OpTexImage2D).u(id).i(faceTarget).i(level).i(internal).i(w).i(h).i(0).i(fmt).i(type).b(data.data(), data.size());
+                out.uploadTexture(id, faceTarget, level, internal, w, h, fmt, type, data);
                 out.check();
             }
         }
@@ -337,6 +375,8 @@ void snapshot(SnapOut& out) {
     glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
     glPixelStorei(GL_PACK_ROW_LENGTH, packRow);
     out.check();
+
+    if (out.textureRefs) E{OpSnapshotTexClear};
 
     // Shaders and programs
     for (GLuint id = 1; id < kMaxId; ++id) {
@@ -389,6 +429,9 @@ void snapshot(SnapOut& out) {
             glGetVertexAttribPointerv(a, GL_VERTEX_ATTRIB_ARRAY_POINTER, &ptr);
             if (buf) E(OpVertexAttribPointer).u(id).u(a).i(size).i(type).i(norm).i(stride).i((int64_t)(intptr_t)ptr).i(buf);
             if (enabled) E(OpEnableVertexAttrib).u(id).u(a);
+            GLint divisor = 0;
+            glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_DIVISOR, &divisor);
+            if (divisor) E(OpVertexAttribDivisor).u(id).u(a).i(divisor);
         }
         const GLint elem = geti(GL_ELEMENT_ARRAY_BUFFER_BINDING);
         T.vaoElem[id] = (GLuint)elem;
@@ -521,44 +564,60 @@ void emitStateDump(Writer& w) {
 void beginPacket() {
     // Clients that came or went.
     std::vector<uint64_t> fresh;
+    uint8_t snapshotTextureMode = 0;
     {
         std::lock_guard<std::mutex> lock(gMutex);
         for (uint64_t id : gRemove)
             gClients.erase(std::remove_if(gClients.begin(), gClients.end(), [&](const Client& c) { return c.id == id; }), gClients.end());
         gRemove.clear();
-        for (uint64_t id : gAdd) {
+        for (const auto& [id, mode] : gAdd) {
             Client c;
             c.id = id;
-            gClients.push_back(c);
+            c.snapshotTextureMode = mode;
+            c.flow = gRequestedFlow.erase(id) != 0;
+            gClients.push_back(std::move(c));
         }
         gAdd.clear();
         gClientCount = gClients.size();
-        for (Client& c : gClients)
-            if (c.needSnapshot) fresh.push_back(c.id);
+        // Mixed-capability viewers can join the same frame. Capture one
+        // wire format per frame; the other viewers start on the next one.
+        for (const Client& c : gClients) {
+            if (!c.needSnapshot) continue;
+            if (fresh.empty()) snapshotTextureMode = c.snapshotTextureMode;
+            if (c.snapshotTextureMode == snapshotTextureMode) fresh.push_back(c.id);
+        }
     }
     gAll.buf.clear();
     gRes.buf.clear();
     gDump.buf.clear();
+    gUniformWrites.clear();
+    gUniformBarrier = false;
     gHasDump = false;
     if (gClientCount == 0) { on = false; return; }
     if (!fresh.empty()) {
         on = false;
         initTracker();
         const auto snapStart = std::chrono::steady_clock::now();
-        SnapOut out;
-        out.to = fresh;
+        SnapOut out(snapshotTextureMode);
         // The canvas size first, so the page can size its drawing buffer.
         gRes.op(OpCanvas);
         gRes.i32(gW);
         gRes.i32(gH);
         snapshot(out);
-        Console::instance().printf(LogLevel::Info, "Vision: web player snapshot for %zu client(s): %.1f MB sent in %.0f ms",
-                                   fresh.size(), (double)out.sent / (1024.0 * 1024.0),
+        Console::instance().printf(LogLevel::Info, "Vision: web player snapshot for %zu client(s): %.1f MB prepared in %.0f ms",
+                                   fresh.size(), (double)out.bytes / (1024.0 * 1024.0),
                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapStart).count());
+        if (out.textureRefs)
+            Console::instance().printf(LogLevel::Info, "Vision: reused %zu texture levels (%.1f MiB of raw pixels)",
+                out.reusedLevels, double(out.reusedBytes) / (1024.0 * 1024.0));
         {
             std::lock_guard<std::mutex> lock(gMutex);
-            for (Client& c : gClients)
-                if (std::find(fresh.begin(), fresh.end(), c.id) != fresh.end()) { c.needSnapshot = false; c.stale = false; }
+            auto chunks = std::make_shared<const std::vector<std::string>>(std::move(out.chunks));
+            for (Client& c : gClients) {
+                if (std::find(fresh.begin(), fresh.end(), c.id) == fresh.end()) continue;
+                c.needSnapshot = false;
+                c.snapshot = chunks;
+            }
         }
         std::lock_guard<std::mutex> sl(gStatsMutex);
         gStats.snapshots++;
@@ -571,14 +630,63 @@ void beginPacket() {
     gAll.op(OpCanvas);
     gAll.i32(gW);
     gAll.i32(gH);
+    // A slow viewer may have missed the previous frame's Suppress(0).
+    gAll.op(OpSuppress);
+    gAll.i32(0);
     emitStateDump(gDump);
     gHasDump = true;
     on = true;
 }
 
+void flushDeferredUniforms(Client& c) {
+    for (const auto& [key, op] : c.uniforms) c.resources += op;
+    c.uniforms.clear();
+    c.uniformBytes = 0;
+}
+
+struct DeferredPacket {
+    std::string resources;
+    std::map<UniformKey, UniformWrite> uniforms;
+    bool prepared = false;
+
+    bool append(Client& c, size_t limit) {
+        if (gUniformBarrier) {
+            // Relinking, deleting, or writing arrays can invalidate or cross
+            // locations. Keep all those operations in their original order.
+            flushDeferredUniforms(c);
+            if (gRes.size() > limit || c.resources.size() > limit - gRes.size()) return false;
+            c.resources += gRes.buf;
+            return true;
+        }
+        if (!prepared) {
+            size_t end = 0;
+            for (const auto& op : gUniformWrites) {
+                resources.append(gRes.buf, end, op.begin - end);
+                end = op.end;
+                uniforms.insert_or_assign(op.key, op);
+            }
+            resources.append(gRes.buf, end, gRes.size() - end);
+            prepared = true;
+        }
+        // Uniform writes only affect draws; inside skipped frames retain
+        // the last value at each location, not every per-draw transform.
+        for (const auto& [key, op] : uniforms) {
+            auto& value = c.uniforms[key];
+            c.uniformBytes -= value.size();
+            value.assign(gRes.buf, op.begin, op.end - op.begin);
+            c.uniformBytes += value.size();
+        }
+        if (resources.size() + c.uniformBytes > limit ||
+            c.resources.size() > limit - resources.size() - c.uniformBytes) return false;
+        c.resources += resources;
+        return true;
+    }
+};
+
 void sendPacket(bool frameStartPacket) {
     if (gAll.size() == 0 && gRes.size() == 0 && !gHasDump) return;
     std::string full, res;
+    DeferredPacket deferred;
     bool haveFull = false, haveRes = false;
     std::vector<uint64_t> dead;
     uint64_t sent = 0;
@@ -586,11 +694,66 @@ void sendPacket(bool frameStartPacket) {
         std::lock_guard<std::mutex> lock(gMutex);
         for (Client& c : gClients) {
             if (c.needSnapshot) continue;
-            const size_t backlog = gSink.backlog ? gSink.backlog(c.id) : 0;
-            if (backlog > kBacklogDrop) { dead.push_back(c.id); continue; }
+            size_t backlog = gSink.backlog ? gSink.backlog(c.id) : 0;
+            if (c.snapshot) {
+                // Bound both the native socket queue (also for older viewers)
+                // and, with ACKs, the browser's not-yet-replayed chunks.
+                // Do not mix a newer frame's resources into a partial snapshot.
+                bool connected = true;
+                while (c.snapshotCursor < c.snapshot->size() && backlog <= kBacklogFull &&
+                       (!c.flow || c.sent - c.applied < kInFlight)) {
+                    const auto& chunk = (*c.snapshot)[c.snapshotCursor];
+                    if (!gSink.send || !gSink.send(c.id, chunk)) {
+                        connected = false;
+                        break;
+                    }
+                    ++c.snapshotCursor;
+                    ++c.sent;
+                    sent += chunk.size();
+                    backlog += chunk.size();
+                }
+                if (!connected) { dead.push_back(c.id); continue; }
+                if (c.snapshotCursor == c.snapshot->size()) c.snapshot.reset();
+            }
+            if (!c.bootstrapping && backlog > kBacklogDrop) {
+                if (c.flow && gSink.resync) gSink.resync(c.id);
+                dead.push_back(c.id);
+                continue;
+            }
             const bool wantFull = backlog <= kBacklogFull && (!c.stale || gHasDump);
-            std::string* msg;
-            if (wantFull) {
+            const bool waitingForSnapshot = c.bootstrapping && !c.firstFramePacket &&
+                (c.snapshot || !wantFull || (c.flow && c.sent != c.applied));
+            if (waitingForSnapshot || (c.flow && (!wantFull || c.sent - c.applied >= kInFlight))) {
+                // Skip obsolete draws, but retain ordered uploads, uniforms
+                // and deletes, including updates made during bootstrapping.
+                const size_t limit = c.bootstrapping ? kBootstrapResources : kPendingResources;
+                if (!deferred.append(c, limit)) {
+                    Console::instance().printf(LogLevel::Info, "Vision: viewer reload after exceeding the %zu MiB resource buffer%s",
+                                               limit >> 20, c.bootstrapping ? " during startup" : "");
+                    if (gSink.resync) gSink.resync(c.id);
+                    dead.push_back(c.id);
+                    continue;
+                }
+                c.stale = true;
+                if (frameStartPacket) {
+                    std::lock_guard<std::mutex> sl(gStatsMutex);
+                    gStats.droppedFrames++;
+                }
+                continue;
+            }
+            const std::string* msg = nullptr;
+            std::string catchUp;
+            const bool wasBootstrapping = c.bootstrapping;
+            if (wantFull && (!c.resources.empty() || !c.uniforms.empty())) {
+                flushDeferredUniforms(c);
+                c.resources += gDump.buf;
+                c.resources += gAll.buf;
+                catchUp = pack(c.resources);
+                if (wasBootstrapping) std::string().swap(c.resources);
+                else c.resources.clear();
+                msg = &catchUp;
+                c.stale = false;
+            } else if (wantFull) {
                 if (!haveFull) {
                     std::string payload = (gHasDump ? gDump.buf : std::string()) + gAll.buf;
                     full = pack(payload);
@@ -606,8 +769,14 @@ void sendPacket(bool frameStartPacket) {
                 gStats.resourceOnly++;
                 if (frameStartPacket) gStats.droppedFrames++;
             }
-            if (gSink.send && gSink.send(c.id, *msg)) sent += msg->size();
-            else dead.push_back(c.id);
+            if (gSink.send && gSink.send(c.id, *msg)) {
+                sent += msg->size();
+                ++c.sent;
+                if (wantFull && frameStartPacket && c.bootstrapping && !c.firstFramePacket) {
+                    c.firstFramePacket = c.sent;
+                    if (!c.flow) c.bootstrapping = false;
+                }
+            } else dead.push_back(c.id);
         }
         for (uint64_t id : dead)
             gClients.erase(std::remove_if(gClients.begin(), gClients.end(), [&](const Client& c) { return c.id == id; }), gClients.end());
@@ -636,6 +805,8 @@ void maybeFlush() {
     sendPacket(false);
     gAll.buf.clear();
     gRes.buf.clear();
+    gUniformWrites.clear();
+    gUniformBarrier = false;
 }
 
 } // namespace
@@ -647,15 +818,32 @@ Stream& Stream::get() {
     return s;
 }
 void Stream::setSink(Sink sink) { gSink = std::move(sink); }
-void Stream::addClient(uint64_t id) {
+void Stream::addClient(uint64_t id, uint8_t snapshotTextureMode) {
     std::lock_guard<std::mutex> lock(gMutex);
-    gAdd.push_back(id);
+    gAdd.emplace_back(id, snapshotTextureMode);
     gClientCount = gClients.size() + gAdd.size();
 }
 void Stream::removeClient(uint64_t id) {
     std::lock_guard<std::mutex> lock(gMutex);
-    gAdd.erase(std::remove(gAdd.begin(), gAdd.end(), id), gAdd.end());
+    std::erase_if(gAdd, [id](const auto& pending) { return pending.first == id; });
+    gRequestedFlow.erase(id);
     gRemove.push_back(id);
+}
+void Stream::acknowledge(uint64_t id, uint64_t packets) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    for (Client& c : gClients) {
+        if (c.id != id) continue;
+        if (packets == 0) c.flow = true;
+        else if (c.flow && packets > c.applied && packets <= c.sent) {
+            c.applied = packets;
+            if (c.firstFramePacket && packets >= c.firstFramePacket) c.bootstrapping = false;
+        }
+        return;
+    }
+    if (packets == 0 && std::any_of(gAdd.begin(), gAdd.end(), [id](const auto& pending) {
+            return pending.first == id;
+        }))
+        gRequestedFlow.insert(id);
 }
 size_t Stream::clientCount() const { return gClientCount; }
 bool Stream::recordingFrame() const { return on; }
@@ -740,6 +928,10 @@ void bindTexture(GLenum t, GLuint id) {
 void bindSampler(GLuint unit, GLuint s) { if (!ok()) return; if (unit < 32) T.sampler[unit] = s; E(OpBindSampler).u(unit).u(s); }
 void bindBufferBase(GLenum t, GLuint i, GLuint b) { if (!ok()) return; T.buf[t] = b; E(OpBindBufferBase).i(t).u(i).u(b); }
 void drawArrays(GLenum m, GLint first, GLsizei n) { if (!ok()) return; E(OpDrawArrays).i(m).i(first).i(n); }
+void drawArraysInstanced(GLenum m, GLint first, GLsizei n, GLsizei count) {
+    if (!ok()) return;
+    E(OpDrawArraysInstanced).i(m).i(first).i(n).i(count);
+}
 void drawElements(GLenum m, GLsizei n, GLenum t, const void* offset) {
     if (!ok()) return;
     E(OpDrawElements).i(m).i(n).i(t).i((int64_t)(intptr_t)offset);
@@ -801,17 +993,18 @@ void shaderSource(GLuint id, GLsizei count, const GLchar* const* strings, const 
 }
 void compileShader(GLuint id) { if (!ok() || gSkippedShaders.count(id)) return; E(OpCompileShader).u(id); }
 void deleteShader(GLuint id) { if (!ok()) return; if (!gSkippedShaders.erase(id)) E(OpDeleteShader).u(id); }
-void createProgram(GLuint id) { if (!ok()) return; E(OpCreateProgram).u(id); }
+void createProgram(GLuint id) { if (!ok()) return; gUniformBarrier = true; E(OpCreateProgram).u(id); }
 void attachShader(GLuint p, GLuint s) { if (!ok() || gSkippedShaders.count(s)) return; E(OpAttachShader).u(p).u(s); }
 void linkProgram(GLuint p) {
     if (!ok()) return;
+    gUniformBarrier = true;
     E(OpLinkProgram).u(p);
     // The values torch's shaders give their uniforms (initializers) reach the page here.
     GLint linked = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &linked);
     if (linked) emitProgramUniforms(p);
 }
-void deleteProgram(GLuint p) { if (!ok()) return; E(OpDeleteProgram).u(p); if (T.prog == p) T.prog = 0; }
+void deleteProgram(GLuint p) { if (!ok()) return; gUniformBarrier = true; E(OpDeleteProgram).u(p); if (T.prog == p) T.prog = 0; }
 void uniformLoc(GLuint prog, GLint loc, const GLchar* name) { if (!ok()) return; E(OpUniformLoc).u(prog).i(loc).s(name ? name : ""); }
 
 namespace {
@@ -893,11 +1086,11 @@ void drawBuffers(GLsizei n, const GLenum* bufs) {
     E(OpDrawBuffers).u(T.fboDraw).ids(v.data(), v.size());
 }
 void readBuffer(GLenum mode) { if (!ok() || !T.fboRead) return; E(OpReadBufferFbo).u(T.fboRead).i(mode); }
-void bufferData(GLenum t, GLsizeiptr size, const void* data, GLenum usage) {
+void bufferData(GLenum t, GLsizeiptr size, const void* data, GLenum usage, bool drawOnly) {
     if (!ok()) return;
     const GLuint buf = boundBuffer(t);
     if (!buf) return;
-    E(OpBufferData).u(buf).i(t).i((int64_t)size).i(usage).b(data, data ? (size_t)size : 0);
+    E(OpBufferData, drawOnly).u(buf).i(t).i((int64_t)size).i(usage).b(data, data ? (size_t)size : 0);
     maybeFlush();
 }
 void bufferSubData(GLenum t, GLintptr off, GLsizeiptr size, const void* data) {
@@ -913,10 +1106,16 @@ void vertexAttribPointer(GLuint idx, GLint size, GLenum type, GLboolean norm, GL
     if (!buf) return;  // client-side arrays are not used by torch
     E(OpVertexAttribPointer).u(T.vao).u(idx).i(size).i(type).i(norm).i(stride).i((int64_t)(intptr_t)ptr).u(buf);
 }
+void vertexAttribDivisor(GLuint idx, GLuint divisor) {
+    if (!ok()) return;
+    E(OpVertexAttribDivisor).u(T.vao).u(idx).u(divisor);
+}
 void enableVertexAttrib(GLuint idx, bool value) { if (!ok()) return; E(value ? OpEnableVertexAttrib : OpDisableVertexAttrib).u(T.vao).u(idx); }
 void uniform(int kind, GLint loc, GLsizei count, const void* data) {
     if (!ok() || loc < 0 || !T.prog) return;
     static const size_t floats[] = {0, 1, 2, 3, 4, 1, 16, 16};
+    const size_t start = gRes.size();
+    if (count != 1) gUniformBarrier = true;
     if (kind == 7) {  // transposed matrices: WebGL has no transpose flag
         std::vector<float> m((size_t)count * 16);
         const float* s = (const float*)data;
@@ -924,9 +1123,10 @@ void uniform(int kind, GLint loc, GLsizei count, const void* data) {
             for (int r = 0; r < 4; ++r)
                 for (int c = 0; c < 4; ++c) m[(size_t)k * 16 + (size_t)c * 4 + (size_t)r] = s[(size_t)k * 16 + (size_t)r * 4 + (size_t)c];
         E(OpUniform).u(T.prog).i(loc).i(UniformMat4).b(m.data(), m.size() * 4);
-        return;
+    } else {
+        E(OpUniform).u(T.prog).i(loc).i(kind).b(data, floats[kind] * 4 * (size_t)std::max(count, 1));
     }
-    E(OpUniform).u(T.prog).i(loc).i(kind).b(data, floats[kind] * 4 * (size_t)std::max(count, 1));
+    if (!gUniformBarrier) gUniformWrites.push_back({{T.prog, loc}, start, gRes.size()});
 }
 void pixelStorei(GLenum pname, GLint v) {
     if (!ok()) return;

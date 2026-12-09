@@ -1,5 +1,8 @@
 // The t2launch hook's HUD bar layout, radar projection and sky rotation.
 #include "game/eye_candy.h"
+#include "render/modern_lighting.h"
+#include "render/modern_weather.h"
+#include "render/modern_ground_cover.h"
 #include <cassert>
 #include <cmath>
 
@@ -61,6 +64,9 @@ int main() {
     assert(skyRotationSpeed("abc") == 0.0f);
     assert(skyRotationSpeed("0.2x") == 0.0f);
     assert(skyRotationSpeed("21") == 0.0f);
+    float speed = 1.0f;
+    assert(!parseSkyRotationSpeed("nan", speed) && speed == 1.0f);
+    assert(parseSkyRotationSpeed("0", speed) && speed == 0.0f);
 
     // Rotation advances by elapsed time, caps a long frame, holds at 0.
     SkyRotation sky;
@@ -78,5 +84,55 @@ int main() {
     // It stays within one turn.
     for (int i = 0; i < 100; ++i) sky.advance(20.0f, 20.1 + 0.25 * (i + 1));
     assert(sky.angle >= -3.1416f && sky.angle <= 3.1416f);
+    // The optional cloud shadow uses the stock cloud scroll scale, is world
+    // anchored, fades at low sun, and disappears for zero storm opacity.
+    using ModernLighting::cloudProjection;
+    using ModernLighting::sceneSeconds;
+    assert(sceneSeconds(false, false, 9.0f, 2.0f) == 9.0f);
+    assert(sceneSeconds(true, true, 9.0f, 2.0f) == 9.0f);
+    assert(sceneSeconds(true, false, 9.0f, 2.0f) == 2.0f);
+    assert(sceneSeconds(true, false, 11.0f, 2.0f) == 2.0f);
+    assert(sceneSeconds(true, false, 13.0f, 1.0f) == 1.0f);
+    auto cloud = cloudProjection({0.25f, 0.5f, -0.25f}, 0.0f, 1.0f,
+                                 0.02f, 0.35f, 500.0f, 50.0f, 1.0f, 2.0);
+    assert(cloud.strength == 0.38f && cloud.plane.r == 0.5f && cloud.plane.g == -0.5f);
+    assert(cloud.plane.b > 50.0f && cloud.plane.a > 0.0f);
+    assert(std::fabs(cloud.offset.x - 0.25f) < 1e-6f && cloud.offset.y == 0.0f);
+    const auto backwardWind = cloudProjection({0, 1, 0}, 1.0f, 0.0f,
+                                               0.02f, 0.35f, 500.0f, 50.0f, 0.5f, 2.0);
+    assert(backwardWind.strength == 0.19f && std::fabs(backwardWind.offset.y - 0.75f) < 1e-6f);
+    assert(cloudProjection({1, 0.1f, 0}, 0, 0, 1, 0.35f, 500, 50, 1, 0).strength < 0.1f);
+    assert(cloudProjection({1, 0.05f, 0}, 0, 0, 1, 0.35f, 500, 50, 1, 0).strength == 0);
+    assert(cloudProjection({0, 1, 0}, 0, 0, 1, 0.35f, 500, 50, 0, 0).strength == 0);
+    using ModernWeather::rainCoverage;
+    assert(rainCoverage(true, true, 0, 0.5f) == 0.5f);
+    assert(rainCoverage(true, false, 0, 1.0f) == 0.0f);
+    assert(rainCoverage(false, true, 0, 1.0f) == 0.0f);
+    assert(rainCoverage(true, true, 1, 1.0f) == 0.0f);
+    assert(rainCoverage(true, true, 2, 1.0f) == 0.0f);
+    const Point3F hit = ModernWeather::strikeOrigin({10,20,30}, {100,120,200}, 0, 1);
+    assert(hit.x == -40 && hit.y == 20 && hit.z == -30);
+    assert(ModernWeather::flashEnvelope(0) == 1.0f);
+    assert(ModernWeather::flashEnvelope(0.11f) == 0.25f);
+    assert(ModernWeather::flashEnvelope(0.22f) == 0.0f);
+    assert(ModernWeather::flashEnvelope(-0.01f) == 0.0f);
+    assert(ModernWeather::flashFalloff({0,0,0}, {100,0,0}, 100) == 0.0f);
+    assert(GroundCover::allowed(true, true, false, false));
+    assert(!GroundCover::allowed(true, true, false, true));
+    assert(!GroundCover::allowed(true, true, true, false));
+    assert(!GroundCover::allowed(false, true, false, false));
+    assert(!GroundCover::allowed(true, false, false, false));
+    const auto mission = GroundCover::missionSeed("RiverDance");
+    assert(mission == GroundCover::missionSeed("missions/RIVERDANCE.MIS"));
+    assert(mission != GroundCover::missionSeed("Katabatic"));
+    uint32_t tileA = GroundCover::tileSeed(mission, -4, 9), tileB = tileA;
+    for (int z = 0; z < GroundCover::samplesPerAxis; ++z) {
+        for (int x = 0; x < GroundCover::samplesPerAxis; ++x) {
+            const auto a = GroundCover::candidate(tileA, -4, 9, x, z);
+            const auto b = GroundCover::candidate(tileB, -4, 9, x, z);
+            assert(a.x == b.x && a.z == b.z && a.pick == b.pick);
+            assert(a.x >= -128.0f && a.x < -96.0f && a.z >= 288.0f && a.z < 320.0f);
+        }
+    }
     return 0;
 }

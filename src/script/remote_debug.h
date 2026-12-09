@@ -15,6 +15,7 @@
 //                     EVALOUT <tag> <value>, FILELISTOUT <files>,
 //                     BREAKLISTOUT <file> <n> (<skip> <count>)*,
 //                     OBJTAGLISTOUT <tag> (<field> "<value>")*, DBGERR ...
+#include "script/remote_link.h"
 #include <string>
 #include <unordered_map>
 
@@ -24,9 +25,10 @@ struct VMValue;
 namespace RemoteDebug {
 
 // telnetSetParameters(port, consolePass, listenPass).
-void setTelnetParameters(int port, const std::string& consolePass, const std::string& listenPass);
+void setTelnetParameters(int port, const std::string& consolePass, const std::string& listenPass, bool localOnly = false);
 // dbgSetParameters(port, pass).
-void setDebugParameters(int port, const std::string& password);
+void setDebugParameters(int port, const std::string& password, bool localOnly = false);
+std::string listenerAddress(Interface protocol);
 // Accepts connections, reads commands and runs posted console lines; once
 // per main-loop iteration.
 void process();
@@ -36,7 +38,8 @@ void process();
 // (function empty). vmLocals is a compiled function's local table, which
 // EVAL reads and writes.
 void pushFrame(const std::string& file, const std::string& function,
-               std::unordered_map<std::string, VMValue>* vmLocals = nullptr);
+               std::unordered_map<std::string, VMValue>* vmLocals = nullptr,
+               bool keysHaveSigil = true);
 void popFrame();
 // A debugger client is connected; statement() has work to do.
 bool attached();

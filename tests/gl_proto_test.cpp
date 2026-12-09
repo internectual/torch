@@ -71,7 +71,15 @@ static void roundTrip() {
             CHECK(!decodeOp(t, g, a));
         }
     }
-    CHECK(tested == 79);
+    CHECK(tested == 85);
+    CHECK(OpDrawArrays == 32 && OpUniform == 80 && OpCanvas == 100 && OpPresent == 101);
+    CHECK(!opInfo(OpDrawArraysInstanced)->resource && opInfo(OpVertexAttribDivisor)->resource);
+    CHECK(OpSnapshotTexData == 82 && OpSnapshotTexImage2D == 83 && OpSnapshotTexClear == 84);
+    CHECK(OpSnapshotTexDrop == 85 && opInfo(OpSnapshotTexDrop)->resource);
+    CHECK(std::string(opInfo(OpSnapshotTexDrop)->sig) == "I");
+    CHECK(OpCanvas == 100 && OpPresent == 101 && OpSuppress == 102);
+    CHECK(opInfo(OpSnapshotTexData)->resource && opInfo(OpSnapshotTexClear)->resource);
+    CHECK(std::string(opInfo(OpSnapshotTexImage2D)->sig) == "iiiiiiiiii");
     // unknown id, and absurd lengths
     {
         const char bad[] = {(char)250};
@@ -128,7 +136,8 @@ static std::vector<std::string> shadersIn(const std::string& file) {
 
 static void shaders() {
     const char* files[] = {"src/render/shader.cpp", "src/render/projected_shadows.cpp", "src/core/platform.cpp", "src/game/game.cpp",
-                           "src/render/terrain.cpp", "src/render/gui_renderer.cpp", "src/render/renderer.cpp"};
+                           "src/render/terrain.cpp", "src/render/gui_renderer.cpp", "src/render/renderer.cpp",
+                           "src/render/modern_ground_cover.cpp"};
     int total = 0;
     for (const char* file : files) {
         for (const std::string& src : shadersIn(file)) {
@@ -181,7 +190,8 @@ static void shaders() {
 // --dump-es DIR writes every translated shader (n.vert / n.frag) for a WebGL2 compile check.
 static void dumpEs(const std::string& dir) {
     const char* files[] = {"src/render/shader.cpp", "src/render/projected_shadows.cpp", "src/core/platform.cpp", "src/game/game.cpp",
-                           "src/render/terrain.cpp", "src/render/gui_renderer.cpp", "src/render/renderer.cpp"};
+                           "src/render/terrain.cpp", "src/render/gui_renderer.cpp", "src/render/renderer.cpp",
+                           "src/render/modern_ground_cover.cpp"};
     int n = 0;
     for (const char* file : files)
         for (const std::string& src : shadersIn(file)) {

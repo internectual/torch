@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <functional>
 #include <cstdint>
+#include <deque>
 
 struct TSPosition {
     const char* ptr{};
@@ -43,9 +44,10 @@ public:
     void set(const std::string& name, const VMValue& val);
     VMValue get(const std::string& name);
     size_t depth() const { return scopes.size(); }
-    const std::unordered_map<std::string, VMValue>& top() const;
+    std::unordered_map<std::string, VMValue>& top() { return scopes.back(); }
 private:
-    std::vector<std::unordered_map<std::string, VMValue>> scopes;
+    // A paused debugger can evaluate against an older scope while pushing a temporary one.
+    std::deque<std::unordered_map<std::string, VMValue>> scopes;
 };
 
 struct DSOFunction;
@@ -70,7 +72,8 @@ public:
     VMValue execute(const std::string& source, const std::string& filename = "");
     // The remote debugger: code run in a compiled function's frame (its
     // %locals read and written back), and a source file's break lines.
-    VMValue executeWithLocals(const std::string& source, std::unordered_map<std::string, VMValue>& vmLocals);
+    VMValue executeWithLocals(const std::string& source, std::unordered_map<std::string, VMValue>& vmLocals,
+                              bool keysHaveSigil = true);
     std::vector<int> breakLines(const std::string& file);
     VMValue executeFile(const std::string& path);
     void unloadFile(const std::string& path);

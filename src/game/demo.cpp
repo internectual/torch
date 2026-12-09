@@ -2584,10 +2584,10 @@ bool DemoParser::readEventPayload(BitStream& bs, NetEventInfo& ev,
         ev.hasGravity = true;
     } else if (ev.classId == T2Demo::NetEventClassFirst + 6) { // LightningStrikeEvent
         if (bs.readFlag()) {
-            bs.readInt(11);   // source ghost
-            bs.readFloat(10); // strike x
-            bs.readFloat(10); // strike y
-            if (bs.readFlag()) bs.readInt(11); // target ghost
+            ev.lightningSource = bs.readInt(11);
+            ev.lightningX = bs.readFloat(10);
+            ev.lightningY = bs.readFloat(10);
+            if (bs.readFlag()) ev.lightningTarget = bs.readInt(11);
         }
     } else if (ev.classId == T2Demo::NetEventClassFirst + 12) { // SensorGroupColorEvent
         const int sensorGroup = bs.readInt(5);
