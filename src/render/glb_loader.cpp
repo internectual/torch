@@ -20,6 +20,29 @@ static inline int clampGLBCount(int v) {
     return v;
 }
 
+static float glbHalfToFloat(uint16_t half) {
+    const uint32_t sign = (uint32_t)(half & 0x8000u) << 16;
+    int exponent = (half >> 10) & 0x1f;
+    uint32_t mantissa = half & 0x03ffu;
+    uint32_t bits;
+    if (exponent == 0) {
+        if (mantissa == 0) bits = sign;
+        else {
+            exponent = -14;
+            while ((mantissa & 0x0400u) == 0) { mantissa <<= 1; --exponent; }
+            mantissa &= 0x03ffu;
+            bits = sign | ((uint32_t)(exponent + 127) << 23) | (mantissa << 13);
+        }
+    } else if (exponent == 31) {
+        bits = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        bits = sign | ((uint32_t)(exponent + 112) << 23) | (mantissa << 13);
+    }
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
 
 // ─── Minimal JSON parser ───────────────────────────────────────────
 
@@ -413,6 +436,11 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
                 matInfo.resourcePath = ext["resource_path"].asStr();
                 for (auto& c : matInfo.resourcePath) if (c == '\\') c = '/';
             }
+            if (ext["treeMaterial"].t == JType::Num) {
+                const auto sourceSlot = ext["treeMaterial"].asInt();
+                if (sourceSlot >= 0 && sourceSlot <= 65535)
+                    matInfo.treeMaterial = (int)sourceSlot;
+            }
             // Parse flag_names
             const JVal& fns = ext["flag_names"];
             if (fns.t != JType::Null) {
@@ -493,10 +521,95 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
 
         for (size_t p = 0; p < primArr.size(); p++) {
             const JVal& prim = primArr[p];
-            int mode = (int)prim["mode"].asInt();
-            if (mode == 0) mode = 4; // default triangles
+            const JVal& mode = prim["mode"];
+            const int primitiveMode = mode.t == JType::Num ? (int)mode.asInt() : 4;
 
-            if (mode != 4) continue; // Skip non-triangle primitives
+            // MapGenius authors fine vine fibers as glTF point primitives with
+            // per-point ribbon data. Expand each point to the same five-vertex
+            // ribbon used by its modern tree renderer so Torch can draw it in
+            // the normal indexed-triangle path.
+            if (primitiveMode == 0) {
+                const JVal& attrs = prim["attributes"];
+                const int positionIndex = (int)attrs["POSITION"].asInt();
+                const int widthIndex = (int)attrs["_FIBERWIDTH"].asInt();
+                const int bendIndex = (int)attrs["_FIBERBEND"].asInt();
+                const int tipIndex = (int)attrs["_FIBERTIP"].asInt();
+                const int normalIndex = (int)attrs["_FIBERNORMAL"].asInt();
+                auto validAccessor = [&](int index, int components) {
+                    if (index < 0 || index >= (int)accessors.size()) return false;
+                    const auto& accessor = accessors[(size_t)index];
+                    const char* type = components == 3 ? "VEC3" : "VEC4";
+                    return accessor.bufferView >= 0 && accessor.bufferView < (int)bufViews.size() &&
+                        accessor.type == type && (accessor.componentType == 5123 || accessor.componentType == 5126);
+                };
+                if (!validAccessor(positionIndex, 3) || !validAccessor(widthIndex, 4) ||
+                    !validAccessor(bendIndex, 4) || !validAccessor(tipIndex, 3) ||
+                    !validAccessor(normalIndex, 3)) continue;
+
+                auto readVector = [&](int accessorIndex, int vertex, float* out, int components) {
+                    const auto& accessor = accessors[(size_t)accessorIndex];
+                    const auto& view = bufViews[(size_t)accessor.bufferView];
+                    const int componentBytes = componentSize(accessor.componentType);
+                    const int stride = view.byteStride > 0 ? view.byteStride : components * componentBytes;
+                    const size_t at = (size_t)view.byteOffset + (size_t)accessor.byteOffset + (size_t)vertex * (size_t)stride;
+                    if (vertex < 0 || vertex >= accessor.count || at > binLen ||
+                        binLen - at < (size_t)(components * componentBytes)) return false;
+                    for (int c = 0; c < components; ++c) {
+                        if (accessor.componentType == 5126) std::memcpy(&out[c], binData + at + (size_t)c * 4, 4);
+                        else { uint16_t half; std::memcpy(&half, binData + at + (size_t)c * 2, 2); out[c] = glbHalfToFloat(half); }
+                    }
+                    return true;
+                };
+                const int fiberCount = std::min({accessors[(size_t)positionIndex].count,
+                    accessors[(size_t)widthIndex].count, accessors[(size_t)bendIndex].count,
+                    accessors[(size_t)tipIndex].count, accessors[(size_t)normalIndex].count});
+                MeshData fibers;
+                fibers.vertices.reserve((size_t)fiberCount * 5);
+                fibers.indices.reserve((size_t)fiberCount * 9);
+                static const uint32_t ribbonIndices[] = {0, 1, 2, 2, 1, 3, 2, 3, 4};
+                for (int i = 0; i < fiberCount; ++i) {
+                    float root[3], width[4], bend[4], tip[3], normal[3];
+                    if (!readVector(positionIndex, i, root, 3) || !readVector(widthIndex, i, width, 4) ||
+                        !readVector(bendIndex, i, bend, 4) || !readVector(tipIndex, i, tip, 3) ||
+                        !readVector(normalIndex, i, normal, 3)) continue;
+                    const uint32_t base = (uint32_t)fibers.vertices.size();
+                    for (int corner = 0; corner < 5; ++corner) {
+                        float x = root[0], y = root[1], z = root[2];
+                        if (corner < 2) {
+                            const float side = corner == 0 ? -1.0f : 1.0f;
+                            const float extent = width[3] == 1.0f ? 0.0f : 1.0f;
+                            x += side * extent * width[0]; y += side * extent * width[1]; z += side * extent * width[2];
+                        } else if (corner > 3 || width[3] == 0.0f) {
+                            x += tip[0]; y += tip[1]; z += tip[2];
+                        } else {
+                            const float side = corner == 2 ? -1.0f : 1.0f;
+                            const float extent = width[3] == 2.0f ? 0.69f : 0.85f;
+                            x += bend[0] + side * extent * width[0];
+                            y += bend[1] + side * extent * width[1];
+                            z += bend[2] + side * extent * width[2];
+                        }
+                        const float light = corner < 2 ? 0.70f : (corner > 3 || width[3] == 0.0f ? 1.54f : 1.12f);
+                        Vertex vertex;
+                        vertex.pos = {x, y, z};
+                        vertex.normal = {normal[0], normal[1], normal[2]};
+                        vertex.uv = {-1.0f, 0.0f};
+                        vertex.color = {1.14f * bend[3] * light, 0.89f * bend[3] * light,
+                                        0.70f * bend[3] * light, 1.0f};
+                        // Mark fiber ribbons for the shared near-canopy wind
+                        // path. Height along the ribbon gives each cross
+                        // section a coherent phase while the tip can flex.
+                        const float along = corner < 2 ? 0.0f : (corner > 3 || width[3] == 0.0f ? 1.0f : 0.55f);
+                        const float phase = std::fmod(std::fabs(root[0] * 12.9898f + root[1] * 78.233f + root[2] * 37.719f), 6.2831853f);
+                        vertex.leafDetail = {0.0f, 0.0f, along, 1.0f};
+                        vertex.bladeWind = {phase, 0.7f};
+                        fibers.vertices.push_back(vertex);
+                    }
+                    for (uint32_t index : ribbonIndices) fibers.indices.push_back(base + index);
+                }
+                if (!fibers.vertices.empty()) result.meshes.push_back(std::move(fibers));
+                continue;
+            }
+            if (primitiveMode != 4) continue;
 
             // Get attribute accessor indices
             const JVal& attrs = prim["attributes"];
@@ -505,7 +618,6 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
             int uv0Acc = (int)attrs["TEXCOORD_0"].asInt();
             int idxAcc = (int)prim["indices"].asInt();
             int rawMatIdx = (int)prim["material"].asInt();
-
             if (posAcc < 0 || posAcc >= (int)accessors.size()) continue;
             if (idxAcc < 0 || idxAcc >= (int)accessors.size()) continue;
 
@@ -529,6 +641,12 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
             size_t nrmBase = 0, uv0Base = 0;
             int nrmStride = 0, uv0Stride = 0;
             bool hasNormals = false, hasUVs = false;
+            size_t colorBase = 0;
+            int colorStride = 0, colorComponents = 0, colorComponentType = 0;
+            bool hasTreeColor = false;
+            size_t leafDetailBase = 0, bladeWindBase = 0;
+            int leafDetailStride = 0, bladeWindStride = 0;
+            bool hasLeafDetail = false, hasBladeWind = false;
 
             // Resolve normal and UV accessors independently; glTF permits
             // each attribute to use a separate buffer view.
@@ -552,6 +670,43 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
                     hasUVs = uv0Stride >= 8;
                 }
             }
+            int colorAcc = -1;
+            if (attrs.o.find("_TREECOLOR") != attrs.o.end())
+                colorAcc = (int)attrs["_TREECOLOR"].asInt();
+            else if (attrs.o.find("COLOR_0") != attrs.o.end())
+                colorAcc = (int)attrs["COLOR_0"].asInt();
+            if (colorAcc >= 0 && colorAcc < (int)accessors.size()) {
+                const auto& colorA = accessors[colorAcc];
+                if (colorA.bufferView >= 0 && colorA.bufferView < (int)bufViews.size() &&
+                    (colorA.componentType == 5126 || colorA.componentType == 5123) &&
+                    (colorA.type == "VEC3" || colorA.type == "VEC4") && colorA.count >= vertexCount) {
+                    const auto& colorBV = bufViews[colorA.bufferView];
+                    const int componentSize = colorA.componentType == 5126 ? 4 : 2;
+                    colorComponents = colorA.type == "VEC4" ? 4 : 3;
+                    colorStride = colorBV.byteStride > 0 ? colorBV.byteStride : componentSize * colorComponents;
+                    colorBase = (size_t)colorBV.byteOffset + (size_t)colorA.byteOffset;
+                    colorComponentType = colorA.componentType;
+                    hasTreeColor = colorStride >= componentSize * colorComponents;
+                }
+            }
+            auto halfAttribute = [&](const char* semantic, int components,
+                                     size_t& base, int& stride) {
+                const auto found = attrs.o.find(semantic);
+                if (found == attrs.o.end()) return false;
+                const int accessorIndex = (int)found->second.asInt();
+                if (accessorIndex < 0 || accessorIndex >= (int)accessors.size()) return false;
+                const auto& accessor = accessors[(size_t)accessorIndex];
+                const char* type = components == 4 ? "VEC4" : "VEC2";
+                if (accessor.bufferView < 0 || accessor.bufferView >= (int)bufViews.size() ||
+                    accessor.componentType != 5123 || accessor.type != type ||
+                    accessor.count < vertexCount) return false;
+                const auto& view = bufViews[(size_t)accessor.bufferView];
+                stride = view.byteStride > 0 ? view.byteStride : components * 2;
+                base = (size_t)view.byteOffset + (size_t)accessor.byteOffset;
+                return stride >= components * 2;
+            };
+            hasLeafDetail = halfAttribute("_LEAFDETAIL", 4, leafDetailBase, leafDetailStride);
+            hasBladeWind = halfAttribute("_BLADEWIND", 2, bladeWindBase, bladeWindStride);
 
             // Build vertices
             std::vector<Vertex> verts;
@@ -590,6 +745,34 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
                 v.normal = { nx, ny, nz };
                 v.uv = { u, vtx };
                 v.color = { 1.0f, 1.0f, 1.0f, 1.0f };
+                if (hasTreeColor) {
+                    const size_t colorAt = colorBase + (size_t)vi * (size_t)colorStride;
+                    const int componentSize = colorComponentType == 5126 ? 4 : 2;
+                    if (colorAt <= binLen && binLen - colorAt >= (size_t)(componentSize * colorComponents)) {
+                        float channels[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                        for (int channel = 0; channel < colorComponents; ++channel) {
+                            const uint8_t* value = binData + colorAt + (size_t)channel * componentSize;
+                            if (colorComponentType == 5126) std::memcpy(&channels[channel], value, sizeof(float));
+                            else { uint16_t half; std::memcpy(&half, value, sizeof(half)); channels[channel] = glbHalfToFloat(half); }
+                        }
+                        v.color = {channels[0], channels[1], channels[2], channels[3]};
+                    }
+                }
+                if (hasLeafDetail) {
+                    const size_t at = leafDetailBase + (size_t)vi * (size_t)leafDetailStride;
+                    if (at <= binLen && binLen - at >= sizeof(uint16_t) * 4) {
+                        uint16_t values[4]; std::memcpy(values, binData + at, sizeof(values));
+                        v.leafDetail = {glbHalfToFloat(values[0]), glbHalfToFloat(values[1]),
+                                        glbHalfToFloat(values[2]), glbHalfToFloat(values[3])};
+                    }
+                }
+                if (hasBladeWind) {
+                    const size_t at = bladeWindBase + (size_t)vi * (size_t)bladeWindStride;
+                    if (at <= binLen && binLen - at >= sizeof(uint16_t) * 2) {
+                        uint16_t values[2]; std::memcpy(values, binData + at, sizeof(values));
+                        v.bladeWind = {glbHalfToFloat(values[0]), glbHalfToFloat(values[1])};
+                    }
+                }
 
                 verts.push_back(v);
             }

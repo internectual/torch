@@ -459,6 +459,10 @@ static void giveEveryMaterialASlot(DTSLoadResult& result, Slots& slots,
     }
 }
 
+static bool loadMaterialTexture(FileSystem& fs, const std::string& path, Texture& texture) {
+    return Renderer::loadTextureAsset(fs, path.c_str(), texture);
+}
+
 static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* name) {
     DTSLoadResult result;
     if (!data || size < 4) return result;
@@ -1068,37 +1072,29 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
                 };
                 for (auto& tc : texCands) {
                     if (loaded) break;
-                    auto exactTextureData = fs.read(tc.c_str());
+                    Texture t;
+                    const bool textureLoaded = loadMaterialTexture(fs, tc, t);
                     if (getenv("TORCH_DTS_TEXDIAG") && lower.ends_with("plasmaturret"))
                         Console::instance().printf(LogLevel::Info,
-                            "DTS TEXDIAG: IFL candidate '%s' bytes=%zu",
-                            tc.c_str(), exactTextureData.size());
-                    if (!exactTextureData.empty()) {
-                        Texture t;
-                        t.load(exactTextureData.data(), exactTextureData.size());
-                        if (t.loaded) {
+                            "DTS TEXDIAG: IFL candidate '%s' decoded=%d",
+                            tc.c_str(), textureLoaded ? 1 : 0);
+                    if (textureLoaded) {
+                        matSlots[i].texIdx = (int)result.textures.size();
+                        uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
+                        result.materialFlags.push_back(flags);
+                        result.textures.push_back(std::move(t));
+                        loaded = true;
+                        break;
+                    }
+                    for (auto* e : texExts) {
+                        Texture variant;
+                        if (loadMaterialTexture(fs, tc + e, variant)) {
                             matSlots[i].texIdx = (int)result.textures.size();
                             uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
                             result.materialFlags.push_back(flags);
-                            result.textures.push_back(std::move(t));
+                            result.textures.push_back(std::move(variant));
                             loaded = true;
                             break;
-                        }
-                    }
-                    for (auto* e : texExts) {
-                        auto d = fs.read((tc + e).c_str());
-                        if (!d.empty()) {
-                            Texture t;
-                            if (strcmp(e, ".bm8") == 0) t.loadBM8(d.data(), d.size());
-                            else t.load(d.data(), d.size());
-                            if (t.loaded) {
-                                matSlots[i].texIdx = (int)result.textures.size();
-                                uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
-                                result.materialFlags.push_back(flags);
-                                result.textures.push_back(std::move(t));
-                                loaded = true;
-                                break;
-                            }
                         }
                     }
                 }
@@ -1125,33 +1121,24 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
                     };
                     for (auto& tc : texCands) {
                         if (loaded) break;
-                        auto exactTextureData = fs.read(tc.c_str());
-                        if (!exactTextureData.empty()) {
-                            Texture t;
-                            t.load(exactTextureData.data(), exactTextureData.size());
-                            if (t.loaded) {
+                        Texture t;
+                        if (loadMaterialTexture(fs, tc, t)) {
+                            matSlots[i].texIdx = (int)result.textures.size();
+                            uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
+                            result.materialFlags.push_back(flags);
+                            result.textures.push_back(std::move(t));
+                            loaded = true;
+                            break;
+                        }
+                        for (auto* e : texExts) {
+                            Texture variant;
+                            if (loadMaterialTexture(fs, tc + e, variant)) {
                                 matSlots[i].texIdx = (int)result.textures.size();
                                 uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
                                 result.materialFlags.push_back(flags);
-                                result.textures.push_back(std::move(t));
+                                result.textures.push_back(std::move(variant));
                                 loaded = true;
                                 break;
-                            }
-                        }
-                        for (auto* e : texExts) {
-                            auto d = fs.read((tc + e).c_str());
-                            if (!d.empty()) {
-                                Texture t;
-                                if (strcmp(e, ".bm8") == 0) t.loadBM8(d.data(), d.size());
-                                else t.load(d.data(), d.size());
-                                if (t.loaded) {
-                                    matSlots[i].texIdx = (int)result.textures.size();
-                                    uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
-                                    result.materialFlags.push_back(flags);
-                                    result.textures.push_back(std::move(t));
-                                    loaded = true;
-                                    break;
-                                }
                             }
                         }
                     }
@@ -1163,19 +1150,14 @@ static DTSLoadResult loadDTSOld(const uint8_t* data, size_t size, const char* na
         if (!loaded) for (auto& c : cands) {
             if (loaded) break;
             for (auto* e : texExts) {
-                auto d = fs.read((c + e).c_str());
-                if (!d.empty()) {
-                    Texture t;
-                    if (strcmp(e, ".bm8") == 0) t.loadBM8(d.data(), d.size());
-                    else t.load(d.data(), d.size());
-                    if (t.loaded) {
-                        matSlots[i].texIdx = (int)result.textures.size();
-                        uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
-                        result.materialFlags.push_back(flags);
-                        result.textures.push_back(std::move(t));
-                        loaded = true;
-                        break;
-                    }
+                Texture t;
+                if (loadMaterialTexture(fs, c + e, t)) {
+                    matSlots[i].texIdx = (int)result.textures.size();
+                    uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
+                    result.materialFlags.push_back(flags);
+                    result.textures.push_back(std::move(t));
+                    loaded = true;
+                    break;
                 }
             }
         }
@@ -1759,35 +1741,26 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
                 };
                 for (auto& tc : texCands) {
                     if (loaded) break;
-                    auto exactTextureData = fs.read(tc.c_str());
-                    if (!exactTextureData.empty()) {
-                        Texture t;
-                        t.load(exactTextureData.data(), exactTextureData.size());
-                        if (t.loaded) {
+                    Texture t;
+                    if (loadMaterialTexture(fs, tc, t)) {
+                        matSlots[i].texIdx = (int)result.textures.size();
+                        uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
+                        result.materialFlags.push_back(flags);
+                        result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
+                        result.textures.push_back(std::move(t));
+                        loaded = true;
+                        break;
+                    }
+                    for (auto* e : texExts) {
+                        Texture variant;
+                        if (loadMaterialTexture(fs, tc + e, variant)) {
                             matSlots[i].texIdx = (int)result.textures.size();
                             uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
                             result.materialFlags.push_back(flags);
                             result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
-                            result.textures.push_back(std::move(t));
+                            result.textures.push_back(std::move(variant));
                             loaded = true;
                             break;
-                        }
-                    }
-                    for (auto* e : texExts) {
-                        auto d = fs.read((tc + e).c_str());
-                        if (!d.empty()) {
-                            Texture t;
-                            if (strcmp(e, ".bm8") == 0) t.loadBM8(d.data(), d.size());
-                            else t.load(d.data(), d.size());
-                            if (t.loaded) {
-                                matSlots[i].texIdx = (int)result.textures.size();
-                                uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
-                                result.materialFlags.push_back(flags);
-                                result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
-                                result.textures.push_back(std::move(t));
-                                loaded = true;
-                                break;
-                            }
                         }
                     }
                 }
@@ -1814,35 +1787,26 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
                     };
                     for (auto& tc : texCands) {
                         if (loaded) break;
-                        auto exactTextureData = fs.read(tc.c_str());
-                        if (!exactTextureData.empty()) {
-                            Texture t;
-                            t.load(exactTextureData.data(), exactTextureData.size());
-                            if (t.loaded) {
+                        Texture t;
+                        if (loadMaterialTexture(fs, tc, t)) {
+                            matSlots[i].texIdx = (int)result.textures.size();
+                            uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
+                            result.materialFlags.push_back(flags);
+                            result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
+                            result.textures.push_back(std::move(t));
+                            loaded = true;
+                            break;
+                        }
+                        for (auto* e : texExts) {
+                            Texture variant;
+                            if (loadMaterialTexture(fs, tc + e, variant)) {
                                 matSlots[i].texIdx = (int)result.textures.size();
                                 uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
                                 result.materialFlags.push_back(flags);
                                 result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
-                                result.textures.push_back(std::move(t));
+                                result.textures.push_back(std::move(variant));
                                 loaded = true;
                                 break;
-                            }
-                        }
-                        for (auto* e : texExts) {
-                            auto d = fs.read((tc + e).c_str());
-                            if (!d.empty()) {
-                                Texture t;
-                                if (strcmp(e, ".bm8") == 0) t.loadBM8(d.data(), d.size());
-                                else t.load(d.data(), d.size());
-                                if (t.loaded) {
-                                    matSlots[i].texIdx = (int)result.textures.size();
-                                    uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
-                                    result.materialFlags.push_back(flags);
-                                    result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
-                                    result.textures.push_back(std::move(t));
-                                    loaded = true;
-                                    break;
-                                }
                             }
                         }
                     }
@@ -1858,21 +1822,16 @@ DTSLoadResult loadDTS(const uint8_t* data, size_t size, const char* name) {
         if (!loaded) for (auto& c : cands) {
             if (loaded) break;
             for (auto* e : texExts) {
-                    auto d = fs.read((c + e).c_str());
-                    if (!d.empty()) {
-                        Texture t;
-                        if (strcmp(e, ".bm8") == 0) t.loadBM8(d.data(), d.size());
-                        else t.load(d.data(), d.size());
-                        if (t.loaded) {
-                            matSlots[i].texIdx = (int)result.textures.size();
-                            uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
-                            result.materialFlags.push_back(flags);
-                            result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
-                            result.textures.push_back(std::move(t));
-                            loaded = true;
-                            break;
-                        }
-                    }
+                Texture t;
+                if (loadMaterialTexture(fs, c + e, t)) {
+                    matSlots[i].texIdx = (int)result.textures.size();
+                    uint32_t flags = (i < dtsMatFlags.size()) ? dtsMatFlags[i] : 0;
+                    result.materialFlags.push_back(flags);
+                    result.materialReflectionAmount.push_back(i < dtsMatReflection.size() ? dtsMatReflection[i] : 0.0f);
+                    result.textures.push_back(std::move(t));
+                    loaded = true;
+                    break;
+                }
                 }
             }
         }

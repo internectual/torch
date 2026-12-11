@@ -1091,6 +1091,16 @@ bool Engine::init(int argc, char* argv[]) {
         }
     }
 
+    // MapGenius is the generated modern-rendering overlay. Mount it after the
+    // stock archives so its profiles and encoded companions win deterministically.
+    auto isMapGeniusArchive = [](const std::string& path) {
+        std::string name = std::filesystem::path(path).filename().string();
+        for (char& c : name) c = (char)std::tolower((unsigned char)c);
+        return name == "mapgenius.vl2";
+    };
+    std::stable_sort(archives.begin(), archives.end(), [&](const std::string& a, const std::string& b) {
+        return !isMapGeniusArchive(a) && isMapGeniusArchive(b);
+    });
     Console::instance().printf(LogLevel::Info, "Found %zu archives", archives.size());
     for (auto& a : archives) {
         if (zipRoot) {

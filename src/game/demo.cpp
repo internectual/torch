@@ -3706,6 +3706,11 @@ static void readSunData(BitStream& bs, bool, const Vec3&, GhostEntry* entry) {
         setSceneProp(entry, "direction", sceneFloats({v[0], v[1], v[2]}));
         setSceneProp(entry, "color", sceneFloats({v[3], v[4], v[5], v[6]}));
         setSceneProp(entry, "ambient", sceneFloats({v[7], v[8], v[9], v[10]}));
+        setSceneProp(entry, "lensFlareScale", sceneFloats({v[11]}));
+        setSceneProp(entry, "lensFlareIntensity", sceneFloats({v[12]}));
+        setSceneProp(entry, "frontFlareSize", sceneFloats({v[13]}));
+        setSceneProp(entry, "backFlareSize", sceneFloats({v[14]}));
+        setSceneProp(entry, "flareColor", sceneFloats({v[15], v[16], v[17], v[18]}));
     }
 }
 

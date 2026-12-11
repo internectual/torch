@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/math.h"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string_view>
+#include <vector>
 
 class Renderer;
 struct TerrainBlock;
@@ -51,6 +53,14 @@ inline float random01(uint32_t& state) {
 }
 
 struct Patch { float x, z, pick, angle, scale, color; };
+struct BankZone { float x, z, sizeX, sizeZ, level; };
+struct TreeRoot {
+    float x, z, radius;
+    std::array<float,8> contour{};
+    std::array<Point2F,8> barkUV{};
+    float stemRadius = 0.35f;
+    uint32_t barkTexture = 0;
+};
 
 inline Patch candidate(uint32_t& state, int tileX, int tileZ, int column, int row) {
     constexpr float step = tileSpan / samplesPerAxis;
@@ -71,7 +81,9 @@ public:
     using Exclusion = std::function<bool(Point3F)>;
     void draw(Renderer&, TerrainBlock&, Point3F camera, Point3F sun, ColorF ambient,
               ColorF sunlight, bool fog, ColorF fogColor, float fogStart, float fogEnd,
-              const ColorF (&volumes)[3], Point2F wind, float seconds, const Exclusion&);
+              const ColorF (&volumes)[3], Point2F wind, float seconds,
+              const std::vector<TreeRoot>& treeRoots,
+              const std::vector<BankZone>& swampBanks, const Exclusion&);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

@@ -985,9 +985,16 @@ void DevPanel::drawSettingsTab(const Rect& area) {
         return result;
     }();
     const auto sectionAdvance = [this](size_t rows) { return pad * 4 + rowH * (float)rows; };
+    constexpr size_t modernAssetRows =
+#ifdef TORCH_HAVE_KTX2
+        36;
+#else
+        35;
+#endif
     float total = pad * 3 + sectionAdvance(3) * 2 + sectionAdvance(5);
     for (const auto& [groupName, rows] : groups)
-        total += sectionAdvance(rows.size() + (groupName == "Render modifiers"));
+        total += sectionAdvance(rows.size() +
+            (groupName == "Render modifiers" ? modernAssetRows : 0));
     if (in.wheel && pointerIn(area)) settingsScroll -= in.wheel * rowH * 3;
     // Resolve the wheel and thumb position before drawing or hit-testing rows.
     scrollBar(area, total, area.h, settingsScroll, "settings-scroll");
@@ -1044,7 +1051,7 @@ void DevPanel::drawSettingsTab(const Rect& area) {
         auto& options = HookOptions::instance();
         for (const auto& [groupName, rows] : groups) {
             const bool hasSky = groupName == "Render modifiers";
-            const size_t rowCount = rows.size() + (hasSky ? 7 : 0);
+            const size_t rowCount = rows.size() + (hasSky ? modernAssetRows : 0);
             const float h = pad * 2 + rowH * (float)rowCount;
             group({area.x + pad, y, groupW, h}, groupName.data());
             float oy = y + pad;
@@ -1113,23 +1120,177 @@ void DevPanel::drawSettingsTab(const Rect& area) {
                 text(ui, mode, lightingRow.right() - textWidth(ui, mode), lightingRow.y + 4,
                      kDim.r, kDim.g, kDim.b);
                 help(lightingRow, "$pref::Torch::ModernLighting: opt-in sky and terrain lighting, optional terrain surface maps, and water reflections and shallows, and DIF lighting. Classic is the default. Saved on exit.");
-                auto modifierOption = [&](float dy, const char* label, const char* key, const char* tip) {
+                auto modifierOption = [&](float dy, const char* label, const char* key, const char* tip,
+                                          bool defaultEnabled = false) {
                     const Rect bounds{row.x, row.y + rowH * dy, row.w, rowH};
-                    bool enabled = ts && ts->getGlobal(key).toBool();
+                    const auto value = ts ? ts->getGlobal(key) : VMValue();
+                    bool enabled = ts && (value.toString().empty() ? defaultEnabled : value.toBool());
                     if (checkbox(bounds, label, enabled) && ts)
                         ts->setGlobal(key, VMValue((int32_t)enabled));
                     help(bounds, tip);
                 };
                 modifierOption(2, "Shadowed fog", "$pref::Torch::ShadowedFog",
-                    "Sample air lighting along the view ray from the sun shadow map. Fog range and density stay stock. Requires Modern lighting and dynamic shadows.");
+                    "Sample air lighting along the view ray from the sun shadow map. Fog range and density stay stock. Requires Modern lighting and dynamic shadows.", true);
                 modifierOption(3, "Weather surfaces", "$pref::Torch::WeatherSurfaces",
-                    "Rain wets terrain and outside-facing surfaces; lightning adds a short light pulse. Requires Modern lighting. Saved on exit.");
-                modifierOption(4, "Ground cover", "$pref::Torch::GroundCover",
-                    "Adds grass tufts and small stones in offline maps and recordings. Render-only; disabled in live matches and the commander view. Requires Modern lighting.");
-                modifierOption(5, "World post-processing", WorldPost::preference,
+                    "Master switch for modern rain and lightning. Requires Modern lighting. Saved on exit.", true);
+                modifierOption(4, "Modern water", "$pref::Torch::ModernWater",
+                    "Use modern reflections, shoreline shallows, and water effects. Requires Modern lighting. Saved on exit.", true);
+                modifierOption(5, "Modern trees and plants", "$pref::Torch::ModernTrees",
+                    "Use declared modern GLB tree assets and enable supported modern tree rendering. Requires Modern lighting; reload the map to refresh loaded shapes. Saved on exit.", true);
+                modifierOption(6, "Modern rain", "$pref::Torch::ModernRain",
+                    "Add wet highlights to terrain and outside-facing surfaces during rain. Requires Weather surfaces and Modern lighting. Saved on exit.", true);
+                modifierOption(7, "Modern lightning", "$pref::Torch::ModernLightning",
+                    "Add short lighting pulses from storms and lightning strikes. Requires Weather surfaces and Modern lighting. Saved on exit.", true);
+                modifierOption(8, "Ground cover", "$pref::Torch::GroundCover",
+                    "Adds grass tufts and small stones in offline maps and recordings. Render-only; disabled in live matches and the commander view. Requires Modern lighting.", true);
+                modifierOption(9, "World post-processing", WorldPost::preference,
                     "Applies a small exposure lift, highlight rolloff and soft bloom to the world before the HUD and menus. Requires Modern lighting. Saved on exit.");
-                modifierOption(6, "Modern tree canopies", ModernCanopy::preference,
-                    "Adds wind sway and softer backlit leaves to supported stock lush trees. Offline maps and recordings only. Requires Modern lighting. Saved on exit.");
+                modifierOption(10, "Modern tree canopies", ModernCanopy::preference,
+                    "Adds wind sway and softer backlit leaves to supported stock lush trees. Offline maps and recordings only. Requires Modern lighting. Saved on exit.", true);
+                struct TerrainSlider { const char* label; const char* key; float initial, minimum, maximum, step; const char* unit; };
+                static constexpr TerrainSlider terrainSliders[] = {
+                    {"Terrain normal strength", "$pref::Torch::TerrainNormalStrength", 1.0f, 0.0f, 2.0f, 0.05f, ""},
+                    {"Terrain parallax strength", "$pref::Torch::TerrainParallaxStrength", 0.5f, 0.0f, 2.0f, 0.05f, ""},
+                    {"Terrain close-up detail", "$pref::Torch::TerrainDetailStrength", 0.5f, 0.0f, 1.0f, 0.05f, ""},
+                    {"Terrain detail relief", "$pref::Torch::TerrainCrackStrength", 0.5f, 0.0f, 2.0f, 0.05f, ""},
+                    {"Terrain macro normal", "$pref::Torch::TerrainMacroNormalStrength", 1.0f, 0.0f, 2.0f, 0.05f, ""},
+                    {"Macro normal tiling", "$pref::Torch::TerrainMacroNormalTiling", 4.0f, 0.25f, 16.0f, 0.25f, "x"},
+                    {"Stock detail reach", "$pref::Torch::TerrainStockReach", 1.0f, 0.25f, 4.0f, 0.05f, "x"},
+                    {"Stock fade start", "$pref::Torch::TerrainStockStart", 0.0f, 0.0f, 0.9f, 0.05f, "%"},
+                    {"Relief reach", "$pref::Torch::TerrainReliefReach", 40.0f, 8.0f, 160.0f, 2.0f, "m"},
+                    {"Relief fade start", "$pref::Torch::TerrainReliefStart", 0.25f, 0.0f, 0.9f, 0.05f, "%"},
+                };
+                auto* terrainTs = Engine::instance().script().ts();
+                for (size_t i = 0; i < std::size(terrainSliders); ++i) {
+                    const auto& setting = terrainSliders[i];
+                    const Rect sliderRow{row.x, row.y + rowH * (11.0f + (float)i), row.w, rowH};
+                    const auto stored = terrainTs ? terrainTs->getGlobal(setting.key) : VMValue();
+                    float value = stored.toString().empty() ? setting.initial : stored.toFloat();
+                    value = std::clamp(value, setting.minimum, setting.maximum);
+                    const float labelW = sliderRow.w * 0.46f, valueW = 45.0f;
+                    text(ui, fit(ui, setting.label, labelW - 7), sliderRow.x,
+                         sliderRow.y + 4, kText.r, kText.g, kText.b);
+                    if (slider({sliderRow.x + labelW, sliderRow.y,
+                                sliderRow.w - labelW - valueW, rowH}, setting.key,
+                               value, setting.minimum, setting.maximum, setting.step) && terrainTs)
+                        terrainTs->setGlobal(setting.key, VMValue(value));
+                    char valueText[16];
+                    if (std::strcmp(setting.unit, "%") == 0)
+                        snprintf(valueText, sizeof(valueText), "%.0f%%", value * 100.0f);
+                    else if (std::strcmp(setting.unit, "m") == 0)
+                        snprintf(valueText, sizeof(valueText), "%.0fm", value);
+                    else if (std::strcmp(setting.unit, "x") == 0)
+                        snprintf(valueText, sizeof(valueText), "%.2fx", value);
+                    else
+                        snprintf(valueText, sizeof(valueText), "%.2f", value);
+                    text(ui, valueText, sliderRow.right() - valueW + 4, sliderRow.y + 4,
+                         kDim.r, kDim.g, kDim.b);
+                    help(sliderRow, "MapGenius terrain control. Values and defaults match its Graphics settings.");
+                }
+                const Rect webpRow{row.x, row.y + rowH * 21, row.w, rowH};
+                const auto webpSetting = ts ? ts->getGlobal("$pref::Torch::LoadWebPTextures") : VMValue();
+                const bool webpDefault = webpSetting.toString().empty();
+                bool webp = ts && (webpDefault || webpSetting.toBool());
+                if (checkbox(webpRow, "Load WebP textures", webp) && ts) {
+                    ts->setGlobal("$pref::Torch::LoadWebPTextures", VMValue((int32_t)webp));
+                    renderer.reloadTextureCache();
+                }
+                help(webpRow, "Prefer generated WebP texture companions when available. Enabled by default, matching t2-mapper. Cached textures reload now; reload the map to refresh terrain and material assets.");
+#ifdef TORCH_HAVE_KTX2
+                const Rect ktxRow{row.x, row.y + rowH * 22, row.w, rowH};
+                const auto ktxSetting = ts ? ts->getGlobal("$pref::Torch::LoadKTX2Textures") : VMValue();
+                bool ktx = ts && (ktxSetting.toString().empty() || ktxSetting.toBool());
+                if (checkbox(ktxRow, "Load KTX2 textures", ktx) && ts) {
+                    ts->setGlobal("$pref::Torch::LoadKTX2Textures", VMValue((int32_t)ktx));
+                    renderer.reloadTextureCache();
+                }
+                help(ktxRow, "Prefer GPU-compressed KTX2 companions when available. Enabled by default, matching t2-mapper. Cached textures reload now; reload the map to refresh terrain and material assets.");
+#endif
+                struct LightingSlider { const char* label; const char* key; float initial, maximum; };
+                static constexpr LightingSlider lightingSliders[] = {
+                    {"Exterior lightmap fill", "$pref::Torch::ExteriorLightmapFill", 1.0f, 2.0f},
+                    {"Exterior fixture glow", "$pref::Torch::ExteriorFixtureGlow", 0.5f, 2.0f},
+                    {"Sun strength", "$pref::Torch::SunStrength", 1.5f, 2.0f},
+                    {"Sky fill", "$pref::Torch::SkyStrength", 1.5f, 2.0f},
+                    {"Horizon atmosphere", "$pref::Torch::HorizonAtmosphere", 0.5f, 1.0f},
+                    {"Cloud shadows", "$pref::Torch::CloudShadowStrength", 0.5f, 1.0f},
+                    {"Sunlit haze", "$pref::Torch::SunHazeStrength", 0.5f, 1.0f},
+                    {"Fog shadow strength", "$pref::Torch::FogShadowStrength", 0.5f, 1.0f},
+                    {"Fog variation", "$pref::Torch::FogVariation", 0.5f, 1.0f},
+                };
+                for (size_t i = 0; i < std::size(lightingSliders); ++i) {
+                    const auto& setting = lightingSliders[i];
+                    const size_t index =
+#ifdef TORCH_HAVE_KTX2
+                        23 + i;
+#else
+                        22 + i;
+#endif
+                    const Rect sliderRow{row.x, row.y + rowH * (float)index, row.w, rowH};
+                    const auto stored = ts ? ts->getGlobal(setting.key) : VMValue();
+                    float value = stored.toString().empty() ? setting.initial : stored.toFloat();
+                    value = std::clamp(value, 0.0f, setting.maximum);
+                    const float labelW = sliderRow.w * 0.46f, valueW = 45.0f;
+                    text(ui, fit(ui, setting.label, labelW - 7), sliderRow.x,
+                         sliderRow.y + 4, kText.r, kText.g, kText.b);
+                    if (slider({sliderRow.x + labelW, sliderRow.y,
+                                sliderRow.w - labelW - valueW, rowH}, setting.key,
+                               value, 0.0f, setting.maximum, 0.05f) && ts)
+                        ts->setGlobal(setting.key, VMValue(value));
+                    char valueText[16];
+                    snprintf(valueText, sizeof(valueText), "%.0f%%", value * 100.0f);
+                    text(ui, valueText, sliderRow.right() - valueW + 4, sliderRow.y + 4,
+                         kDim.r, kDim.g, kDim.b);
+                    help(sliderRow, "MapGenius lighting control. Defaults and ranges match its Graphics settings.");
+                }
+                const size_t skyModeRowIndex =
+#ifdef TORCH_HAVE_KTX2
+                    32;
+#else
+                    31;
+#endif
+                static constexpr const char* skyModeValues[] = {"original", "exposure", "lit"};
+                static constexpr const char* skyModeLabels[] = {"Original", "Exposure only", "Exposure + lit clouds"};
+                const auto storedSkyMode = ts ? ts->getGlobal("$pref::Torch::SkyRendering").toString() : std::string();
+                int skyModeIndex = storedSkyMode == "original" ? 0 : storedSkyMode == "exposure" ? 1 : 2;
+                std::string skyModeLabel = "Sky rendering: " + std::string(skyModeLabels[skyModeIndex]);
+                const Rect skyModeRow{row.x, row.y + rowH * (float)skyModeRowIndex, row.w, rowH};
+                if (button(skyModeRow, skyModeLabel.c_str()) && ts) {
+                    skyModeIndex = (skyModeIndex + 1) % 3;
+                    ts->setGlobal("$pref::Torch::SkyRendering", VMValue(skyModeValues[skyModeIndex]));
+                }
+                help(skyModeRow, "Cycles MapGenius sky rendering: Original, Exposure only, and Exposure + lit clouds. Default: Exposure + lit clouds.");
+                const size_t rockRowIndex = skyModeRowIndex + 1;
+                const Rect rockRow{row.x, row.y + rowH * (float)rockRowIndex, row.w, rowH};
+                const auto rockValue = ts ? ts->getGlobal("$pref::Torch::RockEdgeBlending") : VMValue();
+                bool rockEnabled = ts && (rockValue.toString().empty() || rockValue.toBool());
+                if (checkbox(rockRow, "Rock edge blending", rockEnabled) && ts)
+                    ts->setGlobal("$pref::Torch::RockEdgeBlending", VMValue((int32_t)rockEnabled));
+                help(rockRow, "Blend declared MapGenius rock faces and smooth compatible rock normals during Modern lighting. Reload the map after changing Modern lighting, this toggle, or the angle.");
+                struct RockSlider { const char* label; const char* key; float initial, maximum, step; const char* unit; };
+                static constexpr RockSlider rockSliders[] = {
+                    {"Rock edge angle", "$pref::Torch::RockEdgeAngle", 150.0f, 179.0f, 1.0f, "°"},
+                    {"Rock edge width", "$pref::Torch::RockEdgeWidthCm", 50.0f, 50.0f, 1.0f, "cm"},
+                };
+                for (size_t i = 0; i < std::size(rockSliders); ++i) {
+                    const auto& setting = rockSliders[i];
+                    const Rect sliderRow{row.x, row.y + rowH * (float)(rockRowIndex + 1 + i), row.w, rowH};
+                    const auto stored = ts ? ts->getGlobal(setting.key) : VMValue();
+                    float value = stored.toString().empty() ? setting.initial : stored.toFloat();
+                    value = std::clamp(value, 1.0f, setting.maximum);
+                    const float labelW = sliderRow.w * 0.46f, valueW = 45.0f;
+                    text(ui, fit(ui, setting.label, labelW - 7), sliderRow.x,
+                         sliderRow.y + 4, kText.r, kText.g, kText.b);
+                    if (slider({sliderRow.x + labelW, sliderRow.y,
+                                sliderRow.w - labelW - valueW, rowH}, setting.key,
+                               value, 1.0f, setting.maximum, setting.step) && ts)
+                        ts->setGlobal(setting.key, VMValue(value));
+                    char valueText[16];
+                    snprintf(valueText, sizeof(valueText), "%.0f%s", value, setting.unit);
+                    text(ui, valueText, sliderRow.right() - valueW + 4, sliderRow.y + 4,
+                         kDim.r, kDim.g, kDim.b);
+                    help(sliderRow, "MapGenius rock edge control. Defaults and ranges match its Graphics settings; reload the map to apply.");
+                }
 
             }
             y += sectionAdvance(rowCount);

@@ -51,6 +51,7 @@ int main() {
     assert(isOriginalRuntimePath("scripts/server.cs"));
     assert(isOriginalRuntimePath("recordings/sample.rec"));
     assert(isOriginalRuntimePath("shapes/bioderm_light"));
+    assert(isOriginalRuntimePath("textures/terrain/LushWorld.RockLight"));
 
     assert(!isOriginalRuntimePath("shapes/bioderm_light.glb"));
     assert(!isOriginalRuntimePath("generated/font.ttf"));

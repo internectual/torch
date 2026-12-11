@@ -12,6 +12,7 @@
 #include "game/eye_candy.h"
 
 class DIFLightingInstance;
+class FileSystem;
 
 // Native Torque material flags are shared by DTS, DIF, and renderer code.
 // They must not live in the diagnostic GLB loader.
@@ -60,6 +61,13 @@ struct Vertex {
     Point2F uv;
     Point2F uv2; // lightmap UV (for DIF interiors)
     ColorF color = {1,1,1,1};
+    Point4F leafDetail{0,0,0,-1}; // MapGenius tree GLB _LEAFDETAIL attribute
+    Point2F bladeWind{};  // MapGenius tree GLB _BLADEWIND attribute
+    // DIF rock seam UV charts: xy is the neighbouring chart UV, z is the
+    // normalized distance from its shared edge (1 means outside the blend).
+    Point3F difRockChart0{0.0f, 0.0f, 1.0f};
+    Point3F difRockChart1{0.0f, 0.0f, 1.0f};
+    Point3F difRockChart2{0.0f, 0.0f, 1.0f};
 };
 
 struct MeshDrawStats { uint64_t draws = 0, uploads = 0, uniformSends = 0, uniformSkips = 0; };
@@ -67,6 +75,9 @@ MeshDrawStats& meshDrawStats();
 
 struct MeshData {
     std::vector<Vertex> vertices;
+    // Baseline normals are retained so live rock-edge settings can be
+    // recomputed without accumulating changes from the previous angle.
+    std::vector<Point3F> originalNormals;
     std::vector<Point3F> frameVertices; // all mesh frames, frame-major
     std::vector<Point3F> frameNormals;  // normals for every frame, frame-major
     int32_t numFrames = 1;
@@ -80,6 +91,8 @@ struct MeshData {
     int32_t interiorZone = -1;  // DIF zone owning this mesh; -1 for non-interior meshes
     bool interiorOutsideVisible = false;
     bool interiorFixture = false;
+    bool interiorRockBlend = false;
+    int interiorRockFamily = 0; // MapGenius rockFamily: badlands=1, lush=2, lava=3
     bool uploaded = false;
     void upload();
     void updateGPU();
@@ -107,9 +120,13 @@ struct Texture {
     bool allowCompression = false;
     bool keepGlId = false;          // destroy() keeps the GL texture so a reload preserves its handle
     std::string sourcePath;         // requested path, for reloadTextureCache()
-    void load(const uint8_t* data, size_t size);
+    std::string resolvedAssetPath; // selected original/KTX2/WebP source for companion lookup
+    // Retained only for assets needing CPU-side derived maps, such as cloud paint.
+    std::vector<uint8_t> decodedRgba;
+    void load(const uint8_t* data, size_t size, bool retainDecodedPixels = false);
     bool loadBM8(const uint8_t* data, size_t size);
     void loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t channels);
+    bool buildCloudShapeMap(Texture& output) const;
     void setClampToEdge(bool clamp);
     void bind(int32_t unit = 0);
     void destroy();
@@ -300,6 +317,13 @@ struct DTSShape {
     // Texture slot per material name index (DTS); empty means slot == material index.
     std::vector<int> materialSlots; // original material names (for skin overrides)
     std::vector<Texture> materialTextures;
+    std::vector<Texture> materialNormalMaps;
+    std::vector<Texture> materialModernBaseColorMaps;
+    std::vector<Texture> materialRoughnessMaps;
+    std::vector<Texture> materialORMMaps;
+    std::vector<Texture> materialWeatheringMaps;
+    std::vector<bool> materialRoughnessGreenChannel;
+    bool materialCompanionMapsLoaded = false;
     // Non-owning runtime override used by ShapeBase cloak state.
     Texture* cloakTextureOverride = nullptr;
     std::vector<uint32_t> materialFlags; // parallel to materialTextures
@@ -342,6 +366,9 @@ struct DTSShape {
     std::vector<InteriorSurface> interiorSurfaces;
     std::vector<bool> activeInteriorZones;
     bool isInterior = false;
+    bool hasDIFRockEdges = false;
+    bool difRockNormalsEnabled = false;
+    float difRockNormalsAngle = -1.0f;
     bool nativeDTS = false;
     bool loaded = false;
     /// Legacy orientation hook for non-native imported assets. Native DTS is
@@ -355,7 +382,11 @@ struct DTSShape {
     std::vector<float> collisionVerts;
     std::vector<uint32_t> collisionIndices;
     bool load(const uint8_t* data, size_t size);
+    bool loadGLB(const uint8_t* data, size_t size,
+                 const std::vector<std::string>* sourceMaterialNames = nullptr);
     void destroy();
+    void refreshMaterialCompanionMaps(size_t slot);
+    void loadMaterialCompanionMaps();
     int interiorZoneForPoint(const Point3F& point) const;
     void interiorVisibleZones(int zone, const Point3F& camera, const MatrixF& clipTransform,
                               std::vector<bool>& visible) const;
@@ -453,8 +484,15 @@ struct TerrainBlock {
     std::vector<RenderTile> renderTiles;
 
     std::vector<Texture> detailTextures;
+    std::vector<std::string> detailTextureSources;
+    std::vector<std::string> detailTerrainPaints;
+    std::vector<int> detailTerrainDetailKinds; // -1 none, 0 MapGenius lush, 1 desert
+    std::vector<float> detailGrassHeights; // -1 uses legacy material-name inference
     std::vector<std::string> modernSurfacePaths;
     Texture modernSurfaceAtlas;
+    Texture terrainMacroNormal;
+    Texture rockMacroNormal;
+    bool terrainMacroNormalAttempted = false;
     uint32_t modernSurfaceMask = 0;
     bool modernSurfaceAttempted = false;
     Texture shoreHeights;
@@ -468,6 +506,9 @@ struct TerrainBlock {
     // eye after fog, 62 texels per metre across the block.
     uint32_t overlayDetailTexture = 0;
     float overlayDetailTiling[2] = {1.0f, 1.0f};
+    std::string overlayDetailSourcePath;
+    Texture overlayDetailNormalMap, overlayDetailORMMap;
+    bool overlayDetailMapsAttempted = false;
     std::vector<Texture> normalTextures; // optional normal maps per layer
     float detailTilings[6] = {0, 0, 0, 0, 0, 0}; // 0 = use default
     Texture splatMap;   // RGBA: layers 0-3 alpha weights
@@ -542,6 +583,12 @@ struct Sky {
     int prefCloudLayers = 3;
     ColorF solidColor{0, 0, 0, 1};
     ColorF fogColor{0.5f, 0.5f, 0.5f, 1};
+    // MapGenius sky-paint analysis: pivot, exposure strength, shadow fill,
+    // and highlight headroom, fitted once from the DML cubemap faces.
+    ColorF skyPaintCurve{0.18f, 0.0f, 0.0f, 0.0f};
+    bool skyAllowsSyntheticSun = false;
+    Point3F skyHorizonMean{}, skyHorizonEast{}, skyHorizonNorth{};
+    Point3F solarAirTransmission{1.0f, 1.0f, 1.0f};
     float visibleDistance = 250.0f;
     struct FogVolume { float visibleDistance, minHeight, maxHeight, percentage; };
     std::vector<FogVolume> fogVolumes;
@@ -550,7 +597,9 @@ struct Sky {
     EyeCandy::SkyRotation rotation;
     void reset();
     void load(const std::vector<std::string>& faces);
-    void render(const MatrixF& view, const MatrixF& proj, float cameraHeight = 0.0f, bool modernLighting = false);
+    void render(const MatrixF& view, const MatrixF& proj, float cameraHeight, bool modernLighting,
+                int modernSkyMode, Point3F sunDirection, Point3F sunColor,
+                Point3F solarColor, Point2F solarRadii);
 
     // Cloud layers (from DML lines 7-9)
     // Sky cloud layers (Cloud::setPoints / calcAlpha): a 5x5 dome of
@@ -559,6 +608,7 @@ struct Sky {
     // 1.3 - d / radius (0 below 0.4, 1 above 0.8).
     struct CloudLayer {
         Texture texture;
+        Texture shapeMap;
         float speed = 0.0f;         // cloudSpeedN
         float height = 0.35f;       // cloudHeightPer[N]
         uint32_t vao = 0, vbo = 0, ebo = 0;
@@ -623,6 +673,20 @@ public:
 
     bool init(void* window);
     void shutdown();
+
+    // Shared by every material loader so menu, DTS, DIF, and terrain textures
+    // follow the same runtime asset-format preferences.
+    static bool useWebPTextureAssets();
+    static bool useKTX2TextureAssets();
+    static bool useModernMaterialMaps();
+    static bool useModernTreeAssets();
+    static bool loadTextureAsset(FileSystem& fs, const char* path, Texture& texture,
+                                 std::string* resolvedPath = nullptr,
+                                 std::vector<uint8_t>* selectedBytes = nullptr);
+    static bool loadTextureCompanionAsset(FileSystem& fs, const std::string& sourcePath,
+                                          const char* mapKind, Texture& texture);
+    static bool readTextureRenderProfile(FileSystem& fs, const std::string& sourcePath,
+                                         std::string& jsonText);
 
     void beginFrame(const ColorF& clearColor = {0.3f, 0.5f, 0.8f, 1.0f});
     void endFrame();
@@ -692,6 +756,7 @@ public:
     // Durations are in seconds and are empty when the asset has no timing.
     bool loadTextureFrames(const char* path, std::vector<uint32_t>& frames,
                            std::vector<float>& durations);
+    std::string resolvedTextureAssetPath(uint32_t textureId) const;
     bool resolveTextureFrames(const char* path, std::vector<uint32_t>& frames,
                            std::vector<float>& durations);
     Shader* loadShader(const char* vertPath, const char* fragPath);

@@ -279,13 +279,44 @@ water seen from above. Water levels, collision, underwater rendering, lava,
 quicksand, and Classic are unchanged. Without a loaded skybox the water keeps
 its stock environment map.
 
+The Render modifiers section exposes MapGenius terrain normal strength
+(default 1, range 0–2), parallax strength (0.5, 0–2), close-up detail (0.5,
+0–1), detail relief (0.5, 0–2), macro normal strength (1, 0–2), and macro
+normal tiling (4×, 0.25–16×). These values are live shader controls and are
+saved with the client's preferences. Macro normals use MapGenius's
+`textures/terrain/macro-normal.webp` asset when it is available; interiors with
+declared rock families also use `rock-macro-normal.webp` for broad triplanar
+normal variation.
+
+Terrain detail falloff also matches MapGenius: stock detail reach (1×,
+0.25–4×), stock fade start (0%, 0–90%), relief reach (40 m, 8–160 m), and
+relief fade start (25%, 0–90%).
+
+Lighting controls match MapGenius defaults and ranges: exterior lightmap fill
+(1, 0–2), exterior fixture glow (0.5, 0–2), sun strength (1.5, 0–2), sky
+fill (1.5, 0–2), horizon atmosphere (0.5, 0–1), cloud shadows (0.5, 0–1),
+sunlit haze (0.5, 0–1), fog shadow strength (0.5, 0–1), and fog variation
+(0.5, 0–1). They apply only while Modern lighting is active. Fog shadow
+strength scales the existing shadowed-fog term; variation adds subtle spatial
+variation along the view ray.
+
+Sky rendering cycles through MapGenius's Original, Exposure only, and
+Exposure + lit clouds modes. The default is Exposure + lit clouds; its cloud
+lighting is estimated from bright, low-saturation areas of the loaded skybox
+and the mission sun direction.
+
 Modern also brightens recognised DIF lamp lenses according to the active
 lightmap and adds a small amount of terrain-coloured bounce to exterior-facing
 surfaces near the ground. It does not change the baked, animated, or alarm
 lightmaps, and does not fill enclosed rooms with terrain light.
 
-Two extra checkboxes under **Render modifiers** are off by default and
-require Modern lighting. **Shadowed fog** samples the existing sun shadow map
+Declared blended rock interiors support MapGenius rock-edge blending (on by
+default), angle (150°, range 1–179°), and width (50 cm, range 1–50 cm). The
+toggle and angle affect loaded geometry, so reload the map after changing them;
+the width updates the seam blend live.
+
+**Shadowed fog** and **Weather surfaces** are enabled in preferences by default,
+but remain inactive until Modern lighting is selected. Shadowed fog samples the existing sun shadow map
 along the view ray; it varies illumination without changing mission fog
 ranges, density, or culling. It falls back to standard fog when dynamic
 shadows are unavailable. **Weather surfaces** adds rain wetness (not snow or
@@ -293,7 +324,8 @@ sand) and brief lightning illumination driven by existing local strikes or
 decoded retail lightning events. The stock particle, bolt, thunder, and
 simulation paths are unchanged. Both options save on normal client exit.
 
-**Ground cover** is a separate opt-in under **Render modifiers**. It uses
+**Ground cover** is enabled in preferences by default and requires Modern
+lighting. It uses
 terrain materials to place short wind-animated grass and small stones, without
 new assets. Placement stays fixed for each mission as the camera moves or a
 recording seeks. Cover is render-only and does not draw during live connections
@@ -307,7 +339,8 @@ the existing scene color (not an HDR render or automatic exposure) and is
 independent of the optional ReShade pipeline, which can still affect the HUD.
 The checkbox saves through normal client preferences.
 
-**Modern tree canopies** is a separate opt-in under **Render modifiers**.
+**Modern tree canopies** is enabled in preferences by default and requires
+Modern lighting.
 The existing lush tree models (`borg15`–`borg19`) get gentle, wind-driven sway
 that leaves their bases still, and soft backlighting on their leaf cards.
 No trees are planted or replaced; collision, authored placement, LOD and
@@ -338,7 +371,9 @@ TORCH_PUPPETEER=/path/to/node_modules/puppeteer \
 ```
 
 It exercises the full Modern stack on RiverDance, Classic bypass, a stalled
-Vision viewer and a window resize. The fixture only opens loopback listeners
+Vision viewer and a window resize. If `MapGenius.vl2` is in the supplied base
+directory, it mounts that overlay and verifies that the MapGenius macro normal
+was loaded. The fixture only opens loopback listeners
 and uses temporary preferences and synthetic terrain detail. Set
 `TORCH_KEEP_RENDER_SMOKE=1` to keep its native screenshots and log. Pass a
 retail 25034 recording as a third argument to instead check Modern cloud and
@@ -421,6 +456,38 @@ for a `data` directory beside the executable. Point `dataDir` in `torch.cfg`
 to an extracted installation, or pass `-data` on the command line. ZIP data
 directories are read without extracting them; use `#` to identify the root
 prefix inside the archive. Nested VL2 archives are mounted from ZIP data.
+
+MapGenius's generated texture encodings, companion maps, render profiles, and
+modern GLB companions can be bundled as a `MapGenius.vl2` overlay. The builder
+uses the MapGenius checkout's `meshoptimizer` npm dependency to unpack its
+meshopt-compressed tree GLBs into the format Torch reads. Install the checkout's
+npm dependencies before building. It also fills in the MapGenius `terrainDetail`
+profile for LushWorld and DesertWorld materials while preserving each material's
+existing terrain paint. This activates the bundled biome detail atlas in Torch.
+To refresh the bundle and install it under the ZIP's `base/` directory, run:
+
+```sh
+python tools/build_mapgenius_vl2.py /path/to/t2-mapper/docs/base \
+  /tmp/MapGenius.vl2 \
+  --install-data-zip /path/to/t2-linux.zip --data-prefix t2-linux
+```
+
+To generate WebP and KTX2 siblings for legacy raster textures that do not yet
+have MapGenius encodings, create an overlay and pass it to the same builder:
+
+```sh
+python tools/convert_texture_assets.py /path/to/t2-data /tmp/torch-texture-overlay
+python tools/build_mapgenius_vl2.py /path/to/t2-mapper/docs/base \
+  /tmp/MapGenius.vl2 --additional-assets /tmp/torch-texture-overlay \
+  --install-data-zip /path/to/t2-linux.zip --data-prefix t2-linux
+```
+
+This offline conversion preserves the original images and creates encoded
+variants. It does not invent missing normal, roughness, ORM, or weathering maps.
+GUI, HUD, and font assets are skipped unless `--include-ui` is specified.
+
+The installer rebuilds and validates the ZIP before replacing it. Torch mounts
+`MapGenius.vl2` after the stock archives.
 
 For example:
 

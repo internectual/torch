@@ -34,6 +34,7 @@ public:
     bool asBool() const { return b_; }
     const std::string& asString() const { return s_; }
     int64_t asInt() const { return isInt_ ? i_ : (int64_t)n_; }
+    double asNumber() const { return n_; }
 
     // Arrays / objects.
     void push(Json v) { items_.push_back(std::move(v)); }

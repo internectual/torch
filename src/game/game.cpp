@@ -80,6 +80,7 @@
 #include "core/engine.h"
 #include "core/input_parity.h"
 #include "script/torquescript.h"
+#include "won/won_json.h"
 #include <algorithm>
 #include <numeric>
 #include "fs/file_system.h"
@@ -96,6 +97,127 @@
 #include <cstdlib>
 #include <chrono>
 #include <utility>
+
+template <typename Script>
+static bool torchPreferenceBool(Script* script, const char* key, bool defaultValue) {
+    if (!script) return defaultValue;
+    const auto value = script->getGlobal(key);
+    return value.toString().empty() ? defaultValue : value.toBool();
+}
+
+template <typename Script>
+static float torchPreferenceFloat(Script* script, const char* key, float defaultValue,
+                                 float minimum, float maximum) {
+    if (!script) return defaultValue;
+    const auto value = script->getGlobal(key);
+    if (value.toString().empty()) return defaultValue;
+    const float parsed = value.toFloat();
+    return std::isfinite(parsed) ? std::clamp(parsed, minimum, maximum) : defaultValue;
+}
+
+struct DeclaredTreeProfile {
+    bool isTree = false;
+    bool treeGround = false;
+    std::vector<std::string> foliageSlots;
+    std::vector<std::string> barkSlots;
+};
+
+static DeclaredTreeProfile declaredTreeProfile(const std::string& shapePath) {
+    static std::unordered_map<std::string, DeclaredTreeProfile> cache;
+    std::string key = shapePath;
+    for (char& c : key) {
+        if (c == '\\') c = '/';
+        c = (char)std::tolower((unsigned char)c);
+    }
+    if (auto found = cache.find(key); found != cache.end()) return found->second;
+
+    DeclaredTreeProfile profile;
+    const size_t slash = shapePath.find_last_of("/\\");
+    const std::string leaf = shapePath.substr(slash == std::string::npos ? 0 : slash + 1);
+    const size_t dot = leaf.find_last_of('.');
+    if (dot == std::string::npos || dot == 0) return cache.emplace(key, profile).first->second;
+    const std::string stem = leaf.substr(0, dot);
+    const std::string directory = slash == std::string::npos ? std::string() : shapePath.substr(0, slash + 1);
+    const std::string companion = directory + "@" + leaf + "/" + stem + ".render.json";
+    std::string text;
+    if (Engine::instance().fs().readTextFile(companion.c_str(), text) && text.size() <= 64 * 1024) {
+        try {
+            const auto json = won::Json::parse(text);
+            const auto* version = json.find("version");
+            const auto* feature = json.find("shapeFeature");
+            const bool validVersion = json.isObject() && version &&
+                version->type() == won::Json::Type::Number && version->asInt() == 1;
+            if (validVersion) {
+                profile.isTree = feature && feature->isString() && feature->asString() == "trees";
+                if (const auto* ground = json.find("treeGround"); ground && ground->isBool())
+                    profile.treeGround = ground->asBool();
+                if (const auto* slots = json.find("treeSlots"); slots && slots->isObject()) {
+                    for (const auto& [name, role] : slots->members()) {
+                        if (!role.isString()) continue;
+                        const auto& kind = role.asString();
+                        if (kind != "bark" && kind != "foliage" && kind != "wood" &&
+                            kind != "crown" && kind != "twigs" && kind != "plant") continue;
+                        profile.isTree = true;
+                        std::string normalized = name;
+                        for (char& c : normalized) {
+                            if (c == '\\') c = '/';
+                            c = (char)std::tolower((unsigned char)c);
+                        }
+                        if (normalized.empty()) continue;
+                        if (kind == "bark" || kind == "wood")
+                            profile.barkSlots.push_back(std::move(normalized));
+                        else profile.foliageSlots.push_back(std::move(normalized));
+                    }
+                }
+            }
+        } catch (...) {
+            profile = {};
+        }
+    }
+    return cache.emplace(key, std::move(profile)).first->second;
+}
+
+static bool declaredFoliageSlot(const DeclaredTreeProfile& profile,
+                                const std::vector<std::string>& materialNames,
+                                const std::vector<Texture>& materialTextures) {
+    for (const auto& material : materialNames) {
+        std::string normalized = material;
+        for (char& c : normalized) {
+            if (c == '\\') c = '/';
+            c = (char)std::tolower((unsigned char)c);
+        }
+        const size_t dot = normalized.find_last_of('.');
+        if (dot != std::string::npos) normalized.resize(dot);
+        for (const auto& slot : profile.foliageSlots)
+            if (normalized == slot || normalized.ends_with("/" + slot) || slot.ends_with("/" + normalized))
+                return true;
+    }
+    auto& fs = Engine::instance().fs();
+    static std::unordered_map<std::string, bool> textureFoliageProfiles;
+    for (const auto& texture : materialTextures) {
+        if (texture.resolvedAssetPath.empty()) continue;
+        if (auto found = textureFoliageProfiles.find(texture.resolvedAssetPath);
+            found != textureFoliageProfiles.end()) {
+            if (found->second) return true;
+            continue;
+        }
+        bool foliage = false;
+        std::string text;
+        if (Renderer::readTextureRenderProfile(fs, texture.resolvedAssetPath, text)) {
+            try {
+                const auto json = won::Json::parse(text);
+                const auto* role = json.find("treePaint");
+                if (role && role->isString()) {
+                    const auto& value = role->asString();
+                    foliage = value == "foliage" || value == "crown" || value == "twigs" || value == "plant";
+                }
+            } catch (...) {}
+            }
+        textureFoliageProfiles.emplace(texture.resolvedAssetPath, foliage);
+        if (foliage) return true;
+    }
+    return false;
+}
 
 // Skin each cached demo shape already carries (cleared with demoShapeCache).
 static std::unordered_map<const DTSShape*, std::string> s_demoSkinApplied;
@@ -1646,7 +1768,13 @@ Point3F Player::cameraTarget() const {
 }
 
 World::World() {}
-World::~World() {}
+World::~World() {
+    for(auto& texture:modernWaterDetailMaps) texture.destroy();
+    if (SDL_GL_GetCurrentContext()) for (auto& body : waterBodies) {
+        if (body.bankVbo) glDeleteBuffers(1, &body.bankVbo);
+        if (body.bankVao) glDeleteVertexArrays(1, &body.bankVao);
+    }
+}
 
 Point3F World::spawnPointForTeam(int teamId) const {
     Point3F position{}, rotation{};
@@ -1948,6 +2076,8 @@ void World::cleanupMission() {
     sunLightDir = {0.5f, 0.8f, 0.6f};
     sunColor = {1, 1, 1, 1};
     sunAmbient = {0.3f, 0.3f, 0.4f, 1.0f};
+    sunFlareScale = 0.7f; sunFlareIntensity = 1.0f;
+    sunFlareFrontSize = 300.0f; sunFlareBackSize = 450.0f; sunFlareColor = {1,1,1,1};
     sunLightDirUsed = false;
     sunColorUsed = false;
     missionArea = {};
@@ -1959,6 +2089,8 @@ void World::cleanupMission() {
         for (auto& body : waterBodies) {
             if (body.fluidVbo) glDeleteBuffers(1, &body.fluidVbo);
             if (body.fluidVao) glDeleteVertexArrays(1, &body.fluidVao);
+            if (body.bankVbo) glDeleteBuffers(1, &body.bankVbo);
+            if (body.bankVao) glDeleteVertexArrays(1, &body.bankVao);
         }
     waterBodies.clear();
     loaded = false;
@@ -2063,6 +2195,8 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
     sunLightDir = {0.5f, 0.8f, 0.6f};
     sunColor = {1, 1, 1, 1};
     sunAmbient = {0.3f, 0.3f, 0.4f, 1.0f};
+    sunFlareScale = 0.7f; sunFlareIntensity = 1.0f;
+    sunFlareFrontSize = 300.0f; sunFlareBackSize = 450.0f; sunFlareColor = {1,1,1,1};
     sunLightDirUsed = false;
     sunColorUsed = false;
     setTorchWindVelocity({});
@@ -2074,6 +2208,8 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
         for (auto& body : waterBodies) {
             if (body.fluidVbo) glDeleteBuffers(1, &body.fluidVbo);
             if (body.fluidVao) glDeleteVertexArrays(1, &body.fluidVao);
+            if (body.bankVbo) glDeleteBuffers(1, &body.bankVbo);
+            if (body.bankVao) glDeleteVertexArrays(1, &body.bankVao);
         }
     waterBodies.clear();
     playerSpawn = {0, 5, 0};
@@ -2172,6 +2308,12 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
 
             // TerrainBlock.detailTexture (e.g. "details/lushdet1").
             terrainBlock.overlayDetailTexture = 0;
+            terrainBlock.overlayDetailSourcePath.clear();
+            terrainBlock.overlayDetailMapsAttempted = false;
+            if (SDL_GL_GetCurrentContext()) {
+                terrainBlock.overlayDetailNormalMap.destroy();
+                terrainBlock.overlayDetailORMMap.destroy();
+            }
             {
                 const std::string detailName = getProp(terrainObj->props, "detailtexture");
                 std::vector<uint32_t> frames;
@@ -2187,6 +2329,8 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                     if (w > 0 && h > 0) {
                         const float blockSize = terrainBlock.squareSize * 256.0f;
                         terrainBlock.overlayDetailTexture = frames.front();
+                        terrainBlock.overlayDetailSourcePath =
+                            Engine::instance().renderer().resolvedTextureAssetPath(frames.front());
                         terrainBlock.overlayDetailTiling[0] = blockSize * 62.0f / (float)w;
                         terrainBlock.overlayDetailTiling[1] = blockSize * 62.0f / (float)h;
                         Console::instance().printf(LogLevel::Info, "  terrain detail texture: %s (%dx%d)",
@@ -2327,6 +2471,20 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                     sunColorUsed = true;
                 }
             }
+            auto readFlareScalar = [&](const char* key, float fallback) {
+                const std::string value = getProp(sunObj->props, key);
+                if (value.empty()) return fallback;
+                const float parsed = std::strtof(value.c_str(), nullptr);
+                return std::isfinite(parsed) ? parsed : fallback;
+            };
+            sunFlareScale = readFlareScalar("lensFlareScale", 0.7f);
+            sunFlareIntensity = readFlareScalar("lensFlareIntensity", 1.0f);
+            sunFlareFrontSize = readFlareScalar("frontFlareSize", 300.0f);
+            sunFlareBackSize = readFlareScalar("backFlareSize", 450.0f);
+            const std::string flare = getProp(sunObj->props, "flareColor");
+            float fr=1.0f, fg=1.0f, fb=1.0f, fa=1.0f;
+            if (!flare.empty() && sscanf(flare.c_str(), "%f %f %f %f", &fr, &fg, &fb, &fa) >= 3 &&
+                validEnvironmentColor({fr,fg,fb,fa})) sunFlareColor = {fr,fg,fb,fa};
             std::string ambStr = getProp(sunObj->props, "ambient");
             if (!ambStr.empty()) {
                 float ar = 0.0f, ag = 0.0f, ab = 0.0f;
@@ -2466,9 +2624,28 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                 }
                 auto& renderer = Engine::instance().renderer();
                 const std::string surfaceTexture = getProp(obj.props, "surfaceTexture");
-                if (!surfaceTexture.empty())
+                body.surfaceTexturePath = surfaceTexture;
+                if (!surfaceTexture.empty()) {
                     renderer.loadTextureFrames(surfaceTexture.c_str(), body.surfaceFrames,
                                                body.surfaceFrameDurations);
+                    if (!body.surfaceFrames.empty()) {
+                        const std::string resolved = renderer.resolvedTextureAssetPath(body.surfaceFrames.front());
+                        std::string profileText;
+                        if (Renderer::readTextureRenderProfile(Engine::instance().fs(), resolved, profileText)) {
+                            try {
+                                const auto profile = won::Json::parse(profileText);
+                                if (profile.isObject()) {
+                                    const auto* bank = profile.find("waterBank");
+                                    if (bank && bank->isString()) {
+                                        if (bank->asString() == "swamp") body.waterBankPreset = 1;
+                                        else if (bank->asString() == "riverSand") body.waterBankPreset = 2;
+                                        else if (bank->asString() == "wash") body.waterBankPreset = 3;
+                                    }
+                                }
+                            } catch (...) {}
+                        }
+                    }
+                }
                 const std::string shoreTexture = getProp(obj.props, "shoreTexture");
                 if (!shoreTexture.empty())
                     renderer.loadTextureFrames(shoreTexture.c_str(), body.shoreFrames,
@@ -3373,8 +3550,10 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                 std::string texPath = "textures/" + cloudPaths[ci] + ext;
                 auto td = fs.read(texPath.c_str());
                 if (!td.empty()) {
-                    layer.texture.load(td.data(), td.size());
+                    layer.texture.load(td.data(), td.size(), true);
                     if (layer.texture.loaded) {
+                        layer.texture.buildCloudShapeMap(layer.shapeMap);
+                        std::vector<uint8_t>().swap(layer.texture.decodedRgba);
                         Console::instance().printf(LogLevel::Info, "  cloud layer %zu loaded: %s", ci, texPath.c_str());
                         found = true;
                         break;
@@ -3386,8 +3565,10 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                     std::string texPath = cloudPaths[ci] + ext;
                     auto td = fs.read(texPath.c_str());
                     if (!td.empty()) {
-                        layer.texture.load(td.data(), td.size());
+                        layer.texture.load(td.data(), td.size(), true);
                         if (layer.texture.loaded) {
+                            layer.texture.buildCloudShapeMap(layer.shapeMap);
+                            std::vector<uint8_t>().swap(layer.texture.decodedRgba);
                             Console::instance().printf(LogLevel::Info, "  cloud layer %zu loaded: %s", ci, texPath.c_str());
                             found = true;
                             break;
@@ -4478,17 +4659,43 @@ void World::render(const Point3F& cameraPos, float dt) {
     auto* lightingScript = Engine::instance().script().ts();
     const bool modernLighting = !commanderPass && lightingScript &&
         lightingScript->getGlobal("$pref::Torch::ModernLighting").toBool();
-    const bool modernCanopies = ModernCanopy::allowed(modernLighting,
-        modernLighting && lightingScript->getGlobal(ModernCanopy::preference).toBool(),
+    const float sunStrength = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::SunStrength", 1.5f, 0.0f, 2.0f) : 1.0f;
+    const float skyStrength = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::SkyStrength", 1.5f, 0.0f, 2.0f) : 1.0f;
+    int modernSkyMode = modernLighting ? 2 : 0;
+    if (modernLighting) {
+        const auto mode = lightingScript->getGlobal("$pref::Torch::SkyRendering").toString();
+        if (mode == "original") modernSkyMode = 0;
+        else if (mode == "exposure") modernSkyMode = 1;
+    }
+    const float fogShadowStrength = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::FogShadowStrength", 0.5f, 0.0f, 1.0f) : 0.5f;
+    const float fogVariation = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::FogVariation", 0.5f, 0.0f, 1.0f) : 0.5f;
+    const float sunHazeStrength = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::SunHazeStrength", 0.5f, 0.0f, 1.0f) : 0.0f;
+    const float exteriorLightmapFill = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::ExteriorLightmapFill", 1.0f, 0.0f, 2.0f) : 1.0f;
+    const float exteriorFixtureGlow = modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::ExteriorFixtureGlow", 0.5f, 0.0f, 2.0f) : 0.5f;
+    const bool modernTrees = modernLighting &&
+        torchPreferenceBool(lightingScript, "$pref::Torch::ModernTrees", true);
+    const bool modernCanopies = ModernCanopy::allowed(modernTrees,
+        modernTrees && torchPreferenceBool(lightingScript, ModernCanopy::preference, true),
         commanderPass, game.isLiveClient() || game.isConnected());
     const float modernClock = ModernLighting::sceneSeconds(game.isDemoPlaying(), game.isLiveClient(),
                                                             game.gameTime(), game.getDemoTime());
     const bool modernWeather = modernLighting &&
-        lightingScript->getGlobal("$pref::Torch::WeatherSurfaces").toBool();
+        torchPreferenceBool(lightingScript, "$pref::Torch::WeatherSurfaces", true);
+    const bool modernRain = modernWeather &&
+        torchPreferenceBool(lightingScript, "$pref::Torch::ModernRain", true);
+    const bool modernLightning = modernWeather &&
+        torchPreferenceBool(lightingScript, "$pref::Torch::ModernLightning", true);
     const bool shadowedFog = modernLighting && fog.enabled && !game.isMapperMode() &&
         r.shadowsActive && r.shadowDepthTex &&
-        lightingScript->getGlobal("$pref::Torch::ShadowedFog").toBool();
-    const float wet = modernWeather
+        torchPreferenceBool(lightingScript, "$pref::Torch::ShadowedFog", true);
+    const float wet = modernRain
         ? ModernWeather::rainCoverage(precipitation.active, precipitation.visible,
                                       precipitation.type, precipitation.percentage) : 0.0f;
     Point3F flashPosition{}, flashColor{};
@@ -4511,7 +4718,7 @@ void World::render(const Point3F& cameraPos, float dt) {
         weatherFlash.started = game.gameTime();
         scriptedWeatherFlashPending = false;
     }
-    if (modernWeather && lightningEnabled) {
+    if (modernLightning && lightningEnabled) {
         if (weatherFlash.started >= 0.0f)
             flash(weatherFlash.origin, weatherFlash.color, weatherFlash.radius,
                   ModernWeather::flashEnvelope(game.gameTime() - weatherFlash.started));
@@ -4541,6 +4748,9 @@ void World::render(const Point3F& cameraPos, float dt) {
         program->bind();
         program->setUniform("uShadowMap", (int32_t)5);
         program->setUniform("uShadowedFog", (int32_t)shadowedFog);
+        program->setUniform("uFogShadowStrength", fogShadowStrength * 2.0f);
+        program->setUniform("uFogVariation", fogVariation);
+        program->setUniform("uSunHazeStrength", sunHazeStrength);
         if (shadowedFog) program->setUniform("uShadowMatrix", r.shadowMatrix());
         program->setUniform("uWeatherWet", wet);
         program->setUniform("uWeatherFlash", flashColor);
@@ -4567,7 +4777,19 @@ void World::render(const Point3F& cameraPos, float dt) {
     for (const auto& volume : fogVolumes)
         skyBox.fogVolumes.push_back({volume.visibleDistance, volume.minHeight,
                                      volume.maxHeight, volume.percentage});
-    skyBox.render(r.view, r.projection, cameraPos.y, modernLighting);
+    const Point3F skySunDirection = sunLightDirUsed ? sunLightDir : Point3F{0.5f, 0.8f, 0.6f};
+    const Point3F skySunColor{sunColor.r * sunStrength, sunColor.g * sunStrength, sunColor.b * sunStrength};
+    auto flareToLinear = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+    const float flarePower = std::max(0.0f, sunFlareIntensity) * std::max(0.0f, sunFlareColor.a);
+    const Point3F solarColor{skySunColor.x * flareToLinear(sunFlareColor.r) * flarePower,
+                             skySunColor.y * flareToLinear(sunFlareColor.g) * flarePower,
+                             skySunColor.z * flareToLinear(sunFlareColor.b) * flarePower};
+    const float flareScale = std::max(0.0f, sunFlareScale) / 0.7f;
+    const Point2F solarRadii{
+        0.00465f * std::min(6.0f, flareScale * std::max(0.0f, sunFlareFrontSize) / 300.0f),
+        0.055f * std::min(4.0f, flareScale * std::max(0.0f, sunFlareBackSize) / 450.0f)};
+    skyBox.render(r.view, r.projection, cameraPos.y, modernLighting, modernSkyMode,
+                  skySunDirection, skySunColor, solarColor, solarRadii);
     glDepthMask(GL_TRUE);
     }
 
@@ -4588,14 +4810,127 @@ void World::render(const Point3F& cameraPos, float dt) {
         ShaderManager::getTerrainShader()->bind();
         Point3F terrainLight = sunLightDirUsed ? sunLightDir : Point3F{0.5f, 0.7f, 0.5f};
         bool mapperNoFog = Engine::instance().game().isMapperMode() || commanderPass;
+        ColorF scaledSun = sunColor;
+        scaledSun.r *= sunStrength; scaledSun.g *= sunStrength; scaledSun.b *= sunStrength;
+        ColorF scaledAmbient = sunAmbient;
+        scaledAmbient.r *= skyStrength; scaledAmbient.g *= skyStrength; scaledAmbient.b *= skyStrength;
         terrainBlock.render(cameraPos, fog.enabled && !mapperNoFog, fog.color, fog.density, &terrainLight,
-                            sunColorUsed ? &sunColor : nullptr, &sunAmbient, effectiveFogStart, effectiveFogEnd,
+                            &scaledSun, &scaledAmbient, effectiveFogStart, effectiveFogEnd,
                             modernLighting ? &skyBox : nullptr);
         const bool coverRequested = modernLighting &&
-            lightingScript->getGlobal("$pref::Torch::GroundCover").toBool();
+            torchPreferenceBool(lightingScript, "$pref::Torch::GroundCover", true);
         if (GroundCover::allowed(modernLighting, coverRequested, commanderPass,
                                 game.isLiveClient() || game.isConnected())) {
             if (!groundCover) groundCover = std::make_unique<GroundCover::Pass>(groundCoverSeed);
+            std::vector<GroundCover::TreeRoot> treeRoots;
+            std::vector<GroundCover::BankZone> swampBanks;
+            for(const auto& body:waterBodies) {
+                if(!waterBodyCanAffectSurface(body.active,body.liquidType)||body.waterBankPreset!=1)continue;
+                float x,z,sx,sz;
+                waterBodyRenderBounds(body.originX,body.originZ,body.sizeX,body.sizeY,x,z,sx,sz);
+                swampBanks.push_back({x,z,sx,sz,body.level});
+            }
+            for (const auto& object : worldObjects) {
+                if (!object.tsStatic || !object.visible || object.shapeName.empty()) continue;
+                const auto treeProfile=declaredTreeProfile(object.shapeName);
+                if (!treeProfile.treeGround) continue;
+                // Mission positions use Torque's Z-up frame; terrain and
+                // foliage use the renderer's Y-up frame (x, z, -y).
+                float rootX=object.pos.x, rootZ=-object.pos.y;
+                float radius=object.boundsRadius>0.0f?object.boundsRadius*0.16f:2.6f;
+                float stemRadius=0.35f;
+                uint32_t barkTexture=0;
+                std::array<float,8> rootContour{};
+                std::array<Point2F,8> barkUV{};
+                if(object.shape && object.shape->loaded && !treeProfile.barkSlots.empty()) {
+                    MatrixF placement;
+                    if(object.rotAngleDeg!=0.0f && (object.rot.x!=0.0f||object.rot.y!=0.0f||object.rot.z!=0.0f)) {
+                        Point3F axis=object.rot;
+                        const float length=std::sqrt(axis.x*axis.x+axis.y*axis.y+axis.z*axis.z);
+                        if(length>0.0001f) {
+                            axis={axis.x/length,axis.y/length,axis.z/length};
+                            placement=Math::torqueRotationToYUp(axis,-Math::DEG2RAD(object.rotAngleDeg));
+                        }
+                    }
+                    placement.setTranslation({object.pos.x,object.pos.z,-object.pos.y});
+                    if(object.scale.x!=1.0f||object.scale.y!=1.0f||object.scale.z!=1.0f)
+                        placement=placement*Math::torqueScaleToYUp(object.scale);
+                    if(object.shape->nativeDTS) placement=placement*Math::nativeDtsFrame();
+                    placement=placement*object.shape->upOrientation();
+                    std::vector<Point3F> trunkPoints;
+                    std::vector<Point2F> trunkUVs;
+                    for(const auto& mesh:object.shape->meshes) {
+                        int material=mesh.materialIdx>=0?mesh.materialIdx:mesh.materialIndex;
+                        if(material<0||material>=(int)object.shape->materialNames.size()) continue;
+                        std::string name=object.shape->materialNames[(size_t)material];
+                        for(char& c:name){if(c=='\\')c='/';c=(char)std::tolower((unsigned char)c);}
+                        const size_t slash=name.find_last_of('/');
+                        if(slash!=std::string::npos) name.erase(0,slash+1);
+                        const size_t dot=name.find_last_of('.');
+                        if(dot!=std::string::npos) name.resize(dot);
+                        bool trunk=false;
+                        for(const auto& slot:treeProfile.barkSlots) {
+                            std::string expected=slot;
+                            const size_t s=expected.find_last_of('/');
+                            if(s!=std::string::npos) expected.erase(0,s+1);
+                            const size_t d=expected.find_last_of('.');
+                            if(d!=std::string::npos) expected.resize(d);
+                            if(name==expected){trunk=true;break;}
+                        }
+                        if(!trunk) continue;
+                        if(!barkTexture&&mesh.materialIndex>=0&&
+                           mesh.materialIndex<(int)object.shape->materialTextures.size()) {
+                            const auto& texture=object.shape->materialTextures[(size_t)mesh.materialIndex];
+                            if(texture.loaded)barkTexture=texture.id;
+                        }
+                        MatrixF node;
+                        if(mesh.nodeIndex>=0&&mesh.nodeIndex<(int)object.shape->defaultTransforms.size())
+                            node=object.shape->defaultTransforms[(size_t)mesh.nodeIndex];
+                        for(const auto& vertex:mesh.vertices) {
+                            trunkPoints.push_back(placement.transform(node.transform(vertex.pos)));
+                            trunkUVs.push_back(vertex.uv);
+                        }
+                    }
+                    if(trunkPoints.size()>=3) {
+                        float low=trunkPoints.front().y, high=low;
+                        for(const auto& p:trunkPoints){low=std::min(low,p.y);high=std::max(high,p.y);}
+                        const float footBand=std::max(0.12f,(high-low)*0.08f);
+                        Point3F center{};size_t count=0;
+                        for(const auto& p:trunkPoints)if(p.y<=low+footBand){center.x+=p.x;center.z+=p.z;++count;}
+                        if(count) {
+                            center.x/=count;center.z/=count;rootX=center.x;rootZ=center.z;radius=0.0f;
+                            for(const auto& p:trunkPoints)if(p.y<=low+footBand)
+                                radius=std::max(radius,std::hypot(p.x-center.x,p.z-center.z));
+                            const float phase=rootX*0.03f+rootZ*0.017f;
+                            for(size_t pointIndex=0;pointIndex<trunkPoints.size();++pointIndex) {
+                                const auto& p=trunkPoints[pointIndex];
+                                if(p.y>low+footBand)continue;
+                                float angle=std::atan2(p.z-rootZ,p.x-rootX)-phase;
+                                while(angle<0.0f)angle+=6.2831853f;
+                                while(angle>=6.2831853f)angle-=6.2831853f;
+                                const size_t bin=std::min<size_t>(7,(size_t)(angle*(8.0f/6.2831853f)));
+                                const float extent=std::hypot(p.x-rootX,p.z-rootZ);
+                                if(extent>rootContour[bin]) {
+                                    rootContour[bin]=extent;
+                                    if(pointIndex<trunkUVs.size())barkUV[bin]=trunkUVs[pointIndex];
+                                }
+                            }
+                            for(size_t i=0;i<rootContour.size();++i)
+                                if(rootContour[i]<=0.05f) {
+                                    rootContour[i]=radius*0.72f;
+                                    barkUV[i]={0.5f,0.5f};
+                                }
+                            float stemSum=0.0f;size_t stemCount=0;
+                            for(const auto& p:trunkPoints)
+                                if(p.y>=low+0.8f&&p.y<=low+2.0f) {
+                                    stemSum+=std::hypot(p.x-rootX,p.z-rootZ);++stemCount;
+                                }
+                            if(stemCount)stemRadius=std::clamp(stemSum/(float)stemCount,0.16f,0.85f);
+                        }
+                    }
+                }
+                treeRoots.push_back({rootX,rootZ,std::clamp(radius,0.55f,4.8f),rootContour,barkUV,stemRadius,barkTexture});
+            }
             ColorF air[3]{};
             for (size_t i = 0; i < 3 && i < fogVolumes.size(); ++i) {
                 const auto& band = fogVolumes[i];
@@ -4613,6 +4948,8 @@ void World::render(const Point3F& cameraPos, float dt) {
                               fog.enabled && !mapperNoFog, fog.color, effectiveFogStart,
                               effectiveFogEnd, air, breeze,
                               modernClock,
+                              treeRoots,
+                              swampBanks,
                               [&](Point3F at) {
                 // No decorative cover inside lakes or through DIF floors.
                 if (waterSurfaceAt(at.x, -at.z) >= at.y - 0.12f) return true;
@@ -4657,6 +4994,8 @@ void World::render(const Point3F& cameraPos, float dt) {
     }
     defShader->setUniform("uFogRowBase", fogRowBase);
     defShader->setUniform("uFogRowStep", fogRowStep);
+    defShader->setUniform("uExteriorLightmapFill", exteriorLightmapFill);
+    defShader->setUniform("uExteriorFixtureGlow", exteriorFixtureGlow);
 
     // Apply fog
     const bool mapperNoFog = Engine::instance().game().isMapperMode() || commanderPass;
@@ -4671,13 +5010,13 @@ void World::render(const Point3F& cameraPos, float dt) {
     // Apply sun lighting direction from mission data (or default for demo/procedural)
     if (sunLightDirUsed) {
         defShader->setUniform("uLightDir", sunLightDir);
-        defShader->setUniform("uSunColor", Point3F{sunColor.r, sunColor.g, sunColor.b});
-        defShader->setUniform("uAmbient", Point3F{sunAmbient.r, sunAmbient.g, sunAmbient.b});
+        defShader->setUniform("uSunColor", Point3F{sunColor.r * sunStrength, sunColor.g * sunStrength, sunColor.b * sunStrength});
+        defShader->setUniform("uAmbient", Point3F{sunAmbient.r * skyStrength, sunAmbient.g * skyStrength, sunAmbient.b * skyStrength});
     } else {
         // Default sun: 45 degrees elevation, from upper-right
         defShader->setUniform("uLightDir", Point3F{0.5f, 0.7f, 0.5f});
-        defShader->setUniform("uSunColor", Point3F{1.0f, 1.0f, 1.0f});
-        defShader->setUniform("uAmbient", Point3F{sunAmbient.r, sunAmbient.g, sunAmbient.b});
+        defShader->setUniform("uSunColor", Point3F{sunStrength, sunStrength, sunStrength});
+        defShader->setUniform("uAmbient", Point3F{sunAmbient.r * skyStrength, sunAmbient.g * skyStrength, sunAmbient.b * skyStrength});
     }
 
     // The fixed indoor shape light (installLights), toward the light.
@@ -4924,20 +5263,23 @@ void World::render(const Point3F& cameraPos, float dt) {
                                                                   bounce.b / count, bounce.a / count};
                 }
             }
-            // Draw only existing stock tree shapes, with their original
+            // Draw declared and stock tree shapes with their original
             // transform/culling/LOD. No collision, animation thread or ghost
             // state is changed; the shader scope ends before the next object.
             ColorF canopy{};
-            if (modernCanopies && obj.tsStatic && obj.shape->nativeDTS && obj.shape->hasHeaderBounds &&
-                obj.animName.empty() && ModernCanopy::nativeLushTree(obj.shapeName) &&
-                std::any_of(obj.shape->materialNames.begin(), obj.shape->materialNames.end(),
-                            ModernCanopy::nativeFoliageSlot)) {
+            const auto treeProfile = declaredTreeProfile(obj.shapeName);
+            if (modernCanopies && obj.tsStatic && obj.shape->hasHeaderBounds &&
+                obj.animName.empty() && (ModernCanopy::nativeLushTree(obj.shapeName) || treeProfile.isTree) &&
+                (std::any_of(obj.shape->materialNames.begin(), obj.shape->materialNames.end(),
+                             ModernCanopy::nativeFoliageSlot) ||
+                 declaredFoliageSlot(treeProfile, obj.shape->materialNames, obj.shape->materialTextures))) {
                 canopy = ModernCanopy::drawParams(model * obj.shape->upOrientation(),
                     obj.shape->headerBoundsMin, obj.shape->headerBoundsMax, getTorchWindVelocity(), modernClock);
             }
             if (canopy.a > 0.0f) {
                 defShader->bind();
                 defShader->setUniform("uModernCanopy", canopy);
+                defShader->setUniform("uModernCanopyTime", modernClock);
             }
             const int requestedDetail=obj.interiorDetailLevel>=0?obj.interiorDetailLevel:DTSShape::SelectDetail;
             if (!obj.animName.empty())
@@ -7652,8 +7994,238 @@ void World::renderPrecipitation() {
     }
 }
 
+static std::vector<float> buildWaterBankVertices(const TerrainBlock& terrain,
+                                                  const World::WaterState& body,
+                                                  float centerX,float centerZ) {
+    if(!terrain.loaded||body.sizeX==0.0f||body.sizeY==0.0f)return {};
+    float x0,z0,sx,sz;
+    waterBodyRenderBounds(body.originX,body.originZ,body.sizeX,body.sizeY,x0,z0,sx,sz);
+    constexpr float waterRepeat=2048.0f;
+    const float shiftX=waterRepeat*std::round((centerX-(x0+sx*0.5f))/waterRepeat);
+    const float shiftZ=waterRepeat*std::round((centerZ-(z0+sz*0.5f))/waterRepeat);
+    x0+=shiftX;z0+=shiftZ;
+    // Match MapGenius's 80 m shoreline pass plus the 16 m sector half-width.
+    constexpr float bankRange=96.0f;
+    const float minX=std::max(x0,centerX-bankRange),maxX=std::min(x0+sx,centerX+bankRange);
+    const float minZ=std::max(z0,centerZ-bankRange),maxZ=std::min(z0+sz,centerZ+bankRange);
+    if(minX>=maxX||minZ>=maxZ)return {};
+    const float wave=2.0f*std::fabs(body.waveMagnitude)*0.25f;
+    const int preset=body.waterBankPreset==2&&body.liquidType!=2?0:body.waterBankPreset;
+    const float below=preset==2?1.6f:preset==1?1.15f:wave;
+    const float above=preset==2?0.18f:preset==1?0.94f:0.035f;
+    std::vector<Point3F> triangles;
+    terrain.appendTrianglesInRect(minX,minZ,maxX,maxZ,triangles);
+    std::vector<float> vertices;
+    std::vector<Point3F> polygon;
+    auto clip=[&](const std::vector<Point3F>& input,float height,bool abovePlane) {
+        polygon.clear();
+        if(input.empty())return;
+        Point3F previous=input.back();
+        bool previousInside=abovePlane?previous.y>=height:previous.y<=height;
+        for(const auto& current:input) {
+            const bool currentInside=abovePlane?current.y>=height:current.y<=height;
+            if(previousInside!=currentInside) {
+                const float denom=current.y-previous.y;
+                const float t=std::fabs(denom)>1e-8f?(height-previous.y)/denom:0.0f;
+                polygon.push_back({previous.x+t*(current.x-previous.x),height,
+                                   previous.z+t*(current.z-previous.z)});
+            }
+            if(currentInside)polygon.push_back(current);
+            previous=current;previousInside=currentInside;
+        }
+    };
+    const float low=body.level-wave-below,high=body.level+wave+above;
+    for(size_t i=0;i+2<triangles.size();i+=3) {
+        std::vector<Point3F> source{triangles[i],triangles[i+1],triangles[i+2]};
+        clip(source,low,true);
+        if(polygon.size()<3)continue;
+        std::vector<Point3F> first=polygon;
+        clip(first,high,false);
+        if(polygon.size()<3)continue;
+        for(size_t j=1;j+1<polygon.size();++j)
+            for(const auto& p:{polygon[0],polygon[j],polygon[j+1]})
+                vertices.insert(vertices.end(),{p.x,p.y,p.z});
+    }
+    return vertices;
+}
+
+static const char* waterBankVert=R"(
+#version 330 core
+layout(location=0) in vec3 aPosition;
+uniform mat4 uProjection;
+uniform mat4 uView;
+out vec3 vBankPoint;
+void main(){vBankPoint=aPosition;gl_Position=uProjection*uView*vec4(aPosition,1.0);}
+)";
+
+static const char* waterBankFrag=R"(
+#version 330 core
+in vec3 vBankPoint;
+uniform int uWaterBank;
+uniform float uWaterLevel;
+uniform float uBankSeconds;
+uniform float uWaveMagnitude;
+uniform float uOpacity;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uAmbient;
+uniform vec3 uFogColor;
+uniform float uFogStart,uFogEnd;
+uniform bool uFogEnabled;
+uniform sampler2D uShoreDebris,uShoreFoam,uSwampFilm,uSwampNormal;
+uniform bool uShoreDebrisEnabled,uShoreFoamEnabled,uSwampFilmEnabled,uSwampNormalEnabled;
+out vec4 FragColor;
+float bankHash(vec2 cell){
+ vec3 h=fract(cell.xyx*vec3(0.1031,0.11369,0.13787));
+ h+=dot(h,h.yzx+19.19);return fract((h.x+h.y)*h.z);
+}
+float bankPatch(vec2 p){
+ vec2 cell=floor(p),w=fract(p);w=w*w*(3.0-2.0*w);
+ return mix(mix(bankHash(cell),bankHash(cell+vec2(1,0)),w.x),
+            mix(bankHash(cell+vec2(0,1)),bankHash(cell+vec2(1)),w.x),w.y);
+}
+vec3 swampMud(vec2 p,float footprint){
+ float hummock=bankPatch(p*1.62);vec2 bent=p+vec2(0.13,-0.18)*hummock;
+ float clod=bankPatch(bent*5.1),grit=bankPatch(bent*18.3+vec2(3.5,1.8));
+ float sand=mix(bankPatch(p*61.0),0.5,smoothstep(0.005,0.024,footprint));
+ float crown=smoothstep(0.34,0.68,0.46*hummock+0.38*clod+0.16*grit);
+ float height=0.074*crown+0.028*clod+0.016*grit+0.005*sand;
+ return vec3(crown,0.44*clod+0.32*grit+0.24*sand,height);
+}
+float swampDeposit(vec2 p,float aboveMean,float grade,vec3 mud){
+ float inlet=bankPatch(p*0.28+vec2(3.8,6.2));
+ float tongue=bankPatch(p*1.05+vec2(1.8,-1.3)*inlet);
+ float field=0.53*inlet+0.30*tongue+0.17*mud.x;
+ float margin=3.3*(field-0.40)+0.29*(mud.y-0.5),uphill=aboveMean/grade;
+ float edge=1.0-smoothstep(margin-0.21,margin+0.12,uphill);
+ float gaps=smoothstep(0.31,0.55,field+0.09*clamp(-uphill,0.0,1.0));
+ return edge*gaps*(1.0-smoothstep(0.56,0.94,aboveMean))*
+        (1.0-smoothstep(0.62,1.15,-aboveMean));
+}
+void main(){
+ float dist=length(vBankPoint-uCamPos);
+ if(dist>80.0)discard;
+ float above=vBankPoint.y-uWaterLevel;
+ vec2 p=vBankPoint.xz;
+ float phaseA=(-p.y+1024.0)*0.05+uBankSeconds;
+ float phaseB=(p.x+1024.0)*0.05+uBankSeconds;
+ vec2 wave=uWaveMagnitude*0.25*vec2(sin(phaseA)+sin(phaseB),cos(phaseA)+cos(phaseB));
+ float gap=wave.x-above;
+ vec3 dx=dFdx(vBankPoint),dy=dFdy(vBankPoint);
+ vec3 n=normalize(cross(dx,dy));if(n.y<0.0)n=-n;
+ vec3 color;float alpha;
+ if(uWaterBank==1){
+   float footprint=max(length(dx.xz),length(dy.xz));
+   vec3 mud=swampMud(p,footprint);
+   vec3 raised=cross(dx+vec3(0.0,dFdx(mud.z),0.0),dy+vec3(0.0,dFdy(mud.z),0.0));
+   n=normalize(raised)*sign(raised.y);
+   vec2 gradient=-n.xz/max(abs(n.y),1e-5);
+   float grade=clamp(length(gradient),0.12,1.5);
+   float deposit=swampDeposit(p,above,grade,mud);
+   vec2 uv=p*0.21+vec2(3.8,6.2);
+   vec3 film=uSwampFilmEnabled?texture(uSwampFilm,uv).rgb:vec3(0.5,0.39,0.25);
+   float grit=smoothstep(0.20,0.78,mud.y);
+   vec3 earth=mix(vec3(0.135,0.091,0.055),vec3(0.41,0.315,0.205),0.68*grit+0.32*mud.x);
+   float moss=smoothstep(0.43,0.73,0.55*bankPatch(p*0.83+vec2(7.4,2.8))+0.45*mud.y)*
+              smoothstep(-0.14,0.18,-above-mud.z);
+   vec3 mossColor=mix(vec3(0.115,0.14,0.055),vec3(0.255,0.27,0.115),grit);
+   color=mix(earth,mossColor,0.85*moss);
+   color*=0.82+0.32*film.g;
+   if(uSwampNormalEnabled){vec2 slope=texture(uSwampNormal,uv).rg*2.0-1.0;n=normalize(n+vec3(slope.x,0.0,slope.y)*0.16);}
+   alpha=0.96*uOpacity*deposit*(1.0-smoothstep(52.0,80.0,dist));
+ }else if(uWaterBank==2){
+   float grain=bankPatch(p*5.4),hummock=bankPatch(p*0.91);
+   float grade=clamp(length(-n.xz/max(abs(n.y),1e-5)),0.075,1.5);
+   float seam=(hummock-0.5)*0.52+(grain-0.5)*0.12;
+   float margin=0.33+0.65*bankPatch(p*0.49)+0.20*grain;
+   float shoreDistance=gap/grade+seam;
+   float damp=(1.0-smoothstep(0.04,margin,shoreDistance))*
+              (1.0-smoothstep(0.055,0.18,gap))*(1.0-smoothstep(1.0,1.6,gap));
+   color=mix(vec3(0.43,0.34,0.22),vec3(0.24,0.20,0.14),damp)*(0.92+0.12*grain);
+   alpha=0.73*uOpacity*damp*(1.0-smoothstep(56.0,80.0,dist));
+ }else{
+   float grade=clamp(length(-n.xz/max(abs(n.y),1e-5)),0.05,1.9);
+   float shoreDistance=gap/grade;
+   if(shoreDistance>6.0)discard;
+   float eddy=bankPatch(p*0.32),grit=bankPatch(p*2.3);
+   float pocket=smoothstep(0.12,0.86,eddy*0.77+grit*0.23);
+   const vec2 cs=vec2(0.5403023,0.8414710);
+   float earlier=dot(wave,vec2(cs.x,-cs.y));
+   float high=max(wave.x,earlier),amplitude=length(wave);
+   if(wave.y<0.0&&dot(wave,cs.yx)>=0.0)high=amplitude;
+   float retained=min(0.60*(high-wave.x),0.22*grade);
+   float washGap=gap+retained;
+   if(washGap< -0.035)discard;
+   float fringe=min(0.035,grade*(0.105+0.035*grit));
+   float stranded=smoothstep(-fringe,0.0,washGap);
+   vec2 carry=vec2(-n.x,-n.z)/max(abs(n.y),1e-5)*((wave.x+retained)/
+              (dot(vec2(n.x,n.z),vec2(n.x,n.z))/(max(abs(n.y),1e-5)*max(abs(n.y),1e-5))+0.055));
+   carry/=1.0+length(carry)/1.35;
+   vec2 carried=p-carry*(1.0-smoothstep(0.5,5.0,abs(shoreDistance)));
+   float density=(1.0-smoothstep(0.12,1.5+4.2*pocket,max(shoreDistance,0.0)))*
+                 (0.46+0.54*pocket)*(1.0-smoothstep(2.1,4.0,gap));
+   float strandedWeight=smoothstep(0.0,fringe,-gap);
+   float incidence=max(dot(normalize(n),normalize(uSunDir)),0.0);
+   vec2 bank=p+(vec2(-n.x,-n.z)/max(abs(n.y),1e-5))*
+             (gap/max(0.0025,dot(vec2(n.x,n.z),vec2(n.x,n.z))/(max(abs(n.y),1e-5)*max(abs(n.y),1e-5))));
+   float bend=bankPatch(0.74*bank+vec2(2.8,1.6));
+   vec2 arcs=sin(vec2(dot(bank,vec2(2.7,2.1)),dot(bank,vec2(-2.3,3.4)))+vec2(5.2,3.7)*bend);
+   float sweep=clamp(0.48+dot(arcs,vec2(0.30,0.22))+0.21*(bend-0.5),0.0,1.0);
+   float center=mix(-0.58*fringe/grade,0.66,sweep);
+   float width=0.13+0.20*pocket+0.085*grit;
+   vec2 uv=(carried+vec2(0.12*eddy,0.075*grit))/1.12;
+   vec3 cells=uShoreFoamEnabled?texture(uShoreFoam,uv).rgb:vec3(0.5);
+   float across=shoreDistance-center+0.12*(cells.b-0.5);
+   float outside=1.0-smoothstep(0.0,width,across);
+   float rim=smoothstep(-1.45*width,0.0,across);
+   float contact=smoothstep(-fringe,0.0,gap);
+   float fresh=1.0-smoothstep(0.0,retained+fringe,-gap);
+   float deposit=mix(0.40*stranded*fresh,1.0,contact);
+   float white=smoothstep(0.36,1.02,cells.r*0.87+cells.g*0.72);
+   float film=clamp(0.13*cells.b+0.80*cells.r+0.48*cells.g,0.0,1.0);
+   alpha=outside*deposit*(0.075+0.16*film+rim*(0.10+0.52*film));
+   float innerDistance=shoreDistance+0.45*retained/grade;
+   if(innerDistance<0.36){
+     float tuft=bankPatch(bank*3.8+vec2(1.9*bend,0.8*bend));
+     float cut=smoothstep(0.32,0.73,0.66*tuft+0.34*grit);
+     float lip=mix(-0.9*fringe/grade,0.22,cut)+0.06*(0.5-cells.b);
+     float edge=innerDistance-lip;
+     alpha*=mix(0.16,1.0,smoothstep(-0.050,0.085,edge));
+     float band=1.0-smoothstep(0.025,0.11,abs(edge));
+     float close=1.0-smoothstep(0.010,0.035,max(length(dx),length(dy)));
+     if(uShoreFoamEnabled){
+       vec3 fine=texture(uShoreFoam,carried*2.65+vec2(0.37,0.81)).rgb;
+       float clusters=smoothstep(0.24,0.76,0.72*fine.b+0.28*cells.b);
+       float bubbles=(0.60*fine.g+0.40*fine.r*fine.r)*clusters*band*close*contact;
+       alpha+=(1.0-alpha)*bubbles;
+       white=mix(white,min(1.0,0.59+fine.g),bubbles/max(alpha,0.0001));
+     }
+   }
+   vec3 pigment=mix(vec3(0.30,0.24,0.16),vec3(0.96,0.94,0.77),0.49+0.32*white);
+   vec4 debris=uShoreDebrisEnabled?texture(uShoreDebris,carried*0.61+vec2(uBankSeconds*0.004,0.0)):
+                vec4(0.32,0.26,0.17,0.0);
+   color=mix(pigment,debris.rgb,clamp(density*stranded*debris.a,0.0,0.65));
+   alpha*=uOpacity*(1.0-smoothstep(48.0,80.0,dist));
+ }
+ float light=clamp(uAmbient.r*0.65+uAmbient.g*0.25+max(dot(n,normalize(uSunDir)),0.0)*0.22,0.22,1.0);
+ color*=mix(vec3(light),uSunColor*light,0.18);
+ if(uFogEnabled&&uFogEnd>uFogStart)color=mix(uFogColor,color,1.0-smoothstep(uFogStart,uFogEnd,dist));
+ if(alpha<0.005)discard;
+ FragColor=vec4(color*alpha,alpha);
+}
+)";
+
 void World::renderWater(bool modernLighting) {
     if (waterBodies.empty()) return;
+
+    auto* settingsScript = Engine::instance().script().ts();
+    const bool modernWaterEnabled = modernLighting &&
+        torchPreferenceBool(settingsScript, "$pref::Torch::ModernWater", true);
+    const float sunStrength = modernLighting
+        ? torchPreferenceFloat(settingsScript, "$pref::Torch::SunStrength", 1.5f, 0.0f, 2.0f) : 1.0f;
+    const float skyStrength = modernLighting
+        ? torchPreferenceFloat(settingsScript, "$pref::Torch::SkyStrength", 1.5f, 0.0f, 2.0f) : 1.0f;
 
     auto& r = Engine::instance().renderer();
     // Keep the stock compositor and water waves on the platform clock.
@@ -7666,19 +8238,59 @@ void World::renderWater(bool modernLighting) {
 
     auto* waterShdr = ShaderManager::getWaterShader();
     if (!waterShdr) return;
+    if(modernWaterEnabled&&!modernWaterDetailMapsAttempted) {
+        modernWaterDetailMapsAttempted=true;
+        static const char* paths[]={"textures/liquidtiles/ripples.webp",
+            "textures/liquidtiles/shore-debris.webp","textures/liquidtiles/shore-foam.webp",
+            "textures/liquidtiles/swamp-film.webp","textures/liquidtiles/swamp-normal.webp",
+            "textures/liquidtiles/swamp-floating-leaves.webp","textures/liquidtiles/swamp-floating-slopes.webp"};
+        auto& fs=Engine::instance().fs();
+        for(size_t i=0;i<modernWaterDetailMaps.size();++i)
+            Renderer::loadTextureAsset(fs,paths[i],modernWaterDetailMaps[i]);
+    }
+    if (modernWaterEnabled && !modernWaterBankShaderAttempted) {
+        modernWaterBankShaderAttempted = true;
+        modernWaterBankShader.load(waterBankVert, waterBankFrag);
+    }
     waterShdr->bind();
     waterShdr->setUniform("uProjection", r.projection);
     waterShdr->setUniform("uView", r.view);
     waterShdr->setUniform("uCamPos", cam);
     waterShdr->setUniform("uSeconds", seconds);
-    if (modernLighting)
+    if (modernWaterEnabled)
         waterShdr->setUniform("uModernSeconds", ModernLighting::sceneSeconds(game.isDemoPlaying(),
             game.isLiveClient(), seconds, game.getDemoTime()));
     waterShdr->setUniform("uEye", eye);
     waterShdr->setUniform("uWaterSky", (int32_t)2);
     waterShdr->setUniform("uShoreHeights", (int32_t)3);
-    const bool reflectSky = modernLighting && skyBox.loaded && skyBox.cubemap &&
+    static const char* mapUniforms[]={"uRippleNormal","uShoreDebris","uShoreFoam",
+        "uSwampFilm","uSwampNormal","uFloatingLeaves","uFloatingSlopes"};
+    // Unit 5 belongs to uShadowMap (sampler2DShadow). Keep the debris
+    // sampler2D on a different unit so WebGL does not reject the water draw.
+    static constexpr int mapUnits[]={4,11,6,7,8,9,10};
+    for(size_t i=0;i<modernWaterDetailMaps.size();++i) {
+        const int unit=mapUnits[i];
+        modernWaterDetailMaps[i].bind(unit);
+        waterShdr->setUniform(mapUniforms[i],unit);
+        waterShdr->setUniform((std::string(mapUniforms[i])+"Enabled").c_str(),
+                              (int32_t)modernWaterDetailMaps[i].loaded);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    const bool reflectSky = modernWaterEnabled && skyBox.loaded && skyBox.cubemap &&
                             skyBox.useSkyTextures && skyBox.prefSkyOn;
+    const Point3F waterSunDir = sunLightDirUsed ? sunLightDir : Point3F{0.5f, 0.8f, 0.6f};
+    const Point3F waterSunLight{sunColor.r*sunStrength,sunColor.g*sunStrength,sunColor.b*sunStrength};
+    auto flareToLinear = [](float c) { return c <= 0.04045f ? c/12.92f : std::pow((c+0.055f)/1.055f,2.4f); };
+    const float flarePower=std::max(0.0f,sunFlareIntensity)*std::max(0.0f,sunFlareColor.a);
+    const Point3F waterSolarColor{waterSunLight.x*flareToLinear(sunFlareColor.r)*flarePower,
+                                  waterSunLight.y*flareToLinear(sunFlareColor.g)*flarePower,
+                                  waterSunLight.z*flareToLinear(sunFlareColor.b)*flarePower};
+    const float flareScale=std::max(0.0f,sunFlareScale)/0.7f;
+    const Point2F waterSolarRadii{
+        0.00465f*std::min(6.0f,flareScale*std::max(0.0f,sunFlareFrontSize)/300.0f),
+        0.055f*std::min(4.0f,flareScale*std::max(0.0f,sunFlareBackSize)/450.0f)};
+    const std::string skyMode=settingsScript?settingsScript->getGlobal("$pref::Torch::SkyRendering").toString():"";
+    const bool allowWaterSolar=reflectSky&&skyBox.skyAllowsSyntheticSun&&modernWaterEnabled&&skyMode!="original"&&skyMode!="exposure";
     if (reflectSky) {
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_CUBE_MAP, skyBox.cubemap);
@@ -7686,7 +8298,13 @@ void World::renderWater(bool modernLighting) {
             Point2F{std::cos(skyBox.rotation.angle), std::sin(skyBox.rotation.angle)});
     }
     waterShdr->setUniform("uReflectSky", (int32_t)reflectSky);
-    const bool shoreHeights = modernLighting && terrainBlock.prepareShoreHeights();
+    waterShdr->setUniform("uWaterSunDir", waterSunDir);
+    waterShdr->setUniform("uWaterSolarColor", waterSolarColor);
+    waterShdr->setUniform("uWaterSolarAirTransmission", skyBox.solarAirTransmission);
+    waterShdr->setUniform("uWaterSkyPaintCurve", skyBox.skyPaintCurve);
+    waterShdr->setUniform("uWaterSolarRadii", waterSolarRadii);
+    waterShdr->setUniform("uWaterAllowSolar", (int32_t)allowWaterSolar);
+    const bool shoreHeights = modernWaterEnabled && terrainBlock.prepareShoreHeights();
     if (shoreHeights) {
         terrainBlock.shoreHeights.bind(3);
         waterShdr->setUniform("uTerrainGrid",
@@ -7796,6 +8414,74 @@ void World::renderWater(bool modernLighting) {
         }
         if (body.fluidVertexCount <= 0) continue;
 
+        int waterBank = body.waterBankPreset;
+        if (waterBank == 2 && body.liquidType != 2) waterBank = 0;
+        if (modernWaterEnabled && terrainBlock.loaded && waterBank > 0 &&
+            modernWaterBankShader.loaded) {
+            const int bankSectorX=(int)std::floor(cam.x/32.0f);
+            const int bankSectorZ=(int)std::floor(cam.z/32.0f);
+            if (body.bankBuiltLevel != body.level ||
+                body.bankBuiltWaveMagnitude != body.waveMagnitude || body.bankBuiltPreset != waterBank ||
+                body.bankBuiltSectorX != bankSectorX || body.bankBuiltSectorZ != bankSectorZ) {
+                if (body.bankVbo) glDeleteBuffers(1, &body.bankVbo);
+                if (body.bankVao) glDeleteVertexArrays(1, &body.bankVao);
+                body.bankVao = body.bankVbo = 0;
+                const float bankCenterX=(bankSectorX+0.5f)*32.0f;
+                const float bankCenterZ=(bankSectorZ+0.5f)*32.0f;
+                auto vertices = buildWaterBankVertices(terrainBlock, body,bankCenterX,bankCenterZ);
+                body.bankVertexCount = (int)(vertices.size() / 3);
+                if (body.bankVertexCount > 0) {
+                    glGenVertexArrays(1, &body.bankVao);
+                    glGenBuffers(1, &body.bankVbo);
+                    glBindVertexArray(body.bankVao);
+                    glBindBuffer(GL_ARRAY_BUFFER, body.bankVbo);
+                    glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STATIC_DRAW);
+                    glEnableVertexAttribArray(0);
+                    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+                    glBindVertexArray(0);
+                }
+                body.bankBuiltLevel = body.level;
+                body.bankBuiltWaveMagnitude = body.waveMagnitude;
+                body.bankBuiltPreset = waterBank;
+                body.bankBuiltSectorX = bankSectorX;
+                body.bankBuiltSectorZ = bankSectorZ;
+            }
+            if (body.bankVertexCount > 0) {
+                auto& bank = modernWaterBankShader;
+                bank.bind();
+                bank.setUniform("uProjection", r.projection);
+                bank.setUniform("uView", r.view);
+                bank.setUniform("uWaterBank", (int32_t)waterBank);
+                bank.setUniform("uWaterLevel", body.level);
+                bank.setUniform("uWaveMagnitude", body.waveMagnitude);
+                bank.setUniform("uOpacity", std::clamp(body.opacity,0.0f,1.0f));
+                bank.setUniform("uBankSeconds", ModernLighting::sceneSeconds(game.isDemoPlaying(),
+                    game.isLiveClient(), seconds, game.getDemoTime()));
+                bank.setUniform("uCamPos", cam);
+                bank.setUniform("uSunDir", sunLightDir);
+                bank.setUniform("uSunColor", Point3F{sunColor.r * sunStrength, sunColor.g * sunStrength, sunColor.b * sunStrength});
+                bank.setUniform("uAmbient", Point3F{sunAmbient.r * skyStrength, sunAmbient.g * skyStrength, sunAmbient.b * skyStrength});
+                bank.setUniform("uFogEnabled", (int32_t)(renderFog ? 1 : 0));
+                bank.setUniform("uFogColor", Point3F{fog.color.r, fog.color.g, fog.color.b});
+                bank.setUniform("uFogStart", fog.distance);
+                bank.setUniform("uFogEnd", visibleDistance);
+                const char* bankMaps[]={"uShoreDebris","uShoreFoam","uSwampFilm","uSwampNormal"};
+                const size_t bankIndices[]={1,2,3,4};
+                for (size_t i=0;i<4;++i) {
+                    const int unit=bankIndices[i]==1?11:4+(int)bankIndices[i];
+                    modernWaterDetailMaps[bankIndices[i]].bind(unit);
+                    bank.setUniform(bankMaps[i], unit);
+                    bank.setUniform((std::string(bankMaps[i])+"Enabled").c_str(),
+                                    (int32_t)modernWaterDetailMaps[bankIndices[i]].loaded);
+                }
+                glBindVertexArray(body.bankVao);
+                glDrawArrays(GL_TRIANGLES, 0, body.bankVertexCount);
+                glBindVertexArray(0);
+                waterShdr->bind();
+                glActiveTexture(GL_TEXTURE0);
+            }
+        }
+
         // fluid::SetInfo clamps opacity and environment intensity to [0, 1].
         const float opacity = std::clamp(body.opacity, 0.0f, 1.0f);
         const float waveFactor = body.waveMagnitude * 0.25f;
@@ -7803,9 +8489,10 @@ void World::renderWater(bool modernLighting) {
             (std::sin(eye.x * 0.05f + seconds) + std::sin(eye.y * 0.05f + seconds)) * waveFactor;
         // Lava, quicksand, wireframe inspection, and underwater views retain
         // the original compositor. These additions never affect fluid state.
-        const bool modernWater = modernLighting && body.liquidType >= 0 && body.liquidType <= 3
+        const bool modernWater = modernWaterEnabled && body.liquidType >= 0 && body.liquidType <= 3
                                  && !body.wireframe && eye.z > surfaceAtEye && opacity > 0.0f;
         waterShdr->setUniform("uModernWater", (int32_t)modernWater);
+        waterShdr->setUniform("uWaterBank", waterBank);
         if (modernWater)
             waterShdr->setUniform("uShoreWidth", body.shoreDepth > 0.0f
                 ? std::clamp(body.shoreDepth, 0.75f, 8.0f) : 2.5f);

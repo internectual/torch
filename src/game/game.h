@@ -270,6 +270,9 @@ public:
     Point3F sunLightDir{0.5f, 0.8f, 0.6f};
     ColorF sunColor{1, 1, 1, 1};
     ColorF sunAmbient{0.3f, 0.3f, 0.4f, 1.0f}; // scene ambient light (from Sun.ambient)
+    float sunFlareScale = 0.7f, sunFlareIntensity = 1.0f;
+    float sunFlareFrontSize = 300.0f, sunFlareBackSize = 450.0f;
+    ColorF sunFlareColor{1, 1, 1, 1};
     bool sunLightDirUsed = false;
     bool sunColorUsed = false;
 
@@ -862,6 +865,8 @@ public:
         int liquidType = 1;           // WaterBlock::eOceanWater
         std::vector<uint32_t> surfaceFrames;
         std::vector<float> surfaceFrameDurations;
+        std::string surfaceTexturePath;
+        int waterBankPreset = 0; // 0 default, 1 swamp, 2 riverSand, 3 wash
         std::vector<uint32_t> shoreFrames;
         std::vector<float> shoreFrameDurations;
         std::vector<uint32_t> envFrames;
@@ -879,9 +884,20 @@ public:
         float fluidStep4 = 64.0f;
         uint32_t fluidVao = 0, fluidVbo = 0;
         int fluidVertexCount = 0;
+        uint32_t bankVao = 0, bankVbo = 0;
+        int bankVertexCount = 0;
+        float bankBuiltLevel = std::numeric_limits<float>::quiet_NaN();
+        float bankBuiltWaveMagnitude = std::numeric_limits<float>::quiet_NaN();
+        int bankBuiltPreset = -1;
+        int bankBuiltSectorX = std::numeric_limits<int>::min();
+        int bankBuiltSectorZ = std::numeric_limits<int>::min();
     };
     WaterState water;
     std::vector<WaterState> waterBodies;
+    std::array<Texture, 7> modernWaterDetailMaps;
+    bool modernWaterDetailMapsAttempted = false;
+    Shader modernWaterBankShader;
+    bool modernWaterBankShaderAttempted = false;
     void renderWater(bool modernLighting = false);
     bool toggleWaterWireframe(const std::string& name);
 

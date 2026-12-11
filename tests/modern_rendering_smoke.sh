@@ -35,6 +35,11 @@ for archive in base badlands desert ice interiors lava lush missions scripts sha
     [[ -f "$stock/$archive.vl2" ]] || { echo "Missing $stock/$archive.vl2" >&2; exit 1; }
     ln -s "$stock/$archive.vl2" "$root/data/base/$archive.vl2"
 done
+mapgenius=0
+if [[ ${TORCH_RENDER_SMOKE_MAPGENIUS:-1} != 0 && -f "$stock/MapGenius.vl2" ]]; then
+    ln -s "$stock/MapGenius.vl2" "$root/data/base/MapGenius.vl2"
+    mapgenius=1
+fi
 if [[ -n "$recording" ]]; then
     mkdir -p "$root/data/base/recordings"
     cp -- "$recording" "$root/data/base/recordings/fixture.rec"
@@ -93,6 +98,10 @@ cat >data/base/stack.cs <<CS
 \$pref::CloudsOn = 1;
 \$pref::skyRotationSpeed = 0;
 \$pref::Torch::ModernLighting = 1;
+\$pref::Torch::ModernWater = 1;
+\$pref::Torch::ModernTrees = 1;
+\$pref::Torch::ModernRain = 1;
+\$pref::Torch::ModernLightning = 1;
 \$pref::Torch::ShadowedFog = 1;
 \$pref::Torch::WeatherSurfaces = 1;
 \$pref::Torch::GroundCover = 1;
@@ -121,6 +130,9 @@ if [[ "$bench" == 1 ]]; then
     if [[ ${TORCH_BENCH_STOCK:-0} != 1 ]]; then
         grep -q 'Modern terrain: loaded' game.log
     fi
+    if [[ "$mapgenius" == 1 ]]; then
+        grep -q 'Modern terrain: loaded MapGenius macro normal' game.log
+    fi
     exit 0
 fi
 for i in {1..150}; do
@@ -130,8 +142,15 @@ for i in {1..150}; do
     sleep .25
 done
 node "$driver" "$vision" "$console" "$game" "$root" || { tail -65 game.log >&2; exit 1; }
+if grep -qE 'Shader compile error|Failed to load (default|terrain|water|sky|cloud) shader' game.log; then
+    tail -65 game.log >&2
+    exit 1
+fi
 if [[ -n "$recording" ]]; then
     grep -q 'Protocol: 0x00330004' game.log
 else
     grep -q 'Modern terrain: loaded' game.log
+    if [[ "$mapgenius" == 1 ]]; then
+        grep -q 'Modern terrain: loaded MapGenius macro normal' game.log
+    fi
 fi

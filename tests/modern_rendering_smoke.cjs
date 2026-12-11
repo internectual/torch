@@ -99,6 +99,20 @@ const must = async (test, detail) => {
                     return fn.call(this, loc, values, ...rest);
                 };
             }
+            for (const method of ['uniform1i', 'uniform1f']) {
+                const fn = gl[method];
+                gl[method] = function(loc, value, ...rest) {
+                    const entry = locations.get(loc);
+                    if (entry) entry[0][entry[1]] = value;
+                    return fn.call(this, loc, value, ...rest);
+                };
+            }
+            const uniform4f = gl.uniform4f;
+            gl.uniform4f = function(loc, x, y, z, w) {
+                const entry = locations.get(loc);
+                if (entry) entry[0][entry[1]] = entry[1] === 'uModernCanopy' ? w : x;
+                return uniform4f.call(this, loc, x, y, z, w);
+            };
             for (const method of ['drawElements', 'drawArrays', 'drawArraysInstanced']) {
                 const fn = gl[method];
                 gl[method] = function(...args) {
@@ -111,18 +125,20 @@ const must = async (test, detail) => {
                     const trace = latest[frame], d = current || {};
                     for (const [key, value] of Object.entries({
                         sky: d.uModernSky, terrain: d.uModernLighting, relief: d.uSurfaceMask,
+                        litSky: d.uLitClouds,
                         water: d.uModernWater, interiors: d.uModernInterior, fog: d.uShadowedFog,
                         wet: d.uWeatherWet, trees: d.uModernCanopy,
-                        grass: method === 'drawArraysInstanced' && args[2] === 18 && args[3] > 0,
+                        grass: method === 'drawArraysInstanced' && args[2] === 36 && args[3] > 0,
                         post: method === 'drawArrays' && args[2] === 3 && d.uStage === 2,
                     })) if (value > 0) trace[key] = true;
                     return fn.apply(this, args);
                 };
             }
         });
-        const url = 'http://127.0.0.1:' + vision + '/play.html';
+        const url = 'http://127.0.0.1:' + vision + '/play.html' +
+            (process.env.TORCH_VISION_DEBUG === '1' ? '?debug' : '');
         await page.goto(url);
-        const features = ['sky', 'terrain', 'relief', 'water', 'interiors', 'fog', 'wet', 'trees', 'grass', 'post'];
+        const features = ['sky', 'litSky', 'terrain', 'relief', 'water', 'interiors', 'fog', 'wet', 'trees', 'grass', 'post'];
         const currentFrame = () => page.evaluate(() => window.__torchPlayer?.stats.frames || 0);
         const requireFrames = async (label, after, enabled, width, height) => {
             const handle = await page.waitForFunction((after, enabled, width, height, features) => {
@@ -135,12 +151,31 @@ const must = async (test, detail) => {
                     return recorded && features.every(name => !!recorded[name] === enabled);
                 });
                 return ok ? {stats: p.stats, trace: window.renderStackTrace[index - 1], width, height} : false;
-            }, {polling: 250, timeout: 65_000}, after, enabled, width, height, features).catch(async err => {
+            }, {polling: 250, timeout: Number(process.env.TORCH_VISION_TIMEOUT_MS || 65_000)},
+            after, enabled, width, height, features).catch(async err => {
                 throw Error(label + ': ' + err.message + '\n' + JSON.stringify(
                     await page.evaluate(() => ({trace: window.renderStackTrace, stats: window.__torchPlayer?.stats,
                         size: [document.getElementById('c').width, document.getElementById('c').height]}))) +
                     '\n' + errors.slice(0, 6).join('\n'));
             });
+            const result = await handle.jsonValue();
+            await handle.dispose();
+            assert.equal(result.stats.glErrors, 0, errors.slice(0, 8).join('\n'));
+            assert.deepEqual(errors, []);
+            console.log(label, JSON.stringify(result));
+        };
+        const requireFeatureState = async (label, after, feature, enabled) => {
+            const handle = await page.waitForFunction((after, feature, enabled) => {
+                const p = window.__torchPlayer;
+                if (!p || p.stats.frames < after + 3) return false;
+                const indices = [p.stats.frames - 1, p.stats.frames - 2];
+                const ok = indices.every(k => {
+                    const frame = window.renderStackTrace[k];
+                    return frame && !!frame[feature] === enabled;
+                });
+                return ok ? {stats: p.stats, trace: window.renderStackTrace[indices[0]]} : false;
+            }, {polling: 250, timeout: Number(process.env.TORCH_VISION_TIMEOUT_MS || 65_000)},
+            after, feature, enabled);
             const result = await handle.jsonValue();
             await handle.dispose();
             assert.equal(result.stats.glErrors, 0, errors.slice(0, 8).join('\n'));
@@ -166,6 +201,55 @@ const must = async (test, detail) => {
         await command('stackRenderMode(1);');
         assert(transcript.includes('STACK_MODE_1\x00'), transcript.slice(-1000));
         await requireFrames('Back to Modern', before, true, 800, 540);
+
+        before = await currentFrame();
+        await command('$pref::Torch::SkyRendering = "original";');
+        await requireFeatureState('Original sky mode', before, 'sky', false);
+        before = await currentFrame();
+        await command('$pref::Torch::SkyRendering = "exposure";');
+        await requireFeatureState('Exposure sky mode', before, 'litSky', false);
+        before = await currentFrame();
+        await command('$pref::Torch::SkyRendering = "lit";');
+        await requireFeatureState('Lit clouds sky mode', before, 'litSky', true);
+
+        before = await currentFrame();
+        await command('$pref::Torch::ModernWater = 0;');
+        await requireFeatureState('Modern water disabled', before, 'water', false);
+        before = await currentFrame();
+        await command('$pref::Torch::ModernWater = 1;');
+        await requireFeatureState('Modern water restored', before, 'water', true);
+
+        before = await currentFrame();
+        await command('$pref::Torch::ModernRain = 0;');
+        await requireFeatureState('Modern rain disabled', before, 'wet', false);
+        before = await currentFrame();
+        await command('$pref::Torch::ModernRain = 1;');
+        await requireFeatureState('Modern rain restored', before, 'wet', true);
+
+        before = await currentFrame();
+        await command('$pref::Torch::SunStrength = 0; $pref::Torch::SkyStrength = 0; ' +
+            '$pref::Torch::HorizonAtmosphere = 0; $pref::Torch::CloudShadowStrength = 0; ' +
+            '$pref::Torch::SunHazeStrength = 0; $pref::Torch::FogShadowStrength = 0; ' +
+            '$pref::Torch::FogVariation = 0; $pref::Torch::ExteriorLightmapFill = 0; ' +
+            '$pref::Torch::ExteriorFixtureGlow = 0; $pref::Torch::RockEdgeBlending = 0; ' +
+            '$pref::Torch::RockEdgeAngle = 1; $pref::Torch::RockEdgeWidthCm = 1;');
+        await requireFrames('MapGenius lighting controls at minimum', before, true, 800, 540);
+        before = await currentFrame();
+        await command('$pref::Torch::SunStrength = 2; $pref::Torch::SkyStrength = 2; ' +
+            '$pref::Torch::HorizonAtmosphere = 1; $pref::Torch::CloudShadowStrength = 1; ' +
+            '$pref::Torch::SunHazeStrength = 1; $pref::Torch::FogShadowStrength = 1; ' +
+            '$pref::Torch::FogVariation = 1; $pref::Torch::ExteriorLightmapFill = 2; ' +
+            '$pref::Torch::ExteriorFixtureGlow = 2; $pref::Torch::RockEdgeBlending = 1; ' +
+            '$pref::Torch::RockEdgeAngle = 179; $pref::Torch::RockEdgeWidthCm = 50;');
+        await requireFrames('MapGenius lighting controls at maximum', before, true, 800, 540);
+        before = await currentFrame();
+        await command('$pref::Torch::SunStrength = 1.5; $pref::Torch::SkyStrength = 1.5; ' +
+            '$pref::Torch::HorizonAtmosphere = 0.5; $pref::Torch::CloudShadowStrength = 0.5; ' +
+            '$pref::Torch::SunHazeStrength = 0.5; $pref::Torch::FogShadowStrength = 0.5; ' +
+            '$pref::Torch::FogVariation = 0.5; $pref::Torch::ExteriorLightmapFill = 1; ' +
+            '$pref::Torch::ExteriorFixtureGlow = 0.5; $pref::Torch::RockEdgeBlending = 1; ' +
+            '$pref::Torch::RockEdgeAngle = 150; $pref::Torch::RockEdgeWidthCm = 50;');
+        await requireFrames('MapGenius lighting defaults restored', before, true, 800, 540);
 
         const win = execFileSync('xdotool', ['search', '--onlyvisible', '--pid', gamePid], {encoding: 'utf8'}).trim().split('\n')[0];
         before = await currentFrame();

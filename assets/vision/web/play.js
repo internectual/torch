@@ -364,8 +364,78 @@ function replay(u8) {
         stats.ops++;
         if (DEBUG) {
             const e = gl.getError();
-            if (e !== gl.NO_ERROR && debugBudget-- > 0)
-                console.log('GLERR 0x' + e.toString(16) + ' after ' + info.name + '(' + args.map((a) => (a && a.length !== undefined && typeof a !== 'string' ? '[' + a.length + ']' : a)).join(', ') + ') vao=' + !!obj(vao, args[0]) + ' buf=' + !!obj(buf, args[1]) + ' arrayBound=' + (gl.getParameter(gl.ARRAY_BUFFER_BINDING) === obj(buf, args[1])) + ' cw=' + (gl.getParameter(gl.COPY_WRITE_BUFFER_BINDING) === obj(buf, args[1])) + ' cr=' + (gl.getParameter(gl.COPY_READ_BUFFER_BINDING) === obj(buf, args[1])) + ' attrib=' + (() => { const b = obj(buf, args[1]); gl.bindVertexArray(obj(vao, args[0])); const r = []; for (let i = 0; i < 8; i++) if (gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === b) r.push(i); gl.bindVertexArray(cur.vao); return r.join('/') || 'none'; })() + ' ubo=' + (gl.getParameter(gl.UNIFORM_BUFFER_BINDING) === obj(buf, args[1])) + ' program=' + (cur.program ? [...prg.entries()].find(([, v]) => v === cur.program)?.[0] : null));
+            if (e !== gl.NO_ERROR && debugBudget-- > 0) {
+                const element = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING);
+                const elementBytes = element ? gl.getBufferParameter(gl.ELEMENT_ARRAY_BUFFER, gl.BUFFER_SIZE) : 0;
+                let maximumIndex = 0;
+                if (info.name === 'DrawElements' && element && args[2] === gl.UNSIGNED_INT) {
+                    const indices = new Uint32Array(args[1]);
+                    gl.getBufferSubData(gl.ELEMENT_ARRAY_BUFFER, args[3], indices);
+                    for (const index of indices) maximumIndex = Math.max(maximumIndex, index);
+                }
+                const enabledAttribs = [];
+                for (let i = 0; i < 12; i++) {
+                    if (!gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_ENABLED)) continue;
+                    const buffer = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING);
+                    const size = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_SIZE);
+                    const stride = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_STRIDE);
+                    const offset = gl.getVertexAttribOffset(i, gl.VERTEX_ATTRIB_ARRAY_POINTER);
+                    const type = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_TYPE);
+                    const divisor = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_DIVISOR);
+                    const integer = gl.getVertexAttrib(i, gl.VERTEX_ATTRIB_ARRAY_INTEGER);
+                    const bytes = type === gl.FLOAT || type === gl.INT || type === gl.UNSIGNED_INT ? 4 :
+                        type === gl.SHORT || type === gl.UNSIGNED_SHORT || type === gl.HALF_FLOAT ? 2 : 1;
+                    const oldArray = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+                    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+                    const bufferBytes = buffer ? gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) : 0;
+                    gl.bindBuffer(gl.ARRAY_BUFFER, oldArray);
+                    const end = offset + maximumIndex * (stride || size * bytes) + size * bytes;
+                    enabledAttribs.push(i + ':' + [...buf.entries()].find(([, v]) => v === buffer)?.[0] +
+                        '/' + end + '/' + bufferBytes + '/' + type.toString(16) + '/' + size + '/' + stride + '/' + divisor + '/' + integer);
+                }
+                const indexEnd = info.name === 'DrawElements'
+                    ? args[3] + args[1] * (args[2] === gl.UNSIGNED_INT ? 4 : args[2] === gl.UNSIGNED_SHORT ? 2 : 1)
+                    : null;
+                const currentProgram = gl.getParameter(gl.CURRENT_PROGRAM);
+                const activeAttributes = [];
+                const activeSamplers = [];
+                const samplerTypes = new Set([
+                    gl.SAMPLER_2D, gl.SAMPLER_3D, gl.SAMPLER_CUBE, gl.SAMPLER_2D_SHADOW,
+                    gl.SAMPLER_2D_ARRAY, gl.SAMPLER_2D_ARRAY_SHADOW,
+                    gl.INT_SAMPLER_2D, gl.INT_SAMPLER_3D, gl.INT_SAMPLER_CUBE, gl.INT_SAMPLER_2D_ARRAY,
+                    gl.UNSIGNED_INT_SAMPLER_2D, gl.UNSIGNED_INT_SAMPLER_3D,
+                    gl.UNSIGNED_INT_SAMPLER_CUBE, gl.UNSIGNED_INT_SAMPLER_2D_ARRAY,
+                ]);
+                if (currentProgram) {
+                    const count = gl.getProgramParameter(currentProgram, gl.ACTIVE_ATTRIBUTES);
+                    for (let i = 0; i < count; i++) {
+                        const a = gl.getActiveAttrib(currentProgram, i);
+                        const location = gl.getAttribLocation(currentProgram, a.name);
+                        activeAttributes.push(a.name + ':' + location + '/' + a.type.toString(16) + '/' + a.size);
+                    }
+                    const uniforms = gl.getProgramParameter(currentProgram, gl.ACTIVE_UNIFORMS);
+                    for (let i = 0; i < uniforms; i++) {
+                        const u = gl.getActiveUniform(currentProgram, i);
+                        if (samplerTypes.has(u.type)) {
+                            const location = gl.getUniformLocation(currentProgram, u.name);
+                            activeSamplers.push(u.name + ':' + u.type.toString(16) + '=' + gl.getUniform(currentProgram, location));
+                        }
+                    }
+                }
+                console.log('GLERR 0x' + e.toString(16) + ' after ' + info.name + '(' +
+                    args.map((a) => (a && a.length !== undefined && typeof a !== 'string' ? '[' + a.length + ']' : a)).join(', ') +
+                    ') vao=' + (cur.vao ? [...vao.entries()].find(([, v]) => v === cur.vao)?.[0] : 0) +
+                    ' ebo=' + (element ? [...buf.entries()].find(([, v]) => v === element)?.[0] : 0) +
+                    ' eboBytes=' + elementBytes + ' indexEnd=' + indexEnd + ' maxIndex=' + maximumIndex +
+                    ' attribs=' + enabledAttribs.join('/') +
+                    ' active=' + activeAttributes.join('/') +
+                    ' samplers=' + activeSamplers.join('/') +
+                    ' tf=' + (gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE) ? 'active' : 'idle') +
+                    ' discard=' + gl.getParameter(gl.RASTERIZER_DISCARD) +
+                    ' program=' + (cur.program ? [...prg.entries()].find(([, v]) => v === cur.program)?.[0] : null) +
+                    ' current=' + !!currentProgram + ' linked=' + (currentProgram ? gl.getProgramParameter(currentProgram, gl.LINK_STATUS) : false) +
+                    ' blocks=' + (currentProgram ? gl.getProgramParameter(currentProgram, gl.ACTIVE_UNIFORM_BLOCKS) : 0));
+            }
         }
     }
     const err = gl.getError();

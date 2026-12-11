@@ -50,6 +50,8 @@ int main() {
     std::filesystem::create_directories(root / "@vl2/Directory.vl2/Textures/GUI");
     std::ofstream(root / "@vl2/Directory.vl2/Textures/GUI/Bundle.PNG") << "directory";
     std::ofstream(root / "@vl2/Directory.vl2/Textures/GUI/Converted.GLB") << "converted";
+    std::filesystem::create_directories(root / "@vl2/Directory.vl2/Shapes/@Borg19.DTS");
+    std::ofstream(root / "@vl2/Directory.vl2/Shapes/@Borg19.DTS/Borg19.GLB") << "modern-shape";
     std::filesystem::create_directories(root / "@vl2/Nested/Maps.vl2/Missions");
     std::ofstream(root / "@vl2/Nested/Maps.vl2/Missions/Nested.MIS") << "nested";
     writeStoredVl2(root / "Base.VL2");
@@ -65,6 +67,9 @@ int main() {
     assert(fs.readFile("TEXTURES/GUI/BUTTON.PNG", data));
     assert(std::string(data.begin(), data.end()) == "loose");
     assert(fs.fileExists("textures/gui/BUTTON.png"));
+    assert(!fs.readFile("textures/gui/converted.glb", data));
+    assert(fs.readFile("shapes/@borg19.dts/borg19.glb", data));
+    assert(std::string(data.begin(), data.end()) == "modern-shape");
     assert(fs.readFile("shapes/native.dts", data));
     assert(std::string(data.begin(), data.end()) == "shape");
     std::string mission;
@@ -79,7 +84,6 @@ int main() {
     assert(resolved == "TEXTURES/GUI/VIRTUAL.bm8");
     assert(fs.fileExists("textures/gui/virtual"));
     assert(fs.fileExists("TEXTURES/GUI/BUNDLE.PNG"));
-    assert(!fs.readFile("textures/gui/converted.glb", data));
     assert(fs.readTextFile("missions/nested.mis", mission));
     assert(mission == "nested");
 
@@ -99,6 +103,36 @@ int main() {
     assert(fs.fileExists("EMPTY.CS"));
     assert(fs.readFile("empty.cs", data));
     assert(data.empty());
+
+    // Preferred generated texture companions follow MapGenius ordering, while
+    // the preferences can independently fall back to WebP or the source.
+    fs.setOriginalOnly(false);
+    std::ofstream(root / "textures/gui/format.png") << "source";
+    std::ofstream(root / "textures/gui/format.png.webp") << "webp";
+    std::ofstream(root / "textures/gui/format.png.ktx2") << "ktx2";
+    std::filesystem::create_directories(root / "textures/terrain");
+    std::ofstream(root / "textures/terrain/LushWorld.RockLight.bm8") << "stock-bm8";
+    std::ofstream(root / "textures/terrain/LushWorld.RockLight.png.ktx2") << "dotted-name-ktx2";
+    std::ofstream(root / "textures/gui/webp-only.webp") << "webp-source";
+    std::ofstream(root / "textures/gui/webp-only.webp.ktx2") << "webp-ktx2";
+    assert(fs.readTextureFile("textures/gui/format.png", data, &resolved, true, true));
+    assert(std::string(data.begin(), data.end()) == "ktx2");
+    assert(resolved == "textures/gui/format.png.ktx2");
+    fs.setOriginalOnly(true);
+    assert(fs.readTextureFile("textures/terrain/LushWorld.RockLight", data, &resolved, true, true));
+    assert(std::string(data.begin(), data.end()) == "dotted-name-ktx2");
+    assert(resolved == "textures/terrain/LushWorld.RockLight.png.ktx2");
+    fs.setOriginalOnly(false);
+    assert(resolved == "textures/terrain/LushWorld.RockLight.png.ktx2");
+    assert(fs.readTextureFile("textures/gui/format.png", data, &resolved, true, false));
+    assert(std::string(data.begin(), data.end()) == "webp");
+    assert(resolved == "textures/gui/format.png.webp");
+    assert(fs.readTextureFile("textures/gui/format.png", data, &resolved, false, false));
+    assert(std::string(data.begin(), data.end()) == "source");
+    assert(resolved == "textures/gui/format.png");
+    assert(fs.readTextureFile("textures/gui/webp-only", data, &resolved, true, true));
+    assert(std::string(data.begin(), data.end()) == "webp-ktx2");
+    assert(resolved == "textures/gui/webp-only.webp.ktx2");
     fs.shutdown();
 
     // A direct base root must work without its installation parent, and the

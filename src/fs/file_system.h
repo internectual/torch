@@ -41,7 +41,9 @@ public:
     // Torque texture references may omit the image suffix. The returned path
     // is the actual logical asset selected by the stock probe order.
     bool readTextureFile(const char* path, std::vector<uint8_t>& data,
-                         std::string* resolvedPath = nullptr);
+                         std::string* resolvedPath = nullptr,
+                         bool useWebP = true,
+                         bool useKTX2 = false);
     bool readTextFile(const char* path, std::string& text);
     bool fileExists(const char* path) const;
     bool removeFile(const char* path);

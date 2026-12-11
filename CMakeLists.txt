@@ -31,6 +31,9 @@ pkg_check_modules(OpenAL REQUIRED IMPORTED_TARGET openal)
 pkg_check_modules(MPG123 REQUIRED IMPORTED_TARGET libmpg123)
 pkg_check_modules(GLU REQUIRED IMPORTED_TARGET glu)
 pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
+pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp)
+find_path(KTX_INCLUDE_DIR NAMES ktx.h)
+find_library(KTX_LIBRARY NAMES ktx libktx)
 pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswscale)
 
 find_package(OpenGL REQUIRED)
@@ -60,12 +63,22 @@ function(torch_link_engine_dependencies target)
         target_compile_definitions(${target} PRIVATE TORCH_HAVE_FFMPEG=1)
         target_link_libraries(${target} PRIVATE PkgConfig::FFMPEG)
     endif()
+    if(WEBP_FOUND)
+        target_compile_definitions(${target} PRIVATE TORCH_HAVE_WEBP=1)
+        target_link_libraries(${target} PRIVATE PkgConfig::WEBP)
+    endif()
+    if(KTX_INCLUDE_DIR AND KTX_LIBRARY)
+        target_compile_definitions(${target} PRIVATE TORCH_HAVE_KTX2=1)
+        target_include_directories(${target} PRIVATE ${KTX_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${KTX_LIBRARY})
+    endif()
 endfunction()
 
 function(torch_configure_engine_test target)
     target_include_directories(${target} PRIVATE src ${GSM_INCLUDE_DIR})
     torch_link_engine_dependencies(${target})
     target_compile_definitions(${target} PRIVATE GLEW_STATIC)
+    target_compile_options(${target} PRIVATE -include ${CMAKE_SOURCE_DIR}/src/render/gl_wrap.h)
     target_compile_options(${target} PRIVATE -UNDEBUG)
 endfunction()
 
@@ -229,6 +242,7 @@ set(TORCH_ENGINE_SOURCES
     src/render/font.cpp
     src/render/sky.cpp
     src/render/dts_loader.cpp
+    src/render/glb_loader.cpp
     src/render/dif_loader.cpp
     src/render/dif_lighting.cpp
     src/render/gui_renderer.cpp

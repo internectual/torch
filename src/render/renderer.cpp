@@ -1,3 +1,4 @@
+#include "render/gl_wrap.h"
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/world_post.h"
@@ -5,7 +6,14 @@
 #include "core/platform.h"
 #include "core/console.h"
 #include "fs/file_system.h"
+#include "script/torquescript.h"
 #include "stb_image.h"
+#ifdef TORCH_HAVE_WEBP
+#include <webp/decode.h>
+#endif
+#ifdef TORCH_HAVE_KTX2
+#include <ktx.h>
+#endif
 #include <GL/glew.h>
 #include <SDL3/SDL.h>
 #include "../stb_image_write.h"
@@ -22,6 +30,151 @@ extern "C" unsigned char* stbi_write_png_to_mem(const unsigned char* pixels, int
 #include <cstdlib>
 #include <climits>
 #include <cstring>
+#include <iterator>
+#include <string_view>
+
+bool Renderer::useWebPTextureAssets() {
+    auto* script = Engine::instance().scr;
+    auto* ts = script ? script->ts() : nullptr;
+    if (!ts) return true;
+    const auto value = ts->getGlobal("$pref::Torch::LoadWebPTextures");
+    const std::string stored = value.toString();
+    return stored.empty() || value.toBool();
+}
+
+bool Renderer::useKTX2TextureAssets() {
+#ifdef TORCH_HAVE_KTX2
+    auto* script = Engine::instance().scr;
+    auto* ts = script ? script->ts() : nullptr;
+    if (!ts) return true;
+    const auto value = ts->getGlobal("$pref::Torch::LoadKTX2Textures");
+    const std::string stored = value.toString();
+    return stored.empty() || value.toBool();
+#else
+    return false;
+#endif
+}
+
+bool Renderer::useModernMaterialMaps() {
+    auto* script = Engine::instance().scr;
+    auto* ts = script ? script->ts() : nullptr;
+    if (!ts) return false;
+    const auto value = ts->getGlobal("$pref::Torch::ModernLighting");
+    return !value.toString().empty() && value.toBool();
+}
+
+bool Renderer::useModernTreeAssets() {
+    if (!useModernMaterialMaps()) return false;
+    auto* script = Engine::instance().scr;
+    auto* ts = script ? script->ts() : nullptr;
+    if (!ts) return true;
+    const auto value = ts->getGlobal("$pref::Torch::ModernTrees");
+    return value.toString().empty() || value.toBool();
+}
+
+static bool isKTX2Path(std::string_view path);
+
+bool Renderer::loadTextureAsset(FileSystem& fs, const char* path, Texture& texture,
+                                std::string* resolvedPath,
+                                std::vector<uint8_t>* selectedBytes) {
+    const bool useWebP = useWebPTextureAssets();
+    const bool useKTX2 = useKTX2TextureAssets();
+    auto decode = [&](const std::vector<uint8_t>& data, const std::string& resolved) {
+        std::string lower = resolved;
+        for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+        if (lower.ends_with(".bm8")) texture.loadBM8(data.data(), data.size());
+        else texture.load(data.data(), data.size());
+        if (texture.loaded) {
+            texture.resolvedAssetPath = resolved;
+            if (resolvedPath) *resolvedPath = resolved;
+            if (selectedBytes) *selectedBytes = data;
+        }
+        return texture.loaded;
+    };
+
+    std::vector<uint8_t> data;
+    std::string selected;
+    if (!fs.readTextureFile(path, data, &selected, useWebP, useKTX2) || data.empty()) return false;
+    if (decode(data, selected)) return true;
+    if (isKTX2Path(selected))
+        Console::instance().printf(LogLevel::Warn, "KTX2 decode failed for '%s' (%zu bytes)", selected.c_str(), data.size());
+    if (!useKTX2 || !isKTX2Path(selected)) return false;
+
+    data.clear();
+    selected.clear();
+    return fs.readTextureFile(path, data, &selected, useWebP, false) && !data.empty() &&
+           !isKTX2Path(selected) && decode(data, selected);
+}
+
+bool Renderer::loadTextureCompanionAsset(FileSystem& fs, const std::string& sourcePath,
+                                         const char* mapKind, Texture& texture) {
+    if (!mapKind || !*mapKind) return false;
+    for (const unsigned char* p = (const unsigned char*)mapKind; *p; ++p)
+        if (!std::isalnum(*p) && *p != '-' && *p != '_') return false;
+
+    std::string source = sourcePath;
+    std::string lower = source;
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    if (lower.ends_with(".ktx2")) source.resize(source.size() - 5);
+    else if (lower.size() > 5 && lower.ends_with(".webp")) {
+        const std::string stem = lower.substr(0, lower.size() - 5);
+        static constexpr const char* rasterExts[] = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga"};
+        if (std::any_of(std::begin(rasterExts), std::end(rasterExts), [&](const char* ext) {
+                const size_t n = std::strlen(ext);
+                return stem.size() >= n && stem.compare(stem.size() - n, n, ext) == 0;
+            })) source.resize(source.size() - 5);
+    }
+
+    const size_t slash = source.find_last_of("/\\");
+    const std::string directory = slash == std::string::npos ? std::string() : source.substr(0, slash + 1);
+    const std::string leaf = slash == std::string::npos ? source : source.substr(slash + 1);
+    const size_t dot = leaf.find_last_of('.');
+    const std::string stem = dot == std::string::npos ? leaf : leaf.substr(0, dot);
+    if (leaf.empty() || stem.empty()) return false;
+    const std::string companionBase = directory + "@" + leaf + "/" + stem + "." + mapKind;
+
+    static constexpr const char* extensions[] = {".ktx2", ".webp", ".png", ".jpg", ".jpeg"};
+    for (const char* extension : extensions) {
+        if ((std::strcmp(extension, ".ktx2") == 0 && !useKTX2TextureAssets()) ||
+            (std::strcmp(extension, ".webp") == 0 && !useWebPTextureAssets())) continue;
+        const std::string candidate = companionBase + extension;
+        if (loadTextureAsset(fs, candidate.c_str(), texture)) return true;
+    }
+    return false;
+}
+
+bool Renderer::readTextureRenderProfile(FileSystem& fs, const std::string& sourcePath,
+                                        std::string& jsonText) {
+    std::string source = sourcePath;
+    std::string lower = source;
+    for (char& c : lower) c = (char)std::tolower((unsigned char)c);
+    if (lower.ends_with(".ktx2")) source.resize(source.size() - 5);
+    else if (lower.size() > 5 && lower.ends_with(".webp")) {
+        const std::string stem = lower.substr(0, lower.size() - 5);
+        static constexpr const char* rasterExts[] = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga"};
+        if (std::any_of(std::begin(rasterExts), std::end(rasterExts), [&](const char* ext) {
+                const size_t n = std::strlen(ext);
+                return stem.size() >= n && stem.compare(stem.size() - n, n, ext) == 0;
+            })) source.resize(source.size() - 5);
+    }
+    const size_t slash = source.find_last_of("/\\");
+    const std::string directory = slash == std::string::npos ? std::string() : source.substr(0, slash + 1);
+    const std::string leaf = slash == std::string::npos ? source : source.substr(slash + 1);
+    const size_t dot = leaf.find_last_of('.');
+    const std::string stem = dot == std::string::npos ? leaf : leaf.substr(0, dot);
+    if (leaf.empty() || stem.empty()) return false;
+    const std::string path = directory + "@" + leaf + "/" + stem + ".render.json";
+    return fs.readTextFile(path.c_str(), jsonText) && jsonText.size() <= 64 * 1024;
+}
+
+static bool isKTX2Path(std::string_view path) {
+    static constexpr std::string_view suffix = ".ktx2";
+    if (path.size() < suffix.size()) return false;
+    const auto tail = path.substr(path.size() - suffix.size());
+    return std::equal(tail.begin(), tail.end(), suffix.begin(), [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == b;
+    });
+}
 
 struct Renderer::Impl {
     SDL_Window* window{};
@@ -855,7 +1008,8 @@ Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {
 
     std::vector<uint8_t> data;
     std::string resolvedPath;
-    if (!Engine::instance().fs().readTextureFile(path, data, &resolvedPath)) {
+    if (!Engine::instance().fs().readTextureFile(path, data, &resolvedPath,
+                                                  Renderer::useWebPTextureAssets(), Renderer::useKTX2TextureAssets())) {
         impl->missingTextures.insert(path);
         Console::instance().printf(LogLevel::Warn,
             "Texture asset missing: '%s' (requested by renderer)", path);
@@ -870,6 +1024,7 @@ Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {
 
     auto* tex = new Texture;
     tex->sourcePath = path;
+    tex->resolvedAssetPath = resolvedPath;
     {
         // GUI/HUD art is read back for bitmap-array cells and must stay exact.
         std::string lower = path;
@@ -882,6 +1037,16 @@ Texture* Renderer::loadTexture(const char* path, bool clampToEdge) {
     for (char& c : extension) c = (char)std::tolower((unsigned char)c);
     if (extension.ends_with(".bm8")) tex->loadBM8(data.data(), data.size());
     else tex->load(data.data(), data.size());
+    if (!tex->loaded && isKTX2Path(resolvedPath)) {
+        std::vector<uint8_t> fallback;
+        std::string fallbackPath;
+        if (Engine::instance().fs().readTextureFile(path, fallback, &fallbackPath,
+                Renderer::useWebPTextureAssets(), false) && !fallback.empty() && !isKTX2Path(fallbackPath)) {
+            if (fallbackPath.ends_with(".bm8")) tex->loadBM8(fallback.data(), fallback.size());
+            else tex->load(fallback.data(), fallback.size());
+            if (tex->loaded) resolvedPath = std::move(fallbackPath);
+        }
+    }
     if (!tex->loaded) {
         impl->missingTextures.insert(path);
         Console::instance().printf(LogLevel::Error,
@@ -915,7 +1080,8 @@ void Renderer::reloadTextureCache() {
         if (!tex || !tex->loaded || !tex->id) continue;
         if (tex->allowCompression && !tex->sourcePath.empty()) {
             std::vector<uint8_t> data;
-            if (Engine::instance().fs().readTextureFile(tex->sourcePath.c_str(), data, nullptr) && !data.empty()) {
+            if (Engine::instance().fs().readTextureFile(tex->sourcePath.c_str(), data, nullptr,
+                    Renderer::useWebPTextureAssets(), Renderer::useKTX2TextureAssets()) && !data.empty()) {
                 const bool clamp = tex->clampToEdge;
                 tex->keepGlId = true;
                 const bool wasAlpha = tex->hasAlpha;
@@ -923,6 +1089,16 @@ void Renderer::reloadTextureCache() {
                 for (char& c : lower) c = (char)std::tolower((unsigned char)c);
                 if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".bm8") == 0) tex->loadBM8(data.data(), data.size());
                 else tex->load(data.data(), data.size());
+                if (!tex->loaded && Renderer::useKTX2TextureAssets()) {
+                    std::vector<uint8_t> fallback;
+                    std::string fallbackPath;
+                    if (Engine::instance().fs().readTextureFile(tex->sourcePath.c_str(), fallback,
+                            &fallbackPath, Renderer::useWebPTextureAssets(), false) && !fallback.empty() &&
+                        !isKTX2Path(fallbackPath)) {
+                        if (fallbackPath.ends_with(".bm8")) tex->loadBM8(fallback.data(), fallback.size());
+                        else tex->load(fallback.data(), fallback.size());
+                    }
+                }
                 tex->keepGlId = false;
                 tex->clampToEdge = clamp;
                 (void)wasAlpha;
@@ -954,6 +1130,13 @@ bool Renderer::loadTextureFrames(const char* path, std::vector<uint32_t>& frames
     const bool found = resolveTextureFrames(path, frames, durations);
     impl->textureFrameCache[path] = {frames, durations, found};
     return found;
+}
+
+std::string Renderer::resolvedTextureAssetPath(uint32_t textureId) const {
+    if (!impl || !textureId) return {};
+    for (const auto& [_, texture] : impl->textures)
+        if (texture && texture->id == textureId) return texture->resolvedAssetPath;
+    return {};
 }
 
 bool Renderer::resolveTextureFrames(const char* path, std::vector<uint32_t>& frames,
@@ -1119,6 +1302,15 @@ void MeshData::upload() {
     glEnableVertexAttribArray(3);
     glVertexAttribPointer(4, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, uv2));
     glEnableVertexAttribArray(4);
+    glVertexAttribPointer(8, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, leafDetail));
+    glEnableVertexAttribArray(8);
+    glVertexAttribPointer(9, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), (void*)offsetof(Vertex, bladeWind));
+    glEnableVertexAttribArray(9);
+    for (GLuint i = 0; i < 3; ++i) {
+        glVertexAttribPointer(5 + i, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
+                              (void*)(offsetof(Vertex, difRockChart0) + i * sizeof(Point3F)));
+        glEnableVertexAttribArray(5 + i);
+    }
 
     uploaded = true;
 }
@@ -1187,13 +1379,141 @@ void MeshData::setFrame(int32_t frame) {
 }
 
 // Texture
-void Texture::load(const uint8_t* data, size_t size) {
+#ifdef TORCH_HAVE_KTX2
+static bool loadBasisTextureKTX2(Texture& output, const uint8_t* data, size_t size,
+                                bool retainDecodedPixels) {
+    static constexpr uint8_t signature[12] = {
+        0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A};
+    if (!data || size < sizeof(signature) || std::memcmp(data, signature, sizeof(signature)) != 0)
+        return false;
+    ktxTexture2* source = nullptr;
+    if (ktxTexture2_CreateFromMemory(data, size, KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &source) != KTX_SUCCESS ||
+        !source) return false;
+    auto cleanup = [&] { ktxTexture2_Destroy(source); };
+    if (source->numDimensions != 2 || source->baseDepth != 1 || source->numLayers != 1 ||
+        source->numFaces != 1 || source->isArray || source->isCubemap || source->baseWidth == 0 ||
+        source->baseHeight == 0 || source->baseWidth > 8192 || source->baseHeight > 8192) {
+        cleanup();
+        return false;
+    }
+    const bool hasAlpha = ktxTexture2_GetNumComponents(source) == 4;
+    if (!ktxTexture2_NeedsTranscoding(source)) {
+        cleanup();
+        return false;
+    }
+    const bool useBC3 = !retainDecodedPixels && output.allowCompression &&
+        Console::instance().getFloatVariable("$pref::OpenGL::allowCompression", 0.0f) != 0.0f &&
+        GLEW_ARB_texture_compression && GLEW_EXT_texture_compression_s3tc;
+    const auto target = useBC3 ? KTX_TTF_BC3_RGBA : KTX_TTF_RGBA32;
+    if (ktxTexture2_TranscodeBasis(source, target, 0) != KTX_SUCCESS) {
+        cleanup();
+        return false;
+    }
+
+    if (useBC3) {
+        const bool reuseTexture = output.id != 0;
+        GLuint texture = output.id;
+        if (!texture) glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        const auto* imageData = ktxTexture_GetData(ktxTexture(source));
+        const auto dataSize = ktxTexture_GetDataSize(ktxTexture(source));
+        uint32_t width = source->baseWidth, height = source->baseHeight;
+        bool uploadOk = imageData && source->numLevels > 0 && source->numLevels <= 16;
+        for (uint32_t level = 0; uploadOk && level < source->numLevels; ++level) {
+            ktx_size_t offset = 0;
+            if (ktxTexture2_GetImageOffset(source, level, 0, 0, &offset) != KTX_SUCCESS) {
+                uploadOk = false;
+                break;
+            }
+            const ktx_size_t imageSize = ktxTexture_GetImageSize(ktxTexture(source), level);
+            if (offset > dataSize || imageSize > dataSize - offset || imageSize > (ktx_size_t)INT_MAX) {
+                uploadOk = false;
+                break;
+            }
+            glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)level, GL_COMPRESSED_RGBA_S3TC_DXT5_EXT,
+                (GLsizei)width, (GLsizei)height, 0, (GLsizei)imageSize, imageData + offset);
+            if (glGetError() != GL_NO_ERROR) uploadOk = false;
+            width = std::max(1u, width / 2);
+            height = std::max(1u, height / 2);
+        }
+        if (!uploadOk) {
+            if (texture && !reuseTexture) glDeleteTextures(1, &texture);
+            cleanup();
+            return false;
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        source->numLevels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (GLint)source->numLevels - 1);
+        const GLint wrap = output.clampToEdge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+        if (GLEW_EXT_texture_filter_anisotropic)
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, Renderer::textureAnisotropy());
+        output.id = texture;
+        output.width = (int32_t)source->baseWidth;
+        output.height = (int32_t)source->baseHeight;
+        output.format = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        output.loaded = true;
+        output.hasAlpha = hasAlpha;
+        cleanup();
+        return true;
+    }
+
+    ktx_size_t offset = 0;
+    const auto* imageData = ktxTexture_GetData(ktxTexture(source));
+    const ktx_size_t imageSize = ktxTexture_GetImageSize(ktxTexture(source), 0);
+    const size_t requiredSize = (size_t)source->baseWidth * source->baseHeight * 4;
+    if (!imageData || ktxTexture2_GetImageOffset(source, 0, 0, 0, &offset) != KTX_SUCCESS ||
+        offset > ktxTexture_GetDataSize(ktxTexture(source)) ||
+        requiredSize > ktxTexture_GetDataSize(ktxTexture(source)) - offset || imageSize < requiredSize) {
+        cleanup();
+        return false;
+    }
+    output.loadRaw(imageData + offset, (int32_t)source->baseWidth, (int32_t)source->baseHeight, 4);
+    if (output.loaded) {
+        if (retainDecodedPixels)
+            output.decodedRgba.assign(imageData + offset, imageData + offset + requiredSize);
+        uint64_t zero = 0, nearZero = 0;
+        const size_t pixels = (size_t)source->baseWidth * source->baseHeight;
+        for (size_t i = 0; i < pixels; ++i) {
+            const uint8_t alpha = imageData[offset + i * 4 + 3];
+            if (!alpha) ++zero;
+            else if (alpha <= 10) ++nearZero;
+        }
+        output.alphaZeroRatio = pixels ? (float)((double)zero / pixels) : 0.0f;
+        output.nearZeroAlphaRatio = pixels ? (float)((double)nearZero / pixels) : 0.0f;
+        output.hasAlpha = output.alphaZeroRatio > 0.6f;
+    }
+    cleanup();
+    return output.loaded;
+}
+#endif
+
+void Texture::load(const uint8_t* data, size_t size, bool retainDecodedPixels) {
     destroy();
+#ifdef TORCH_HAVE_KTX2
+    if (loadBasisTextureKTX2(*this, data, size, retainDecodedPixels)) return;
+#endif
     int w, h, channels;
-    unsigned char* pixels = stbi_load_from_memory(data, (int)size, &w, &h, &channels, 4);
+    unsigned char* pixels = nullptr;
+#ifdef TORCH_HAVE_WEBP
+    // stb_image does not decode WebP. The optional libwebp dependency keeps
+    // builds portable while allowing generated .webp companions when present.
+    if (data && size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
+        if (WebPGetInfo(data, size, &w, &h)) pixels = WebPDecodeRGBA(data, size, &w, &h);
+    } else
+#endif
+    pixels = stbi_load_from_memory(data, (int)size, &w, &h, &channels, 4);
     if (!pixels) {
         // Try BM8 format (Tribes 2 proprietary)
-        if (loadBM8(data, size)) return;
+        std::vector<uint8_t> bm8Pixels;
+        int32_t bm8Width = 0, bm8Height = 0;
+        if (decodeBM8(data, size, bm8Pixels, bm8Width, bm8Height)) {
+            loadRaw(bm8Pixels.data(), bm8Width, bm8Height, 4);
+            if (loaded && retainDecodedPixels) decodedRgba = std::move(bm8Pixels);
+            return;
+        }
         Console::instance().printf(LogLevel::Error,
             "Texture decode failed; original asset required");
         return;
@@ -1214,6 +1534,8 @@ void Texture::load(const uint8_t* data, size_t size) {
     }
     loadRaw(pixels, w, h, 4);
     if (loaded) {
+        if (retainDecodedPixels)
+            decodedRgba.assign(pixels, pixels + (size_t)w * h * 4);
         int64_t total = 0, zeroAlpha = 0, nearZeroAlpha = 0;
         for (size_t i = 0; i < (size_t)(w * h * 4); i += 4) {
             total++;
@@ -1225,6 +1547,11 @@ void Texture::load(const uint8_t* data, size_t size) {
         nearZeroAlphaRatio = total > 0 ? (float)((double)nearZeroAlpha / (double)total) : 0.0f;
         hasAlpha = alphaZeroRatio > 0.6f;
     }
+#ifdef TORCH_HAVE_WEBP
+    if (data && size >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4))
+        WebPFree(pixels);
+    else
+#endif
     stbi_image_free(pixels);
 }
 
@@ -1351,6 +1678,88 @@ void Texture::loadRaw(const uint8_t* pixels, int32_t w, int32_t h, int32_t chann
     loaded = true;
 }
 
+bool Texture::buildCloudShapeMap(Texture& output) const {
+    constexpr int size = 64;
+    if (width <= 0 || height <= 0 || decodedRgba.size() != (size_t)width * height * 4) return false;
+    const size_t count = size_t(size) * size;
+    std::vector<float> alpha(count), pigment(count), scratch(count);
+    auto sample = [&](float x, float y, int channel) {
+        const float sx = std::clamp((x + 0.5f) * width / size - 0.5f, 0.0f, (float)width - 1.0f);
+        const float sy = std::clamp((y + 0.5f) * height / size - 0.5f, 0.0f, (float)height - 1.0f);
+        const int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+        const int x1 = std::min(x0 + 1, width - 1), y1 = std::min(y0 + 1, height - 1);
+        const float tx = sx - x0, ty = sy - y0;
+        auto at = [&](int px, int py) { return decodedRgba[((size_t)py * width + px) * 4 + channel] / 255.0f; };
+        return (at(x0,y0) * (1.0f-tx) + at(x1,y0) * tx) * (1.0f-ty) +
+               (at(x0,y1) * (1.0f-tx) + at(x1,y1) * tx) * ty;
+    };
+    for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x) {
+        const size_t i = (size_t)y * size + x;
+        alpha[i] = sample((float)x, (float)y, 3);
+        const float luminance = 0.2126f * sample((float)x,(float)y,0) +
+                                0.7152f * sample((float)x,(float)y,1) +
+                                0.0722f * sample((float)x,(float)y,2);
+        pigment[i] = alpha[i] * luminance;
+    }
+    auto blurRows = [&](const std::vector<float>& source, std::vector<float>& target, int step) {
+        for (int x = 0; x < size; ++x) {
+            const int l2 = (x - 2*step + size) % size, l1 = (x - step + size) % size;
+            const int r1 = (x + step) % size, r2 = (x + 2*step) % size;
+            for (int y = 0; y < size; ++y) {
+                const size_t row = (size_t)y * size;
+                target[(size_t)x * size + y] =
+                    (source[row+l2] + 4.0f*source[row+l1] + 6.0f*source[row+x] +
+                     4.0f*source[row+r1] + source[row+r2]) / 16.0f;
+            }
+        }
+    };
+    auto blur = [&](std::vector<float>& field, int step) {
+        blurRows(field, scratch, step);
+        blurRows(scratch, field, step);
+    };
+    blur(alpha, 1);
+    std::vector<float> bank = alpha;
+    blur(bank, 2); blur(bank, 4);
+    blur(pigment, 1);
+    std::vector<float> broadPigment = pigment;
+    blur(broadPigment, 2); blur(broadPigment, 4);
+    for (size_t i = 0; i < count; ++i) {
+        const float background = broadPigment[i] / std::max(bank[i], 0.01f);
+        pigment[i] = (pigment[i] - background * alpha[i]) / (0.12f + background);
+    }
+    std::vector<uint8_t> pixels(count * 4);
+    auto slope = [&](size_t left, size_t right, size_t farLeft, size_t farRight) {
+        return 2.7f * (pigment[left] - pigment[right]) + 2.2f * (alpha[left] - alpha[right]) +
+               4.0f * (bank[farLeft] - bank[farRight]);
+    };
+    auto byte = [](float value) { return (uint8_t)std::clamp((int)std::lround(value), 0, 255); };
+    for (int y = 0; y < size; ++y) {
+        const int up = (y + size - 1) % size, down = (y + 1) % size;
+        const int farUp = (y + size - 2) % size, farDown = (y + 2) % size;
+        for (int x = 0; x < size; ++x) {
+            const int left = (x + size - 1) % size, right = (x + 1) % size;
+            const int farLeft = (x + size - 2) % size, farRight = (x + 2) % size;
+            const float sx = slope(y*size+left,y*size+right,y*size+farLeft,y*size+farRight);
+            const float sy = slope(up*size+x,down*size+x,farUp*size+x,farDown*size+x);
+            const float scale = 127.0f / std::sqrt(1.0f + sx*sx + sy*sy);
+            const size_t i = ((size_t)y * size + x) * 4;
+            pixels[i] = byte(128.0f + sx*scale);
+            pixels[i+1] = byte(128.0f + sy*scale);
+            pixels[i+2] = byte(255.0f * bank[(size_t)y*size+x]);
+            pixels[i+3] = byte(255.0f * alpha[(size_t)y*size+x]);
+        }
+    }
+    output.loadRaw(pixels.data(), size, size, 4);
+    if (!output.loaded) return false;
+    GLint previous = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+    glBindTexture(GL_TEXTURE_2D, output.id);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)previous);
+    return true;
+}
+
 void Texture::bind(int32_t unit) {
     glActiveTexture(GL_TEXTURE0 + unit);
     glBindTexture(GL_TEXTURE_2D, id);
@@ -1378,6 +1787,8 @@ void Texture::destroy() {
     hasAlpha = false;
     alphaZeroRatio = 0.0f;
     nearZeroAlphaRatio = 0.0f;
+    decodedRgba.clear();
+    resolvedAssetPath.clear();
 }
 
 // Shader

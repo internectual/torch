@@ -55,4 +55,5 @@ struct DIFLoadResult {
     std::vector<InteriorSurface> interiorSurfaces;
 };
 
-DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool skipGpu = false);
+DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool skipGpu = false,
+                      bool enableRockSeams = false);

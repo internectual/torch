@@ -220,37 +220,97 @@ bool FileSystem::readFile(const char* path, std::vector<uint8_t>& data) {
 }
 
 bool FileSystem::readTextureFile(const char* path, std::vector<uint8_t>& data,
-                                 std::string* resolvedPath) {
+                                 std::string* resolvedPath, bool useWebP, bool useKTX2) {
     data.clear();
     if (!TorchPath::isSafeLogicalPath(path) ||
         (originalOnly && !TorchAssets::isOriginalRuntimePath(path))) return false;
-    if (readFile(path, data)) {
-        if (resolvedPath) {
-            *resolvedPath = path;
-            const size_t slash = std::string(path).find_last_of('/');
-            const size_t dot = std::string(path).find_last_of('.');
-            if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
-                static constexpr const char* textureExtensions[] = {
-                    ".webp", ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
-                for (const char* extension : textureExtensions) {
-                    std::vector<uint8_t> candidateData;
-                    const std::string candidate = std::string(path) + extension;
-                    if (readFile(candidate.c_str(), candidateData) && candidateData == data) {
-                        *resolvedPath = candidate;
-                        break;
-                    }
-                }
-            }
-        }
-        return true;
-    }
+    // Generated WebP files are named from the full source path (for example
+    // `Oldwood.png.webp`). Probe that variant even when callers supplied the
+    // source extension explicitly.
     const std::string requested(path);
     const size_t slash = requested.find_last_of('/');
     const size_t dot = requested.find_last_of('.');
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) return false;
-    static constexpr const char* textureExtensions[] = {
-        ".webp", ".jpg", ".png", ".gif", ".bmp", ".bm8", ".jpeg", ".tga", ".dds"};
-    for (const char* extension : textureExtensions) {
+    bool hasExtension = false;
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) {
+        static constexpr const char* textureExtensions[] = {
+            ".bm8", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".dds",
+            ".webp", ".ktx2"};
+        for (const char* extension : textureExtensions)
+            if (strcasecmp(requested.c_str() + dot, extension) == 0) {
+                hasExtension = true;
+                break;
+            }
+    }
+    if (hasExtension) {
+        const bool isKTX2 = requested.size() >= 5 &&
+            strcasecmp(requested.c_str() + requested.size() - 5, ".ktx2") == 0;
+        if (isKTX2 && !useKTX2) {
+            // Follow the same source path to its WebP or stock image when the
+            // optional KTX2 decoder is disabled.
+            const std::string rasterSource = requested.substr(0, requested.size() - 5);
+            if (readTextureFile(rasterSource.c_str(), data, resolvedPath, useWebP, useKTX2)) return true;
+        }
+        if (!isKTX2 && useKTX2) {
+            const std::string ktxVariant = requested + ".ktx2";
+            if (readFile(ktxVariant.c_str(), data)) {
+                if (resolvedPath) *resolvedPath = ktxVariant;
+                return true;
+            }
+        }
+        if (useWebP) {
+            const std::string webpVariant = requested + ".webp";
+            if (readFile(webpVariant.c_str(), data)) {
+                if (resolvedPath) *resolvedPath = webpVariant;
+                return true;
+            }
+        }
+        if (readFile(path, data)) {
+            if (resolvedPath) *resolvedPath = requested;
+            return true;
+        }
+        if (isKTX2) {
+            const std::string rasterSource = requested.substr(0, requested.size() - 5);
+            if (readTextureFile(rasterSource.c_str(), data, resolvedPath, useWebP, useKTX2)) return true;
+        }
+        return false;
+    }
+
+    static constexpr const char* stockExtensions[] = {
+        ".bm8", ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".dds"};
+    if (useKTX2) {
+        const std::string directKtxVariant = requested + ".ktx2";
+        if (readFile(directKtxVariant.c_str(), data)) {
+            if (resolvedPath) *resolvedPath = directKtxVariant;
+            return true;
+        }
+        const std::string ktxVariant = requested + ".webp.ktx2";
+        if (readFile(ktxVariant.c_str(), data)) {
+            if (resolvedPath) *resolvedPath = ktxVariant;
+            return true;
+        }
+        for (const char* extension : stockExtensions) {
+            const std::string candidate = requested + extension + ".ktx2";
+            if (readFile(candidate.c_str(), data)) {
+                if (resolvedPath) *resolvedPath = candidate;
+                return true;
+            }
+        }
+    }
+    if (useWebP) {
+        const std::string webpVariant = requested + ".webp";
+        if (readFile(webpVariant.c_str(), data)) {
+            if (resolvedPath) *resolvedPath = webpVariant;
+            return true;
+        }
+        for (const char* extension : stockExtensions) {
+            const std::string candidate = requested + extension + ".webp";
+            if (readFile(candidate.c_str(), data)) {
+                if (resolvedPath) *resolvedPath = candidate;
+                return true;
+            }
+        }
+    }
+    for (const char* extension : stockExtensions) {
         const std::string candidate = requested + extension;
         if (readFile(candidate.c_str(), data)) {
             if (resolvedPath) *resolvedPath = candidate;

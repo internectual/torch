@@ -11,6 +11,9 @@ struct MaterialInfo {
     float metallic = 0.0f;
     float roughness = 0.5f;
     ColorF baseColorFactor{1, 1, 1, 1};
+    // MapGenius tree GLBs refer back to the source DTS texture table instead
+    // of embedding images or repeating resource_path on each material.
+    int treeMaterial = -1;
 };
 
 struct GLBMesh {

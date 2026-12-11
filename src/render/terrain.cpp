@@ -2,6 +2,7 @@
 #include "render/renderer.h"
 #include "render/shader.h"
 #include "render/dts_loader.h"
+#include "render/glb_loader.h"
 #include "render/dts_animation.h"
 #include "render/dif_loader.h"
 #include "render/dif_lighting_instance.h"
@@ -16,6 +17,7 @@
 #include "script/script_engine.h"
 #include "script/torquescript.h"
 #include "fs/path_policy.h"
+#include "won/won_json.h"
 #include "stb_image.h"
 #include <GL/glew.h>
 #include <SDL3/SDL.h>
@@ -27,8 +29,176 @@
 #include <climits>
 #include <fstream>
 #include <algorithm>
+#include <limits>
 
 static constexpr int kMaxFontTextureDimension = 4096;
+
+struct TerrainRenderFields {
+    std::string paint;
+    float grassHeight = -1.0f;
+    int detailKind = -1;
+};
+
+static TerrainRenderFields terrainProfileFields(FileSystem& fs, const std::string& sourcePath) {
+    std::string text;
+    if (sourcePath.empty() || !Renderer::readTextureRenderProfile(fs, sourcePath, text))
+        return {};
+    try {
+        const auto json = won::Json::parse(text);
+        const auto* version = json.find("version");
+        if (!json.isObject() || !version || version->type() != won::Json::Type::Number ||
+            version->asInt() != 1) return {};
+        std::string paint;
+        int detailKind = -1;
+        if (const auto* value = json.find("terrainPaint"); value && value->isString())
+            paint = value->asString();
+        // Biome detail selection is independent of the terrain paint profile.
+        // A material can retain its own foliage/paint while using the MapGenius
+        // detail atlas for higher-frequency color and depth.
+        if (const auto* detail = json.find("terrainDetail"); detail && detail->isString()) {
+            if (detail->asString() == "lush") detailKind = 0;
+            else if (detail->asString() == "desert") detailKind = 1;
+        }
+        // When no explicit groundcover paint is supplied, use the closest
+        // Torch foliage material implied by the biome declaration.
+        if (paint.empty() && detailKind == 0) paint = "mixedGrass";
+        else if (paint.empty() && detailKind == 1) paint = "dryGrass";
+        if (paint.empty()) {
+            if (const auto* family = json.find("rockFamily"); family && family->isString()) {
+                if (family->asString() == "badlands") paint = "lightRock";
+                else if (family->asString() == "lush") paint = "mossyRock";
+            }
+        }
+        float grassHeight = -1.0f;
+        if (const auto* value = json.find("grassHeight"); value && value->type() == won::Json::Type::Number) {
+            const float height = (float)value->asNumber();
+            if (std::isfinite(height) && height >= 0.0f && height <= 1.0f) grassHeight = height;
+        }
+        return {std::move(paint), grassHeight, detailKind};
+    } catch (...) {
+        return {};
+    }
+}
+
+static bool profileBlendsInteriorRock(const std::string& path) {
+    std::string text;
+    if (!Renderer::readTextureRenderProfile(Engine::instance().fs(), path, text)) return false;
+    try {
+        const auto profile = won::Json::parse(text);
+        const auto* rock = profile.find("interiorRock");
+        return profile.isObject() && rock && rock->isString() && rock->asString() == "blended";
+    } catch (...) { return false; }
+}
+
+static bool profileEnablesInteriorRock(const std::string& path) {
+    std::string text;
+    if (!Renderer::readTextureRenderProfile(Engine::instance().fs(), path, text)) return false;
+    try {
+        const auto profile = won::Json::parse(text);
+        const auto* rock = profile.find("interiorRock");
+        return profile.isObject() && rock && rock->isString() &&
+               (rock->asString() == "standard" || rock->asString() == "blended");
+    } catch (...) { return false; }
+}
+
+static bool torchRockEdgesEnabled() {
+    auto* script = Engine::instance().script().ts();
+    if (!script) return true;
+    const auto value = script->getGlobal("$pref::Torch::RockEdgeBlending");
+    return value.toString().empty() || value.toBool();
+}
+
+static bool torchModernLightingEnabled() {
+    auto* script = Engine::instance().script().ts();
+    return script && script->getGlobal("$pref::Torch::ModernLighting").toBool();
+}
+
+static float torchRockEdgeAngle() {
+    auto* script = Engine::instance().script().ts();
+    if (!script) return 150.0f;
+    const auto value = script->getGlobal("$pref::Torch::RockEdgeAngle");
+    if (value.toString().empty()) return 150.0f;
+    const float angle = value.toFloat();
+    return std::isfinite(angle) ? std::clamp(angle, 1.0f, 179.0f) : 150.0f;
+}
+
+static float torchRockEdgeWidthScale() {
+    auto* script = Engine::instance().script().ts();
+    if (!script) return 1.0f;
+    const auto value = script->getGlobal("$pref::Torch::RockEdgeWidthCm");
+    if (value.toString().empty()) return 1.0f;
+    const float width = value.toFloat();
+    return std::isfinite(width) ? std::clamp(width, 1.0f, 50.0f) / 50.0f : 1.0f;
+}
+
+static void smoothDIFRockNormals(std::vector<MeshData>& meshes,
+                                 const std::vector<std::string>& materials,
+                                 float angleDegrees, bool enabled) {
+    using Position = std::array<int32_t, 3>;
+    std::map<Position, std::vector<Point3F>> adjacent;
+    auto isRock = [&](int32_t materialIndex) {
+        if (materialIndex < 0 || (size_t)materialIndex >= materials.size()) return false;
+        std::string name = materials[(size_t)materialIndex];
+        for (char& c : name) c = (char)std::tolower((unsigned char)c);
+        return name.find("rock") != std::string::npos || name.find("brock") != std::string::npos ||
+               name.find("drock") != std::string::npos || name.find("prock") != std::string::npos;
+    };
+    auto keyFor = [](Point3F p) {
+        constexpr float scale = 1024.0f;
+        return Position{(int32_t)std::lround(p.x * scale), (int32_t)std::lround(p.y * scale),
+                        (int32_t)std::lround(p.z * scale)};
+    };
+    for (auto& mesh : meshes) {
+        if (mesh.originalNormals.size() != mesh.vertices.size()) {
+            mesh.originalNormals.clear();
+            mesh.originalNormals.reserve(mesh.vertices.size());
+            for (const auto& vertex : mesh.vertices) mesh.originalNormals.push_back(vertex.normal);
+        }
+        if (!isRock(mesh.materialIndex)) continue;
+        for (size_t i = 0; i < mesh.vertices.size(); ++i)
+            adjacent[keyFor(mesh.vertices[i].pos)].push_back(mesh.originalNormals[i]);
+    }
+    for (auto& mesh : meshes) {
+        if (!isRock(mesh.materialIndex)) continue;
+        for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+            mesh.vertices[i].normal = mesh.originalNormals[i];
+        }
+    }
+    if (enabled && !adjacent.empty()) {
+        const float cosineLimit = std::cos(angleDegrees * 3.14159265358979323846f / 180.0f);
+        for (auto& mesh : meshes) {
+            if (!isRock(mesh.materialIndex)) continue;
+            for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+                auto& vertex = mesh.vertices[i];
+                const auto found = adjacent.find(keyFor(vertex.pos));
+                if (found == adjacent.end() || found->second.size() < 2) continue;
+                const Point3F& baseline = mesh.originalNormals[i];
+                Point3F sum{};
+                for (const auto& n : found->second) {
+                    const float dot = baseline.x*n.x + baseline.y*n.y + baseline.z*n.z;
+                    if (dot >= cosineLimit) { sum.x += n.x; sum.y += n.y; sum.z += n.z; }
+                }
+                const float length = std::sqrt(sum.x*sum.x + sum.y*sum.y + sum.z*sum.z);
+                if (length > 1e-5f)
+                    vertex.normal = {sum.x/length, sum.y/length, sum.z/length};
+            }
+        }
+    }
+    // Re-upload each affected mesh once after restoring and, when enabled,
+    // recomputing from the original normals.
+    for (auto& mesh : meshes)
+        if (isRock(mesh.materialIndex) && mesh.uploaded) mesh.updateGPU();
+}
+
+static void updateDIFRockNormals(DTSShape& shape) {
+    if (!shape.hasDIFRockEdges) return;
+    const bool enabled = torchRockEdgesEnabled() && torchModernLightingEnabled();
+    const float angle = torchRockEdgeAngle();
+    if (shape.difRockNormalsEnabled == enabled && std::abs(shape.difRockNormalsAngle - angle) < 0.001f) return;
+    smoothDIFRockNormals(shape.meshes, shape.materialNames, angle, enabled);
+    shape.difRockNormalsEnabled = enabled;
+    shape.difRockNormalsAngle = angle;
+}
 
 float TerrainBlock::sampleHeight(float wx, float wz) const {
     if (heights.empty() || size < 2 || squareSize <= 0.0f) return 0.0f;
@@ -82,12 +252,23 @@ void TerrainBlock::reset() {
         lightmap.destroy();
         shoreHeights.destroy();
         modernSurfaceAtlas.destroy();
+        terrainMacroNormal.destroy();
+        rockMacroNormal.destroy();
+        overlayDetailNormalMap.destroy();
+        overlayDetailORMMap.destroy();
     }
     detailTextures.clear();
+    detailTextureSources.clear();
+    detailTerrainPaints.clear();
+    detailTerrainDetailKinds.clear();
+    detailGrassHeights.clear();
     normalTextures.clear();
     modernSurfacePaths.clear();
+    overlayDetailSourcePath.clear();
+    overlayDetailMapsAttempted = false;
     modernSurfaceMask = 0;
     modernSurfaceAttempted = false;
+    terrainMacroNormalAttempted = false;
     bounceTintsReady = false;
     textureNames.clear();
     splatPixels0.clear();
@@ -110,19 +291,26 @@ void TerrainBlock::loadMaterialTextures() {
         for (auto& texture:detailTextures) texture.destroy();
         for (auto& texture:normalTextures) texture.destroy();
         modernSurfaceAtlas.destroy();
+        terrainMacroNormal.destroy();
+        rockMacroNormal.destroy();
     }
     modernSurfacePaths.clear();
     modernSurfaceMask = 0;
     modernSurfaceAttempted = false;
+    terrainMacroNormalAttempted = false;
     bounceTintsReady = false;
     detailTextures.clear();
+    detailTextureSources.clear();
+    detailTerrainPaints.clear();
+    detailTerrainDetailKinds.clear();
+    detailGrassHeights.clear();
     normalTextures.clear();
     if (!hasGL) return;
     auto& fs=Engine::instance().fs();
-    static const char* exts[]={".png",".bm8",".jpg",".jpeg",".gif",".bmp",".tga",".dds"};
     for (const auto& material:textureNames) {
         Texture texture;
         std::string surfacePath;
+        std::string selectedSource;
         std::vector<std::string> paths;
         if (material.compare(0,8,"terrain.")==0) paths.push_back("textures/terrain/"+material.substr(8));
         else { paths.push_back("textures/terrain/"+material); paths.push_back("textures/"+material); }
@@ -130,17 +318,10 @@ void TerrainBlock::loadMaterialTextures() {
             for (int pass=0;pass<2&&!texture.loaded;++pass) {
                 std::string candidate=path;
                 if (pass) for (char& c:candidate) c=(char)std::tolower((unsigned char)c);
-                for (const char* ext:exts) {
-                    const std::string source = candidate + ext;
-                    const auto data = fs.read(source.c_str());
-                    if (data.empty()) continue;
-                    if (std::strcmp(ext,".bm8")==0) texture.loadBM8(data.data(),data.size());
-                    else texture.load(data.data(),data.size());
-                    if (texture.loaded) {
-                        surfacePath = ModernSurfaces::companionPath(
-                            source, EngineCrc::calculate(data.data(), data.size()) ^ 0xffffffffu);
-                        break;
-                    }
+                std::vector<uint8_t> data;
+                if (Renderer::loadTextureAsset(fs, candidate.c_str(), texture, &selectedSource, &data)) {
+                    surfacePath = ModernSurfaces::companionPath(
+                        selectedSource, EngineCrc::calculate(data.data(), data.size()) ^ 0xffffffffu);
                 }
             }
         }
@@ -153,8 +334,16 @@ void TerrainBlock::loadMaterialTextures() {
             glTexParameterf(GL_TEXTURE_2D,GL_TEXTURE_MAX_ANISOTROPY_EXT,Renderer::textureAnisotropy());
         }
         detailTextures.push_back(std::move(texture));
+        detailTextureSources.push_back(std::move(selectedSource));
+        const auto profile = terrainProfileFields(fs, detailTextureSources.back());
+        detailTerrainPaints.push_back(profile.paint);
+        detailGrassHeights.push_back(profile.grassHeight);
+        detailTerrainDetailKinds.push_back(profile.detailKind);
         modernSurfacePaths.push_back(std::move(surfacePath));
-        normalTextures.emplace_back();
+        Texture normal;
+        if (!detailTextureSources.back().empty())
+            Renderer::loadTextureCompanionAsset(fs, detailTextureSources.back(), "normal", normal);
+        normalTextures.push_back(std::move(normal));
     }
     while (normalTextures.size()<6) normalTextures.emplace_back();
 }
@@ -164,8 +353,94 @@ void TerrainBlock::prepareModernSurfaceAtlas() {
     modernSurfaceAttempted = true;
     auto& fs = Engine::instance().fs();
     namespace Surface = ModernSurfaces;
+    if (!terrainMacroNormalAttempted) {
+        terrainMacroNormalAttempted = true;
+        if (Renderer::loadTextureAsset(fs, "textures/terrain/macro-normal.webp", terrainMacroNormal)) {
+            if (GLEW_EXT_texture_filter_anisotropic) {
+                terrainMacroNormal.bind(0);
+                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, Renderer::textureAnisotropy());
+            }
+            Console::instance().printf(LogLevel::Info, "Modern terrain: loaded MapGenius macro normal");
+        }
+        if (Renderer::loadTextureAsset(fs, "textures/terrain/rock-macro-normal.webp", rockMacroNormal)) {
+            if (GLEW_EXT_texture_filter_anisotropic) {
+                rockMacroNormal.bind(0);
+                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, Renderer::textureAnisotropy());
+            }
+            Console::instance().printf(LogLevel::Info, "Modern terrain: loaded MapGenius rock macro normal");
+        }
+    }
     std::vector<uint8_t> atlas;
+    Texture mapGeniusSheet;
+    std::vector<uint8_t> mapGeniusPixels;
+    bool mapGeniusAttempted = false;
+    auto loadMapGeniusPage = [&](int kind, int layer) {
+        if (kind < 0 || kind > 1 || layer < 0 || layer >= Surface::Layers) return false;
+        if (!mapGeniusAttempted) {
+            mapGeniusAttempted = true;
+            if (Renderer::loadTextureAsset(fs, "textures/terrain/lush-surfaces.webp", mapGeniusSheet) &&
+                mapGeniusSheet.width == Surface::MapGeniusSheetSize &&
+                mapGeniusSheet.height == Surface::MapGeniusSheetSize) {
+                mapGeniusPixels.resize((size_t)mapGeniusSheet.width * mapGeniusSheet.height * 4);
+                GLint previousActive = GL_TEXTURE0, previousBinding = 0, previousPackBuffer = 0;
+                glGetIntegerv(GL_ACTIVE_TEXTURE, &previousActive);
+                glActiveTexture(GL_TEXTURE0);
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousBinding);
+                glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previousPackBuffer);
+                // glGetTexImage treats its pointer as a PBO offset when a pack
+                // buffer is bound. The atlas is copied into CPU memory here.
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                glBindTexture(GL_TEXTURE_2D, mapGeniusSheet.id);
+                glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, mapGeniusPixels.data());
+                glBindTexture(GL_TEXTURE_2D, (GLuint)previousBinding);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)previousPackBuffer);
+                glActiveTexture((GLenum)previousActive);
+            } else {
+                mapGeniusSheet.destroy();
+            }
+        }
+        if (mapGeniusPixels.empty()) return false;
+        const int page = Surface::MapGeniusFirstDetailSlice + kind;
+        const int pageX = (page / Surface::MapGeniusRows) * Surface::MapGeniusPage;
+        const int pageY = (page % Surface::MapGeniusRows) * Surface::MapGeniusPage;
+        const int depthX = (Surface::MapGeniusDetailDepthSlice / Surface::MapGeniusRows) * Surface::MapGeniusPage;
+        const int depthY = (Surface::MapGeniusDetailDepthSlice % Surface::MapGeniusRows) * Surface::MapGeniusPage;
+        if (atlas.empty()) atlas.resize(Surface::Width * Surface::Height * 4, 128);
+        for (int y = 0; y < Surface::Tile; ++y)
+            for (int x = 0; x < Surface::Tile; ++x) {
+                const int sx = x * 2, sy = y * 2;
+                uint32_t rgba[4]{};
+                for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+                    const size_t src = ((size_t)(pageY + sy + dy) * Surface::MapGeniusSheetSize +
+                                        (size_t)(pageX + sx + dx)) * 4;
+                    for (int c = 0; c < 3; ++c) rgba[c] += mapGeniusPixels[src + c];
+                    const size_t depth = ((size_t)(depthY + sy + dy) * Surface::MapGeniusSheetSize +
+                                          (size_t)(depthX + sx + dx)) * 4;
+                    rgba[3] += mapGeniusPixels[depth + kind];
+                }
+                const size_t dst = Surface::atlasPixel(layer, x + Surface::Tile / 2,
+                                                       y + Surface::Tile / 2);
+                for (int c = 0; c < 4; ++c) atlas[dst + c] = (uint8_t)((rgba[c] + 2) / 4);
+            }
+        // Periodic padding keeps generated mips isolated at the repeat seam.
+        for (int y = 0; y < Surface::Slot; ++y)
+            for (int x = 0; x < Surface::Slot; ++x) {
+                const int sx = (x + Surface::Tile / 2) % Surface::Tile;
+                const int sy = (y + Surface::Tile / 2) % Surface::Tile;
+                const size_t src = Surface::atlasPixel(layer, sx + Surface::Tile / 2,
+                                                       sy + Surface::Tile / 2);
+                const size_t dst = Surface::atlasPixel(layer, x, y);
+                if (src != dst) std::memcpy(atlas.data() + dst, atlas.data() + src, 4);
+            }
+        modernSurfaceMask |= 1u << layer;
+        Console::instance().printf(LogLevel::Info, "Modern terrain: loaded MapGenius detail page %s",
+                                   kind == 0 ? "lush" : "desert");
+        return true;
+    };
     for (int layer = 0; layer < Surface::Layers && layer < (int)modernSurfacePaths.size(); ++layer) {
+        const int detailKind = layer < (int)detailTerrainDetailKinds.size()
+            ? detailTerrainDetailKinds[(size_t)layer] : -1;
+        if (detailKind >= 0 && loadMapGeniusPage(detailKind, layer)) continue;
         const auto& path = modernSurfacePaths[layer];
         if (path.empty()) continue;
         const auto bytes = fs.read(path.c_str());
@@ -663,13 +938,21 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
 
     // Load detail textures from filesystem
     auto& fs = Engine::instance().fs();
-    static const char* exts[] = {".png", ".bm8", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".dds"};
     int loadLayers = nonEmptyCount;
     if (loadLayers > 6) loadLayers = 6;
     if (detailCap > 0 && detailCap < loadLayers) loadLayers = detailCap;
+    detailTextureSources.clear();
+    detailTextureSources.reserve(loadLayers);
+    detailTerrainPaints.clear();
+    detailTerrainPaints.reserve(loadLayers);
+    detailTerrainDetailKinds.clear();
+    detailTerrainDetailKinds.reserve(loadLayers);
+    detailGrassHeights.clear();
+    detailGrassHeights.reserve(loadLayers);
     if (SDL_GL_GetCurrentContext()) for (int i = 0; i < loadLayers; i++) {
         Texture tex;
         std::string surfacePath;
+        std::string selectedSource;
         // Convert terrain.X.Y.Z → textures/terrain/X.Y.Z
         // Also try textures/terrain/ prefix for names like "LushWorld.RockLight"
         std::string search = textureNames[i];
@@ -683,41 +966,29 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
         // Try each search path with each extension, in original case then lowercase
         for (const auto& sp : searchPaths) {
             bool found = false;
-            for (auto* ext : exts) {
-                const std::string source = sp + ext;
-                auto d = fs.read(source.c_str());
-                if (!d.empty()) {
-                    if (std::strcmp(ext, ".bm8") == 0)
-                        tex.loadBM8(d.data(), d.size());
-                    else
-                        tex.load(d.data(), d.size());
-                    if (tex.loaded) surfacePath = ModernSurfaces::companionPath(source,
-                        EngineCrc::calculate(d.data(), d.size()) ^ 0xffffffffu);
-                    found = true;
-                    break;
-                }
+            std::vector<uint8_t> data;
+            if (Renderer::loadTextureAsset(fs, sp.c_str(), tex, &selectedSource, &data)) {
+                surfacePath = ModernSurfaces::companionPath(selectedSource,
+                    EngineCrc::calculate(data.data(), data.size()) ^ 0xffffffffu);
+                found = true;
             }
             if (!found) {
                 std::string lower = sp;
                 for (auto& c : lower) c = std::tolower(c);
-                for (auto* ext : exts) {
-                    const std::string source = lower + ext;
-                    auto d = fs.read(source.c_str());
-                    if (!d.empty()) {
-                        if (std::strcmp(ext, ".bm8") == 0)
-                            tex.loadBM8(d.data(), d.size());
-                        else
-                            tex.load(d.data(), d.size());
-                        if (tex.loaded) surfacePath = ModernSurfaces::companionPath(source,
-                            EngineCrc::calculate(d.data(), d.size()) ^ 0xffffffffu);
-                        found = true;
-                        break;
-                    }
+                if (Renderer::loadTextureAsset(fs, lower.c_str(), tex, &selectedSource, &data)) {
+                    surfacePath = ModernSurfaces::companionPath(selectedSource,
+                        EngineCrc::calculate(data.data(), data.size()) ^ 0xffffffffu);
+                    found = true;
                 }
             }
             if (tex.loaded) break;
         }
         detailTextures.push_back(std::move(tex));
+        detailTextureSources.push_back(std::move(selectedSource));
+        const auto profile = terrainProfileFields(fs, detailTextureSources.back());
+        detailTerrainPaints.push_back(profile.paint);
+        detailGrassHeights.push_back(profile.grassHeight);
+        detailTerrainDetailKinds.push_back(profile.detailKind);
         modernSurfacePaths.push_back(std::move(surfacePath));
         if (!detailTextures.back().loaded)
             Console::instance().printf(LogLevel::Warn,
@@ -739,34 +1010,16 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
             searchPaths.push_back("textures/" + baseName);
         }
         std::string normalSuffix = "_normal";
+        bool found = (size_t)i < detailTextureSources.size() && !detailTextureSources[(size_t)i].empty() &&
+            Renderer::loadTextureCompanionAsset(fs, detailTextureSources[(size_t)i], "normal", tex);
         for (const auto& sp : searchPaths) {
+            if (found) break;
             std::string normalSearch = sp + normalSuffix;
-            bool found = false;
-            for (auto* ext : exts) {
-                auto d = fs.read((normalSearch + ext).c_str());
-                if (!d.empty()) {
-                    if (std::strcmp(ext, ".bm8") == 0)
-                        tex.loadBM8(d.data(), d.size());
-                    else
-                        tex.load(d.data(), d.size());
-                    found = true;
-                    break;
-                }
-            }
+            found = Renderer::loadTextureAsset(fs, normalSearch.c_str(), tex);
             if (!found) {
                 std::string lower = normalSearch;
                 for (auto& c : lower) c = std::tolower(c);
-                for (auto* ext : exts) {
-                    auto d = fs.read((lower + ext).c_str());
-                    if (!d.empty()) {
-                        if (std::strcmp(ext, ".bm8") == 0)
-                            tex.loadBM8(d.data(), d.size());
-                        else
-                            tex.load(d.data(), d.size());
-                        found = true;
-                        break;
-                    }
-                }
+                found = Renderer::loadTextureAsset(fs, lower.c_str(), tex);
             }
             if (tex.loaded) break;
         }
@@ -832,6 +1085,14 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
                            const ColorF* sunColor, const ColorF* ambient, float fogStart, float fogEnd, const Sky* modernSky) {
     auto* shader = ShaderManager::getTerrainShader();
     if (!shader) return;
+    if (modernSky && !overlayDetailMapsAttempted) {
+        overlayDetailMapsAttempted = true;
+        if (!overlayDetailSourcePath.empty()) {
+            auto& fs = Engine::instance().fs();
+            Renderer::loadTextureCompanionAsset(fs, overlayDetailSourcePath, "normal", overlayDetailNormalMap);
+            Renderer::loadTextureCompanionAsset(fs, overlayDetailSourcePath, "orm", overlayDetailORMMap);
+        }
+    }
     shader->bind();
 
     const auto& authoredVolumes = Engine::instance().game().world().fogVolumes;
@@ -864,12 +1125,21 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
     if (sunColor) shader->setUniform("uSunColor", Point3F{sunColor->r, sunColor->g, sunColor->b});
     if (ambient) shader->setUniform("uAmbient", Point3F{ambient->r, ambient->g, ambient->b});
 
+    auto* terrainSettings = Engine::instance().script().ts();
+    auto terrainStrength = [&](const char* key, float fallback, float minimum, float maximum) {
+        if (!terrainSettings) return fallback;
+        const auto value = terrainSettings->getGlobal(key);
+        if (value.toString().empty()) return fallback;
+        const float strength = value.toFloat();
+        return std::isfinite(strength) ? std::clamp(strength, minimum, maximum) : fallback;
+    };
     shader->setUniform("uModernLighting", (int32_t)(modernSky != nullptr));
     shader->setUniform("uCloudShadowMap", (int32_t)12);
     float shadowStrength = 0.0f;
     if (modernSky) {
         const Sky& sky = *modernSky;
         shader->setUniform("uSkyFillTint", Point3F{sky.fogColor.r, sky.fogColor.g, sky.fogColor.b});
+        shader->setUniform("uHorizonAtmosphere", terrainStrength("$pref::Torch::HorizonAtmosphere", 0.5f, 0.0f, 1.0f));
         const auto& game = Engine::instance().game();
         const double weatherTime = game.gameTime();
         const double scrollTime = ModernLighting::sceneSeconds(game.isDemoPlaying(),
@@ -891,12 +1161,29 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
             }
         }
     }
-    shader->setUniform("uCloudShadowStrength", shadowStrength);
+    shader->setUniform("uCloudShadowStrength", shadowStrength * terrainStrength("$pref::Torch::CloudShadowStrength", 0.5f, 0.0f, 1.0f) * 2.0f);
 
     if (modernSky) prepareModernSurfaceAtlas();
     if (modernSky && modernSurfaceAtlas.loaded) modernSurfaceAtlas.bind(14);
     shader->setUniform("uSurfaceAtlas", (int32_t)14);
     shader->setUniform("uSurfaceMask", (int32_t)(modernSky && modernSurfaceAtlas.loaded ? modernSurfaceMask : 0));
+    const bool useTerrainMacroNormal = modernSky && terrainMacroNormal.loaded;
+    // Keep the macro normal off unit 5, which is reserved for the shadow
+    // sampler. WebGL rejects draws when sampler2D and sampler2DShadow share
+    // a texture unit even if both samplers are active in one program.
+    if (useTerrainMacroNormal) terrainMacroNormal.bind(10);
+    shader->setUniform("uTerrainMacroNormal", (int32_t)10);
+    shader->setUniform("uUseTerrainMacroNormal", (int32_t)useTerrainMacroNormal);
+    shader->setUniform("uTerrainNormalStrength", terrainStrength("$pref::Torch::TerrainNormalStrength", 1.0f, 0.0f, 2.0f));
+    shader->setUniform("uTerrainParallaxStrength", terrainStrength("$pref::Torch::TerrainParallaxStrength", 0.5f, 0.0f, 2.0f));
+    shader->setUniform("uTerrainDetailStrength", terrainStrength("$pref::Torch::TerrainDetailStrength", 0.5f, 0.0f, 1.0f));
+    shader->setUniform("uTerrainCrackStrength", terrainStrength("$pref::Torch::TerrainCrackStrength", 0.5f, 0.0f, 2.0f));
+    shader->setUniform("uTerrainMacroNormalStrength", terrainStrength("$pref::Torch::TerrainMacroNormalStrength", 1.0f, 0.0f, 2.0f));
+    shader->setUniform("uTerrainMacroNormalTiling", terrainStrength("$pref::Torch::TerrainMacroNormalTiling", 4.0f, 0.25f, 16.0f));
+    shader->setUniform("uTerrainStockReach", terrainStrength("$pref::Torch::TerrainStockReach", 1.0f, 0.25f, 4.0f));
+    shader->setUniform("uTerrainStockStart", terrainStrength("$pref::Torch::TerrainStockStart", 0.0f, 0.0f, 0.9f));
+    shader->setUniform("uTerrainReliefReach", terrainStrength("$pref::Torch::TerrainReliefReach", 40.0f, 8.0f, 160.0f));
+    shader->setUniform("uTerrainReliefStart", terrainStrength("$pref::Torch::TerrainReliefStart", 0.25f, 0.0f, 0.9f));
 
     if (splatMap.loaded) splatMap.bind(0);
     if (splatMap2.loaded) splatMap2.bind(7);
@@ -925,6 +1212,14 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
         shader->setUniform("uSquareSize", squareSize);
         shader->setUniform("uViewportHeight", (float)Engine::instance().renderer().config().height);
     }
+    const bool useOverlayNormal = modernSky && overlayDetailNormalMap.loaded;
+    const bool useOverlayORM = modernSky && overlayDetailORMMap.loaded;
+    if (useOverlayNormal) overlayDetailNormalMap.bind(15);
+    if (useOverlayORM) overlayDetailORMMap.bind(13);
+    shader->setUniform("uOverlayDetailNormal", (int32_t)15);
+    shader->setUniform("uOverlayDetailORM", (int32_t)13);
+    shader->setUniform("uUseOverlayDetailNormal", (int32_t)useOverlayNormal);
+    shader->setUniform("uUseOverlayDetailORM", (int32_t)useOverlayORM);
     // Bind normal map if enabled and available
     if (Engine::instance().renderer().config().useNormalMap && normalTextures.size() >= 1 && normalTextures[0].loaded) {
         normalTextures[0].bind(10);
@@ -1247,9 +1542,21 @@ void Font::destroy() {
 void DTSShape::destroy() {
     for (auto& mesh : meshes) mesh.destroy();
     for (auto& texture : materialTextures) texture.destroy();
+    for (auto& texture : materialNormalMaps) texture.destroy();
+    for (auto& texture : materialModernBaseColorMaps) texture.destroy();
+    for (auto& texture : materialRoughnessMaps) texture.destroy();
+    for (auto& texture : materialORMMaps) texture.destroy();
+    for (auto& texture : materialWeatheringMaps) texture.destroy();
     for (auto& texture : lightmaps) texture.destroy();
     meshes.clear();
     materialTextures.clear();
+    materialNormalMaps.clear();
+    materialModernBaseColorMaps.clear();
+    materialRoughnessMaps.clear();
+    materialORMMaps.clear();
+    materialWeatheringMaps.clear();
+    materialRoughnessGreenChannel.clear();
+    materialCompanionMapsLoaded = false;
     materialSlots.clear();
     lightmaps.clear();
     interiorPlanes.clear();
@@ -1260,7 +1567,97 @@ void DTSShape::destroy() {
     collisionVerts.clear();
     collisionIndices.clear();
     cloakTextureOverride = nullptr;
+    nativeDTS = false;
+    isInterior = false;
+    hasDIFRockEdges = false;
+    difRockNormalsEnabled = false;
+    difRockNormalsAngle = -1.0f;
     loaded = false;
+}
+
+void DTSShape::refreshMaterialCompanionMaps(size_t slot) {
+    if (!materialCompanionMapsLoaded) return;
+    if (slot >= materialTextures.size()) return;
+    if (materialNormalMaps.size() < materialTextures.size()) materialNormalMaps.resize(materialTextures.size());
+    if (materialModernBaseColorMaps.size() < materialTextures.size()) materialModernBaseColorMaps.resize(materialTextures.size());
+    if (materialRoughnessMaps.size() < materialTextures.size()) materialRoughnessMaps.resize(materialTextures.size());
+    if (materialORMMaps.size() < materialTextures.size()) materialORMMaps.resize(materialTextures.size());
+    if (materialWeatheringMaps.size() < materialTextures.size()) materialWeatheringMaps.resize(materialTextures.size());
+    if (materialRoughnessGreenChannel.size() < materialTextures.size()) materialRoughnessGreenChannel.resize(materialTextures.size(), false);
+    if (materialRoughness.size() < materialTextures.size()) materialRoughness.resize(materialTextures.size(), 0.5f);
+    if (SDL_GL_GetCurrentContext()) {
+        materialNormalMaps[slot].destroy();
+        materialModernBaseColorMaps[slot].destroy();
+        materialRoughnessMaps[slot].destroy();
+        materialORMMaps[slot].destroy();
+        materialWeatheringMaps[slot].destroy();
+    }
+    materialRoughnessGreenChannel[slot] = false;
+    const auto& source = materialTextures[slot].resolvedAssetPath;
+    if (source.empty()) return;
+    auto& fs = Engine::instance().fs();
+    Renderer::loadTextureCompanionAsset(fs, source, "normal", materialNormalMaps[slot]);
+    Renderer::loadTextureCompanionAsset(fs, source, "basecolor", materialModernBaseColorMaps[slot]);
+    Renderer::loadTextureCompanionAsset(fs, source, "roughness", materialRoughnessMaps[slot]);
+    Renderer::loadTextureCompanionAsset(fs, source, "orm", materialORMMaps[slot]);
+    std::string profileText;
+    if (Renderer::readTextureRenderProfile(fs, source, profileText)) {
+        try {
+            const auto profile = won::Json::parse(profileText);
+            const auto* role = profile.find("treePaint");
+            const auto* atlas = profile.find("canopyAtlas");
+            if (role && role->isString()) {
+                const auto& value = role->asString();
+                const bool leaf = value == "foliage" || value == "crown" || value == "twigs" || value == "plant";
+                if (value == "bark") materialRoughness[slot] = 0.97f;
+                else if (leaf)
+                    materialRoughness[slot] = 0.94f;
+                else if (value == "wood") materialRoughness[slot] = 0.92f;
+                if (value == "wood" && materialRoughnessMaps[slot].loaded) {
+                    // MapGenius Oldwood packs displacement, perceptual
+                    // roughness, and cavity into RGB respectively.
+                    materialRoughnessGreenChannel[slot] = true;
+                    if (materialNormalMaps[slot].loaded)
+                        Renderer::loadTextureCompanionAsset(fs, source, "weathering", materialWeatheringMaps[slot]);
+                }
+                // Prefer UV-matched per-paint maps; use the shared atlas only
+                // when this material has no local baked surface companion.
+                if (leaf) {
+                    Texture leafRelief;
+                    if (Renderer::loadTextureCompanionAsset(fs, source, "relief", leafRelief)) {
+                        materialNormalMaps[slot].destroy();
+                        materialNormalMaps[slot] = std::move(leafRelief);
+                    }
+                }
+                if (leaf && !materialModernBaseColorMaps[slot].loaded)
+                    Renderer::loadTextureCompanionAsset(fs, source, "canopy", materialModernBaseColorMaps[slot]);
+                // `canopyAtlas` is authored for the replacement modern shape's
+                // UV layout. Legacy DTS keeps the per-material crops above.
+                if (leaf && !nativeDTS && atlas && atlas->isString() && !atlas->asString().empty()) {
+                    const std::string atlasPath = atlas->asString();
+                    if (!materialModernBaseColorMaps[slot].loaded)
+                        Renderer::loadTextureAsset(fs, (atlasPath + ".webp").c_str(),
+                                                   materialModernBaseColorMaps[slot]);
+                    if (!materialNormalMaps[slot].loaded)
+                        Renderer::loadTextureCompanionAsset(fs, source, "canopy-relief", materialNormalMaps[slot]);
+                    if (!materialNormalMaps[slot].loaded)
+                        Renderer::loadTextureAsset(fs, (atlasPath + "-relief.webp").c_str(), materialNormalMaps[slot]);
+                }
+            }
+        } catch (...) {}
+    }
+}
+
+void DTSShape::loadMaterialCompanionMaps() {
+    if (materialCompanionMapsLoaded || !Renderer::useModernMaterialMaps()) return;
+    materialNormalMaps.resize(materialTextures.size());
+    materialModernBaseColorMaps.resize(materialTextures.size());
+    materialRoughnessMaps.resize(materialTextures.size());
+    materialORMMaps.resize(materialTextures.size());
+    materialWeatheringMaps.resize(materialTextures.size());
+    materialRoughnessGreenChannel.resize(materialTextures.size(), false);
+    materialCompanionMapsLoaded = true;
+    for (size_t i = 0; i < materialTextures.size(); ++i) refreshMaterialCompanionMaps(i);
 }
 
 void Font::render(const char* text, float x, float y, const ColorF& color, float scale, bool exactColor, int maxChars) {
@@ -1435,13 +1832,19 @@ void Sky::reset() {
             if (layer.ebo) glDeleteBuffers(1, &layer.ebo);
         }
         emap.destroy();
-        for (auto& layer : cloudLayers) layer.texture.destroy();
+        for (auto& layer : cloudLayers) {
+            layer.texture.destroy();
+            layer.shapeMap.destroy();
+        }
     }
     cubemap = vao = vbo = 0;
     emap = {};
     cloudLayers.clear();
     windX = windY = 0.0f;
     fogVolumes.clear();
+    skyPaintCurve = {0.18f, 0.0f, 0.0f, 0.0f};
+    skyAllowsSyntheticSun = false;
+    skyHorizonMean = skyHorizonEast = skyHorizonNorth = {};
     stormFogOn=false;
     stormFogTransition=false;
     realFogEnabled=0;
@@ -1489,6 +1892,145 @@ void Sky::updateRealFog() {
         for (size_t i=0;i<std::min(worldFog.size(),fogVolumes.size());++i)
             worldFog[i].percentage=fogVolumes[i].percentage;
     }
+}
+
+static ColorF analyzeSkyPaint(const std::vector<uint8_t> facePixels[6],
+                              const int faceW[6], const int faceH[6]) {
+    constexpr int side = 24;
+    for (int face = 0; face < 6; ++face)
+        if (faceW[face] <= 0 || faceH[face] <= 0 ||
+            facePixels[face].size() < (size_t)faceW[face] * faceH[face] * 4)
+            return {0.18f, 0.0f, 0.0f, 0.0f};
+    std::vector<float> luminance((size_t)side * side * 3);
+    static constexpr int wallDmlFaces[4] = {1, 3, 0, 2}; // +X, -X, +Z, -Z
+    auto sample = [&](int face, float u, float v, int channel) {
+        const int w = faceW[face], h = faceH[face];
+        const float x = std::clamp(u * w - 0.5f, 0.0f, (float)w - 1.0f);
+        const float y = std::clamp(v * h - 0.5f, 0.0f, (float)h - 1.0f);
+        const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+        const int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+        const float tx = x - x0, ty = y - y0;
+        auto at = [&](int px, int py) { return facePixels[face][((size_t)py * w + px) * 4 + channel] / 255.0f; };
+        return (at(x0,y0) * (1.0f-tx) + at(x1,y0) * tx) * (1.0f-ty) +
+               (at(x0,y1) * (1.0f-tx) + at(x1,y1) * tx) * ty;
+    };
+    static constexpr float weights[3] = {0.2126f, 0.7152f, 0.0722f};
+    size_t out = 0;
+    auto append = [&](int face, float u, float v) {
+        float y = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const float s = sample(face, u, v, c);
+            const float linear = s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+            y += weights[c] * linear;
+        }
+        luminance[out++] = y;
+    };
+    // MapGenius meters the top face and the upper half of each wall, avoiding
+    // the artificial lower hemisphere and horizon band.
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x)
+            append(4, (x + 0.5f) / side, (y + 0.5f) / side);
+    for (int face : wallDmlFaces)
+        for (int y = 0; y < side / 2; ++y)
+            for (int x = 0; x < side; ++x)
+                append(face, (x + 0.5f) / side, ((y + 0.5f) / side) * 0.5f);
+    std::sort(luminance.begin(), luminance.end());
+    const float middle = luminance[(size_t)(luminance.size() * 0.50f)];
+    const float low = luminance[(size_t)(luminance.size() * 0.10f)];
+    const float high = luminance[(size_t)(luminance.size() * 0.90f)];
+    const float white = luminance[(size_t)(luminance.size() * 0.96f)];
+    const float span = std::min(1.0f, (white - middle) / std::max(0.08f, middle));
+    const float stops = span * std::min(0.7f, std::max(0.0f,
+        std::log2(1.05f / std::max(0.001f, white))));
+    const float subdued = 1.0f - std::min(1.0f, std::max(0.0f, (high - 0.24f) / 0.26f));
+    const float shadowDepth = 1.0f - std::min(1.0f, low / std::max(0.001f, middle));
+    return {std::max(0.025f, middle), std::min(1.0f, std::max(0.0f, (middle - 0.003f) / 0.107f)),
+            subdued * shadowDepth, stops};
+}
+
+static float skyByteLinear(uint8_t byte) {
+    const float s = byte / 255.0f;
+    return s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+}
+static float skyLinearSrgb(float x) {
+    x = std::max(0.0f, x);
+    return x <= 0.0031308f ? 12.92f*x : 1.055f*std::pow(x, 1.0f/2.4f)-0.055f;
+}
+static void fitSkyHorizon(const std::vector<uint8_t> pixels[6], const int widths[6], const int heights[6],
+                          Point3F& mean, Point3F& eastDelta, Point3F& northDelta) {
+    float faceColors[4][3]{};
+    static constexpr int dmlFaces[4] = {0, 2, 3, 1}; // north, south, west, east
+    for (int f=0; f<4; ++f) {
+        const int face=dmlFaces[f]; int count=0;
+        if (widths[face]<=0 || heights[face]<=0 || pixels[face].empty()) return;
+        for (int y=heights[face]/3; y<heights[face]/2-1; ++y)
+            for (int x=0; x<widths[face]; ++x) {
+                const size_t i=((size_t)y*widths[face]+x)*4;
+                for (int c=0;c<3;++c) faceColors[f][c]+=skyByteLinear(pixels[face][i+c]);
+                ++count;
+            }
+        if (!count) return;
+        for (float& channel:faceColors[f]) channel/=count;
+    }
+    float* m=&mean.x; float* e=&eastDelta.x; float* n=&northDelta.x;
+    for (int c=0;c<3;++c) {
+        const float north=skyLinearSrgb(faceColors[0][c]);
+        const float south=skyLinearSrgb(faceColors[1][c]);
+        const float west=skyLinearSrgb(faceColors[2][c]);
+        const float east=skyLinearSrgb(faceColors[3][c]);
+        m[c]=0.25f*(north+south+west+east);
+        e[c]=0.5f*(east-west);
+        n[c]=0.5f*(north-south);
+    }
+}
+
+// Avoid drawing a synthetic sun over a disc already present in the authored
+// cubemap. Sample the upper hemisphere at a fixed resolution and look for a
+// bright core with a darker compact surround.
+static bool skyHasPaintedSun(const std::vector<uint8_t> facePixels[6],
+                             const int faceW[6], const int faceH[6]) {
+    constexpr int side = 96;
+    static constexpr int faces[5] = {4, 0, 1, 2, 3};
+    float image[side * side * 3]{};
+    for (int f = 0; f < 5; ++f) {
+        const int face = faces[f];
+        if (faceW[face] <= 0 || faceH[face] <= 0 || facePixels[face].empty()) return true;
+        const int rows = f == 0 ? side : side / 2;
+        const int yOffset = f == 0 ? 0 : side + (f - 1) * (side / 2);
+        for (int y = 0; y < rows; ++y) for (int x = 0; x < side; ++x) {
+            const int sx = std::min(faceW[face] - 1, (int)((x + 0.5f) * faceW[face] / side));
+            const float v = f == 0 ? (y + 0.5f) / side : (y + 0.5f) / side * 0.5f;
+            const int sy = std::min(faceH[face] - 1, (int)(v * faceH[face]));
+            const size_t src = ((size_t)sy * faceW[face] + sx) * 4;
+            float luma = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float s = facePixels[face][src + c] / 255.0f;
+                const float linear = s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+                luma += linear * (c == 0 ? 0.2126f : c == 1 ? 0.7152f : 0.0722f);
+            }
+            image[(yOffset + y) * side + x] = luma;
+        }
+    }
+    auto ringPeak = [&](int x, int y, int top, int bottom, int radius) {
+        float peak = 0.0f; int count = 0;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            if (!dx && !dy) continue;
+            const int xx = x + dx * radius, yy = y + dy * radius;
+            if (xx < 0 || xx >= side || yy < top || yy >= bottom) continue;
+            peak = std::max(peak, image[yy * side + xx]); ++count;
+        }
+        return count >= 5 ? peak : 1.0f;
+    };
+    for (int f = 0; f < 5; ++f) {
+        const int top = f == 0 ? 0 : side + (f - 1) * (side / 2);
+        const int bottom = top + (f == 0 ? side : side / 2);
+        for (int y = top; y < bottom; ++y) for (int x = 0; x < side; ++x) {
+            const float core = image[y * side + x];
+            if (core >= 0.73f && ringPeak(x,y,top,bottom,2) < 0.76f*core &&
+                (ringPeak(x,y,top,bottom,5) < 0.65f*core || ringPeak(x,y,top,bottom,8) < 0.65f*core)) return true;
+        }
+    }
+    return false;
 }
 
 void Sky::load(const std::vector<std::string>& faces) {
@@ -1559,6 +2101,12 @@ void Sky::load(const std::vector<std::string>& faces) {
         }
     }
 
+    const ColorF replacementPaintCurve = analyzeSkyPaint(facePixels, faceW, faceH);
+    Point3F replacementHorizonMean{}, replacementHorizonEast{}, replacementHorizonNorth{};
+    fitSkyHorizon(facePixels, faceW, faceH, replacementHorizonMean,
+                  replacementHorizonEast, replacementHorizonNorth);
+    const bool replacementAllowsSun = replacementPaintCurve.g > 0.0f &&
+                                      !skyHasPaintedSun(facePixels, faceW, faceH);
     for (int i = 0; i < kMaxFaces; i++) {
         int size = maxSize > 0 ? maxSize : 256;
         if (!faceLoaded[i]) {
@@ -1598,6 +2146,11 @@ void Sky::load(const std::vector<std::string>& faces) {
 
     if (cubemap) glDeleteTextures(1, &cubemap);
     cubemap = replacement;
+    skyPaintCurve = replacementPaintCurve;
+    skyAllowsSyntheticSun = replacementAllowsSun;
+    skyHorizonMean = replacementHorizonMean;
+    skyHorizonEast = replacementHorizonEast;
+    skyHorizonNorth = replacementHorizonNorth;
     loaded = true;
     if (vao && vbo) return;
 
@@ -1619,7 +2172,9 @@ void Sky::load(const std::vector<std::string>& faces) {
     glEnableVertexAttribArray(0);
 }
 
-void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, bool modernLighting) {
+void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, bool modernLighting,
+                 int modernSkyMode, Point3F sunDirection, Point3F sunColor,
+                 Point3F solarColor, Point2F solarRadii) {
     const double weatherTime=Engine::instance().hasGame()?Engine::instance().game().gameTime():0.0;
     if (stormFogTransition&&stormFogDuration>0.0&&weatherTime-stormFogStartTime>=stormFogDuration) {
         stormFogTransition=false;
@@ -1651,7 +2206,43 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
     // is unavailable; do not leave the frame clear-color exposed.
     const bool drawCubemap = useSkyTextures && prefSkyOn && loaded && cubemap;
     shader->setUniform("uUseGradient", (int32_t)(drawCubemap ? 0 : 1));
-    shader->setUniform("uModernSky", (int32_t)(modernLighting && drawCubemap));
+    shader->setUniform("uModernSky", (int32_t)(modernLighting && drawCubemap && modernSkyMode >= 1));
+    shader->setUniform("uLitClouds", (int32_t)(modernLighting && drawCubemap && modernSkyMode >= 2 && skyPaintCurve.g > 0.0f));
+    shader->setUniform("uSkySunDir", sunDirection);
+    shader->setUniform("uSkySunColor", sunColor);
+    shader->setUniform("uSkyPaintCurve", skyPaintCurve);
+    shader->setUniform("uSkyAllowSun", (int32_t)(skyAllowsSyntheticSun && modernLighting && drawCubemap && modernSkyMode >= 2));
+    shader->setUniform("uSkySolarRadii", solarRadii);
+    shader->setUniform("uSkySolarColor", solarColor);
+    const auto& world = Engine::instance().game().world();
+    shader->setUniform("uSkyHorizonMean", skyHorizonMean);
+    shader->setUniform("uSkyHorizonEast", skyHorizonEast);
+    shader->setUniform("uSkyHorizonNorth", skyHorizonNorth);
+    auto* skySettings = Engine::instance().script().ts();
+    float horizonStrength = 0.5f;
+    if (skySettings) {
+        const auto value = skySettings->getGlobal("$pref::Torch::HorizonAtmosphere");
+        if (!value.toString().empty() && std::isfinite(value.toFloat()))
+            horizonStrength = std::clamp(value.toFloat(), 0.0f, 1.0f);
+    }
+    shader->setUniform("uHorizonPaintStrength", modernLighting && drawCubemap && modernSkyMode >= 2
+        ? horizonStrength * skyPaintCurve.g : 0.0f);
+    solarAirTransmission = {1.0f, 1.0f, 1.0f};
+    if (world.fog.enabled && skyPaintCurve.g > 0.0f && sunDirection.y > 0.0f && world.visibleDistance > 0.0f) {
+        const float haze = 1.0f - std::clamp(world.fog.distance / world.visibleDistance, 0.0f, 1.0f);
+        const float airMass = 1.0f / std::sqrt(0.0324f + sunDirection.y * sunDirection.y) - 1.0f / std::sqrt(1.0324f);
+        const float depth = horizonStrength * skyPaintCurve.g * haze * std::min(1.0f, 400.0f / world.visibleDistance) *
+                            (0.4f * std::max(0.0f, airMass));
+        const Point3F paint{
+            std::clamp(skyHorizonMean.x + skyHorizonEast.x*sunDirection.x + skyHorizonNorth.x*sunDirection.z,0.0f,1.0f),
+            std::clamp(skyHorizonMean.y + skyHorizonEast.y*sunDirection.x + skyHorizonNorth.y*sunDirection.z,0.0f,1.0f),
+            std::clamp(skyHorizonMean.z + skyHorizonEast.z*sunDirection.x + skyHorizonNorth.z*sunDirection.z,0.0f,1.0f)};
+        const float peak=std::max({0.1f,paint.x,paint.y,paint.z});
+        solarAirTransmission={std::exp(-depth*(1.7f-paint.x/peak)),
+                              std::exp(-depth*(1.7f-paint.y/peak)),
+                              std::exp(-depth*(1.7f-paint.z/peak))};
+    }
+    shader->setUniform("uSkySolarAirTransmission", solarAirTransmission);
     shader->setUniform("uGradTop", Point3F{solidColor.r, solidColor.g, solidColor.b});
     shader->setUniform("uGradBot", Point3F{solidColor.r, solidColor.g, solidColor.b});
     shader->setUniform("uFogColor", Point3F{fogColor.r, fogColor.g, fogColor.b});
@@ -1773,6 +2364,15 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
             cloudShader->setUniform("uFogBands", ColorF{h0, h1, a0, a1});
             cloudShader->setUniform("uSkyRadius", radius);
             cloudShader->setUniform("uCloudOpacity",cloudFade);
+            const bool modernClouds = modernLighting && drawCubemap && modernSkyMode >= 1;
+            cloudShader->setUniform("uModernSky", (int32_t)modernClouds);
+            cloudShader->setUniform("uLitClouds", (int32_t)(modernClouds && modernSkyMode >= 2 && skyPaintCurve.g > 0.0f));
+            cloudShader->setUniform("uCloudSunDir", sunDirection);
+            cloudShader->setUniform("uCloudSunColor", sunColor);
+            cloudShader->setUniform("uCloudPaintCurve", skyPaintCurve);
+            cloudShader->setUniform("uCloudShapeMap", (int32_t)1);
+            cloudShader->setUniform("uUpperCloudOpacity0", (int32_t)2);
+            cloudShader->setUniform("uUpperCloudOpacity1", (int32_t)3);
             // Cloud::updateCoord: offset += wind x speed x (elapsed ms / 32),
             // wrapped to [0, 1).
             const auto& game = Engine::instance().game();
@@ -1784,11 +2384,32 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
             if (windLength > 0.0f) { windU /= windLength; windV /= windLength; }
             else { windU = 1.0f; windV = 0.0f; }
             const float domeRadius = 0.95f * (visibleDistance > 0.0f ? visibleDistance : 500.0f);
+            cloudShader->setUniform("uCloudDomeRadius", domeRadius);
+            auto cloudOffset = [&](const CloudLayer& layer) {
+                float u = windU * layer.speed * ticks, v = windV * layer.speed * ticks;
+                u -= std::floor(u); v -= std::floor(v);
+                return Point2F{u, v};
+            };
 
             int cloudIndex = 0;
             for (auto& cloud : cloudLayers) {
                 if (cloudIndex++ >= prefCloudLayers) break;
                 if (!cloud.texture.loaded) continue;
+                cloud.texture.bind(0);
+                const bool hasShapeMap = cloud.shapeMap.loaded;
+                if (hasShapeMap) cloud.shapeMap.bind(1);
+                cloudShader->setUniform("uHasCloudShapeMap", (int32_t)hasShapeMap);
+                int upperCount = 0;
+                cloudShader->setUniform("uUpperCloudCount", (int32_t)0);
+                for (auto& upper : cloudLayers) {
+                    if (upper.height <= cloud.height || !upper.shapeMap.loaded || upperCount >= 2) continue;
+                    const Point2F offset = cloudOffset(upper);
+                    upper.shapeMap.bind(2 + upperCount);
+                    cloudShader->setUniform(upperCount == 0 ? "uUpperCloudLayer0" : "uUpperCloudLayer1",
+                        ColorF{upper.height - cloud.height, offset.x, offset.y, 0.0f});
+                    ++upperCount;
+                }
+                cloudShader->setUniform("uUpperCloudCount", (int32_t)upperCount);
                 if (!cloud.vao || cloud.builtRadius != domeRadius) {
                     // Torque layout: column along +Y, row along -X; Y-up here.
                     constexpr int Grid = 5;
@@ -1846,10 +2467,8 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
                     glEnableVertexAttribArray(2);
                     cloud.builtRadius = domeRadius;
                 }
-                float offsetU = windU * cloud.speed * ticks, offsetV = windV * cloud.speed * ticks;
-                offsetU -= std::floor(offsetU);
-                offsetV -= std::floor(offsetV);
-                cloudShader->setUniform("uUVOffset", Point3F{offsetU, offsetV, 0.0f});
+                const Point2F offset = cloudOffset(cloud);
+                cloudShader->setUniform("uUVOffset", Point3F{offset.x, offset.y, 0.0f});
                 cloud.texture.bind(0);
                 cloudShader->setUniform("uTexture", (int32_t)0);
                 glBindVertexArray(cloud.vao);
@@ -1867,11 +2486,52 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
     glDepthFunc((GLenum)depthFunc);
 }
 
-#if 0 // GLB is a diagnostic/interchange format, never a production asset path.
-bool DTSShape::loadGLB(const uint8_t* data, size_t size) {
+bool DTSShape::loadGLB(const uint8_t* data, size_t size,
+                       const std::vector<std::string>* sourceMaterialNames) {
     ::GLBMesh glb = ::loadGLB(data, size);
     if (glb.meshes.empty()) return false;
+    if (sourceMaterialNames) {
+        for (auto& material : glb.materials) {
+            if (material.resourcePath.empty() && material.treeMaterial >= 0 &&
+                (size_t)material.treeMaterial < sourceMaterialNames->size())
+                material.resourcePath = (*sourceMaterialNames)[(size_t)material.treeMaterial];
+        }
+    }
     meshes = std::move(glb.meshes);
+    // MapGenius tree GLBs replace a stock DTS draw but still need stable
+    // shape-space bounds for canopy sway and culling.
+    Point3F boundsMin{std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::infinity(),
+                      std::numeric_limits<float>::infinity()};
+    Point3F boundsMax{-std::numeric_limits<float>::infinity(),
+                      -std::numeric_limits<float>::infinity(),
+                      -std::numeric_limits<float>::infinity()};
+    for (const auto& mesh : meshes) {
+        for (const auto& vertex : mesh.vertices) {
+            const auto& p = vertex.pos;
+            if (!(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))) continue;
+            boundsMin.x = std::min(boundsMin.x, p.x);
+            boundsMin.y = std::min(boundsMin.y, p.y);
+            boundsMin.z = std::min(boundsMin.z, p.z);
+            boundsMax.x = std::max(boundsMax.x, p.x);
+            boundsMax.y = std::max(boundsMax.y, p.y);
+            boundsMax.z = std::max(boundsMax.z, p.z);
+        }
+    }
+    hasHeaderBounds = std::isfinite(boundsMin.x) && std::isfinite(boundsMin.y) &&
+                      std::isfinite(boundsMin.z) && std::isfinite(boundsMax.x) &&
+                      std::isfinite(boundsMax.y) && std::isfinite(boundsMax.z);
+    if (hasHeaderBounds) {
+        headerBoundsMin = boundsMin;
+        headerBoundsMax = boundsMax;
+        shapeCenter = {(boundsMin.x + boundsMax.x) * 0.5f,
+                       (boundsMin.y + boundsMax.y) * 0.5f,
+                       (boundsMin.z + boundsMax.z) * 0.5f};
+        shapeRadius = std::sqrt((boundsMax.x - shapeCenter.x) * (boundsMax.x - shapeCenter.x) +
+                                (boundsMax.y - shapeCenter.y) * (boundsMax.y - shapeCenter.y) +
+                                (boundsMax.z - shapeCenter.z) * (boundsMax.z - shapeCenter.z));
+        boundsValid = false;
+    }
     materialTextures = std::move(glb.textures);
 
     // ── Build material flags parallel to materialTextures ──
@@ -1898,35 +2558,17 @@ bool DTSShape::loadGLB(const uint8_t* data, size_t size) {
 
     if (needsResolution) {
         auto& fs = Engine::instance().fs();
-        static const char* exts[] = {".png", ".bm8", ".jpg", ".gif", ".bmp"};
 
         for (size_t i = 0; i < glb.materials.size(); i++) {
             auto& mat = glb.materials[i];
             if (mat.resourcePath.empty() || matToTex[i] >= 0) continue;
 
-            std::string texPath = "textures/" + mat.resourcePath;
-            for (auto& c : texPath) c = std::tolower(c);
-            std::vector<uint8_t> texData;
-            const char* matchedExt = nullptr;
-            for (auto* ext : exts) {
-                auto data = fs.read((texPath + ext).c_str());
-                if (!data.empty()) {
-                    texData = std::move(data);
-                    matchedExt = ext;
-                    break;
-                }
-            }
-
-            if (!texData.empty()) {
-                Texture tex;
-                if (matchedExt && std::strcmp(matchedExt, ".bm8") == 0)
-                    tex.loadBM8(texData.data(), texData.size());
-                else
-                    tex.load(texData.data(), texData.size());
-                if (tex.loaded) {
-                    matToTex[i] = (int)materialTextures.size();
-                    materialTextures.push_back(std::move(tex));
-                }
+            std::string texPath = mat.resourcePath;
+            if (!texPath.starts_with("textures/")) texPath = "textures/" + texPath;
+            Texture tex;
+            if (Renderer::loadTextureAsset(fs, texPath.c_str(), tex)) {
+                matToTex[i] = (int)materialTextures.size();
+                materialTextures.push_back(std::move(tex));
             }
         }
     }
@@ -1935,6 +2577,25 @@ bool DTSShape::loadGLB(const uint8_t* data, size_t size) {
     materialNames.clear();
     for (auto& mat : glb.materials)
         materialNames.push_back(mat.resourcePath);
+
+    // Embedded base-color images do not carry a filesystem path. Recover the
+    // matching source asset name so its declarative profile and PBR sidecars
+    // can still be discovered by the common companion loader.
+    {
+        auto& fs = Engine::instance().fs();
+        for (size_t i = 0; i < glb.materials.size(); ++i) {
+            const int textureIndex = i < matToTex.size() ? matToTex[i] : -1;
+            const auto& resource = glb.materials[i].resourcePath;
+            if (textureIndex < 0 || (size_t)textureIndex >= materialTextures.size() ||
+                !materialTextures[(size_t)textureIndex].resolvedAssetPath.empty() || resource.empty()) continue;
+            const std::string candidate = resource.starts_with("textures/") ? resource : "textures/" + resource;
+            Texture resolved;
+            if (Renderer::loadTextureAsset(fs, candidate.c_str(), resolved)) {
+                materialTextures[(size_t)textureIndex].resolvedAssetPath = resolved.resolvedAssetPath;
+                resolved.destroy();
+            }
+        }
+    }
 
     // Finalize material flags — one per slot in materialTextures
     materialFlags.resize(materialTextures.size(), 0);
@@ -1974,29 +2635,64 @@ bool DTSShape::loadGLB(const uint8_t* data, size_t size) {
     // GLB meshes are authored Y-up; no Z-up->Y-up conversion needed.
     upConvert = false;
 
+    loadMaterialCompanionMaps();
+
     loaded = true;
     return true;
 }
-#endif
 
 // DTS/DIF shape loader — parses Torque DTS binary or DIF interior format
 bool DTSShape::load(const uint8_t* data, size_t size) {
     if (!data || size < 12) return false;
+    // Companion GLBs are modern render replacements, not native Torque DTS
+    // geometry. Clear a previous load's format state before attempting one.
+    nativeDTS = false;
+    hasDIFRockEdges = false;
+    difRockNormalsEnabled = false;
+    difRockNormalsAngle = -1.0f;
+
+    // MapGenius modern shape companions are opt-in with modern lighting. Keep
+    // the authored DTS as the source of names, collision, and classic draws;
+    // the GLB is a render replacement only when it parses successfully.
+    if (Renderer::useModernTreeAssets() && !name.empty()) {
+        std::string source = name;
+        for (char& c : source) if (c == '\\') c = '/';
+        const size_t slash = source.find_last_of('/');
+        const std::string leaf = source.substr(slash == std::string::npos ? 0 : slash + 1);
+        const size_t dot = leaf.find_last_of('.');
+        if (dot != std::string::npos && dot > 0 && leaf.substr(dot) == ".dts") {
+            const std::string directory = slash == std::string::npos ? "" : source.substr(0, slash + 1);
+            const std::string companion = directory + "@" + leaf + "/" + leaf.substr(0, dot) + ".glb";
+            const auto bytes = Engine::instance().fs().read(companion.c_str());
+            if (!bytes.empty()) {
+                DTSLoadResult sourceShape = loadDTS(data, size, name.c_str());
+                const auto sourceMaterialNames = sourceShape.materialNames;
+                for (auto& texture : sourceShape.textures) texture.destroy();
+                if (loadGLB(bytes.data(), bytes.size(), &sourceMaterialNames)) return true;
+            }
+        }
+    }
 
     // DIF interiors: version 44 at offset 0 (or isInterior flag is set)
     uint32_t version = *(const uint32_t*)data;
     if (isInterior || version == 44) {
+        const bool interiorRock = profileEnablesInteriorRock(name);
+        const bool blendInteriorRock = profileBlendsInteriorRock(name);
         const bool skipGpu=!Engine::instance().hasRenderer()||!Engine::instance().renderer().isInitialized();
-        DIFLoadResult difResult = loadDIF(data,size,name.c_str(),skipGpu);
+        DIFLoadResult difResult = loadDIF(data,size,name.c_str(),skipGpu,interiorRock);
         if (difResult.loaded) {
             meshes = std::move(difResult.meshes);
             materialTextures = std::move(difResult.textures);
+            loadMaterialCompanionMaps();
             materialFlags = std::move(difResult.materialFlags);
             materialLightmapIndex = std::move(difResult.materialLightmapIndex);
             materialAlarmLightmapIndex = std::move(difResult.materialAlarmLightmapIndex);
             interiorLighting = std::move(difResult.lighting);
             lightmaps = std::move(difResult.lightmaps);
             materialNames = std::move(difResult.materialNames);
+            hasDIFRockEdges = blendInteriorRock;
+            difRockNormalsEnabled = false;
+            difRockNormalsAngle = -1.0f;
             collisionVerts = std::move(difResult.hullCollisionVerts);
             collisionIndices = std::move(difResult.hullCollisionIndices);
             details = difResult.details;
@@ -2030,6 +2726,7 @@ bool DTSShape::load(const uint8_t* data, size_t size) {
         defaultTransforms = std::move(dtsResult.defaultTransforms);
         defaultLocalTransforms = std::move(dtsResult.defaultLocalTransforms);
         materialTextures = std::move(dtsResult.textures);
+        loadMaterialCompanionMaps();
         materialFlags = std::move(dtsResult.materialFlags);
         materialReflectionAmount = std::move(dtsResult.materialReflectionAmount);
         lightmaps = std::move(dtsResult.lightmaps);
@@ -2249,8 +2946,6 @@ bool DTSShape::applySkin(const std::string& skinName) {
 
     auto& fs = Engine::instance().fs();
     bool anyReplaced = false;
-    static const char* exts[] = {".png", ".bm8", ".jpg", ".jpeg", ".gif", ".bmp", ".dds"};
-
     for (size_t i = 0; i < materialNames.size(); i++) {
         std::string matName = materialNames[i];
         if (matName.empty()) continue;
@@ -2291,38 +2986,21 @@ bool DTSShape::applySkin(const std::string& skinName) {
         // Try each candidate with the "textures/" prefix and each extension
         bool found = false;
         for (auto& cand : candidates) {
-            std::string basePath = "textures/" + cand;
-            for (auto* ext : exts) {
-                // Skins are applied again for every respawned ghost and each tries ~60 paths per material;
-                // a miss costs a path check plus an archive lookup, so both hits and misses are remembered.
-                static std::unordered_map<std::string, std::vector<uint8_t>> skinFiles;
-                const std::string path = basePath + ext;
-                auto cached = skinFiles.find(path);
-                if (cached == skinFiles.end()) cached = skinFiles.emplace(path, fs.read(path.c_str())).first;
-                const std::vector<uint8_t>& data = cached->second;
-                if (!data.empty()) {
-                    Texture tex;
-                    if (std::strcmp(ext, ".bm8") == 0)
-                        tex.loadBM8(data.data(), data.size());
-                    else
-                        tex.load(data.data(), data.size());
-                    if (tex.loaded) {
-                        // Find the texture slot for this material
-                        // materialNames[i] corresponds to the i-th material in the DTS/GLB
-                        // We need to find which texture slot it maps to
-                        // The material's own slot (DTS slots skip nothing, but older loaders compact them).
-                        const size_t slot = i < materialSlots.size() && materialSlots[i] >= 0
-                            ? (size_t)materialSlots[i] : i;
-                        if (slot < materialTextures.size()) {
-                            materialTextures[slot] = std::move(tex);
-                            anyReplaced = true;
-                            found = true;
-                            Console::instance().printf(LogLevel::Debug, "applySkin('%s'): material '%s' -> %s",
-                                                       skinName.c_str(), materialNames[i].c_str(), path.c_str());
-                            break;
-                        }
-                    }
+            const std::string path = "textures/" + cand;
+            Texture tex;
+            if (Renderer::loadTextureAsset(fs, path.c_str(), tex)) {
+                // Find the texture slot for this material. Older loaders can compact slots.
+                const size_t slot = i < materialSlots.size() && materialSlots[i] >= 0
+                    ? (size_t)materialSlots[i] : i;
+                if (slot < materialTextures.size()) {
+                    materialTextures[slot] = std::move(tex);
+                    refreshMaterialCompanionMaps(slot);
+                    anyReplaced = true;
+                    found = true;
+                    Console::instance().printf(LogLevel::Debug, "applySkin('%s'): material '%s' -> %s",
+                                               skinName.c_str(), materialNames[i].c_str(), path.c_str());
                 }
+                if (found) break;
             }
             if (found) break;
         }
@@ -2357,6 +3035,9 @@ struct MirroredFrontFace {
 
 void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int numOverrides) {
     try {
+    updateDIFRockNormals(*this);
+    const bool rockEdgeBlending = torchRockEdgesEnabled();
+    const float rockEdgeWidth = torchRockEdgeWidthScale();
     // renderAnimation mutates mesh frame/UV buffers; static draws must restore
     // the bind pose so an animated instance cannot contaminate the next draw.
     for (size_t mi = 0; mi < meshes.size(); ++mi) {
@@ -2463,6 +3144,11 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
             (int32_t)(isInterior && mesh.interiorOutsideVisible ? 1 : 0));
         if (shader && isInterior && modernInteriorDraw)
             shader->setUniform("uInteriorFixture", (int32_t)mesh.interiorFixture);
+        if (shader && isInterior)
+            shader->setUniform("uInteriorRockBlend", (int32_t)(mesh.interiorRockBlend && rockEdgeBlending && modernInteriorDraw));
+        if (shader) shader->setUniform("uRockEdgeWidth", rockEdgeWidth);
+        if (shader && isInterior)
+            shader->setUniform("uInteriorRockFamily", (int32_t)mesh.interiorRockFamily);
         if (mi < skins.size() && skins[mi].hasSkin) {
             updateSkinnedMesh(mesh, skins[mi], nodeWorld, defaultTransforms);
             r.setModel(baseModel);
@@ -2573,6 +3259,48 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
         }
         if (shader) shader->setUniform("uMetallic", metallic);
         if (shader) shader->setUniform("uRoughness", roughness);
+        const bool modernMaps = Renderer::useModernMaterialMaps();
+        if (modernMaps && !materialCompanionMapsLoaded) loadMaterialCompanionMaps();
+        auto* sceneTerrain = Engine::instance().game().world().terrain();
+        if (modernMaps && sceneTerrain && !sceneTerrain->terrainMacroNormalAttempted)
+            sceneTerrain->prepareModernSurfaceAtlas();
+        const bool useRockMacro = modernMaps && isInterior && mesh.interiorRockFamily > 0 &&
+                                  sceneTerrain && sceneTerrain->rockMacroNormal.loaded;
+        if (useRockMacro) sceneTerrain->rockMacroNormal.bind(14);
+        if (shader) shader->setUniform("uRockMacroNormal", (int32_t)14);
+        if (shader) shader->setUniform("uUseRockMacroNormal", (int32_t)useRockMacro);
+        const size_t surfaceSlot = mesh.materialIndex >= 0 ? (size_t)mesh.materialIndex : materialTextures.size();
+        const bool useNormalMap = modernMaps && surfaceSlot < materialNormalMaps.size() &&
+                                  materialNormalMaps[surfaceSlot].loaded;
+        const bool useBaseColorMap = modernMaps && surfaceSlot < materialModernBaseColorMaps.size() &&
+                                     materialModernBaseColorMaps[surfaceSlot].loaded;
+        const bool useRoughnessMap = modernMaps && surfaceSlot < materialRoughnessMaps.size() &&
+                                     materialRoughnessMaps[surfaceSlot].loaded;
+        const bool useORMMap = modernMaps && surfaceSlot < materialORMMaps.size() &&
+                               materialORMMaps[surfaceSlot].loaded;
+        const bool useWeatheringMap = modernMaps && surfaceSlot < materialWeatheringMaps.size() &&
+                                      materialWeatheringMaps[surfaceSlot].loaded;
+        if (shader && isInterior)
+            shader->setUniform("uInteriorRockFamily", (int32_t)(useNormalMap && useORMMap ? mesh.interiorRockFamily : 0));
+        if (useNormalMap) materialNormalMaps[surfaceSlot].bind(8);
+        if (useBaseColorMap) materialModernBaseColorMaps[surfaceSlot].bind(11);
+        if (useRoughnessMap) materialRoughnessMaps[surfaceSlot].bind(9);
+        if (useORMMap) materialORMMaps[surfaceSlot].bind(10);
+        if (useWeatheringMap) materialWeatheringMaps[surfaceSlot].bind(12);
+        if (shader) shader->setUniform("uShapeNormalMap", (int32_t)8);
+        if (shader) shader->setUniform("uShapeBaseColorMap", (int32_t)11);
+        if (shader) shader->setUniform("uShapeRoughnessMap", (int32_t)9);
+        if (shader) shader->setUniform("uShapeORMMap", (int32_t)10);
+        if (shader) shader->setUniform("uUseShapeNormalMap", (int32_t)useNormalMap);
+        if (shader) shader->setUniform("uUseShapeBaseColorMap", (int32_t)useBaseColorMap);
+        if (shader) shader->setUniform("uUseShapeRoughnessMap", (int32_t)useRoughnessMap);
+        if (shader) shader->setUniform("uUseShapeORMMap", (int32_t)useORMMap);
+        if (shader) shader->setUniform("uUseShapeWeatheringMap", (int32_t)useWeatheringMap);
+        if (shader) shader->setUniform("uShapeWeatheringMap", (int32_t)12);
+        const bool roughnessGreen = surfaceSlot < materialRoughnessGreenChannel.size() &&
+                                    materialRoughnessGreenChannel[surfaceSlot];
+        if (shader) shader->setUniform("uShapeRoughnessGreenChannel", (int32_t)roughnessGreen);
+        if (shader) shader->setUniform("uUseModernSurfaceMaps", (int32_t)(modernMaps && (useNormalMap || useRoughnessMap || useORMMap)));
         float reflectionAmount = 0.0f;
         if (materialReflectionAmount.empty())
             reflectionAmount = 1.0f;
@@ -2798,6 +3526,9 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
                                     const BlendThread* blends, int numBlends,
                                     int32_t detailLevel) {
     if (!loaded) return;
+    updateDIFRockNormals(*this);
+    const bool rockEdgeBlending = torchRockEdgesEnabled();
+    const float rockEdgeWidth = torchRockEdgeWidthScale();
 
     if (animationIndex < 0 || animationIndex >= (int)animations.size()) {
         render(detailLevel, overrides, numOverrides);
@@ -3242,6 +3973,11 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
             (int32_t)(isInterior && mesh.interiorOutsideVisible ? 1 : 0));
         if (shader && isInterior && modernInteriorDraw)
             shader->setUniform("uInteriorFixture", (int32_t)mesh.interiorFixture);
+        if (shader && isInterior)
+            shader->setUniform("uInteriorRockBlend", (int32_t)(mesh.interiorRockBlend && rockEdgeBlending && modernInteriorDraw));
+        if (shader) shader->setUniform("uRockEdgeWidth", rockEdgeWidth);
+        if (shader && isInterior)
+            shader->setUniform("uInteriorRockFamily", (int32_t)mesh.interiorRockFamily);
         // Apply skinned mesh deformation if needed
         if (mi < skins.size() && skins[mi].hasSkin) {
             updateSkinnedMesh(mesh, skins[mi], nodeWorld, defaultTransforms);
@@ -3362,6 +4098,48 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
         }
         if (shader) shader->setUniform("uMetallic", metallic);
         if (shader) shader->setUniform("uRoughness", roughness);
+        const bool modernMaps = Renderer::useModernMaterialMaps();
+        if (modernMaps && !materialCompanionMapsLoaded) loadMaterialCompanionMaps();
+        auto* sceneTerrain = Engine::instance().game().world().terrain();
+        if (modernMaps && sceneTerrain && !sceneTerrain->terrainMacroNormalAttempted)
+            sceneTerrain->prepareModernSurfaceAtlas();
+        const bool useRockMacro = modernMaps && isInterior && mesh.interiorRockFamily > 0 &&
+                                  sceneTerrain && sceneTerrain->rockMacroNormal.loaded;
+        if (useRockMacro) sceneTerrain->rockMacroNormal.bind(14);
+        if (shader) shader->setUniform("uRockMacroNormal", (int32_t)14);
+        if (shader) shader->setUniform("uUseRockMacroNormal", (int32_t)useRockMacro);
+        const size_t surfaceSlot = mesh.materialIndex >= 0 ? (size_t)mesh.materialIndex : materialTextures.size();
+        const bool useNormalMap = modernMaps && surfaceSlot < materialNormalMaps.size() &&
+                                  materialNormalMaps[surfaceSlot].loaded;
+        const bool useBaseColorMap = modernMaps && surfaceSlot < materialModernBaseColorMaps.size() &&
+                                     materialModernBaseColorMaps[surfaceSlot].loaded;
+        const bool useRoughnessMap = modernMaps && surfaceSlot < materialRoughnessMaps.size() &&
+                                     materialRoughnessMaps[surfaceSlot].loaded;
+        const bool useORMMap = modernMaps && surfaceSlot < materialORMMaps.size() &&
+                               materialORMMaps[surfaceSlot].loaded;
+        const bool useWeatheringMap = modernMaps && surfaceSlot < materialWeatheringMaps.size() &&
+                                      materialWeatheringMaps[surfaceSlot].loaded;
+        if (shader && isInterior)
+            shader->setUniform("uInteriorRockFamily", (int32_t)(useNormalMap && useORMMap ? mesh.interiorRockFamily : 0));
+        if (useNormalMap) materialNormalMaps[surfaceSlot].bind(8);
+        if (useBaseColorMap) materialModernBaseColorMaps[surfaceSlot].bind(11);
+        if (useRoughnessMap) materialRoughnessMaps[surfaceSlot].bind(9);
+        if (useORMMap) materialORMMaps[surfaceSlot].bind(10);
+        if (useWeatheringMap) materialWeatheringMaps[surfaceSlot].bind(12);
+        if (shader) shader->setUniform("uShapeNormalMap", (int32_t)8);
+        if (shader) shader->setUniform("uShapeBaseColorMap", (int32_t)11);
+        if (shader) shader->setUniform("uShapeRoughnessMap", (int32_t)9);
+        if (shader) shader->setUniform("uShapeORMMap", (int32_t)10);
+        if (shader) shader->setUniform("uUseShapeNormalMap", (int32_t)useNormalMap);
+        if (shader) shader->setUniform("uUseShapeBaseColorMap", (int32_t)useBaseColorMap);
+        if (shader) shader->setUniform("uUseShapeRoughnessMap", (int32_t)useRoughnessMap);
+        if (shader) shader->setUniform("uUseShapeORMMap", (int32_t)useORMMap);
+        if (shader) shader->setUniform("uUseShapeWeatheringMap", (int32_t)useWeatheringMap);
+        if (shader) shader->setUniform("uShapeWeatheringMap", (int32_t)12);
+        const bool roughnessGreen = surfaceSlot < materialRoughnessGreenChannel.size() &&
+                                    materialRoughnessGreenChannel[surfaceSlot];
+        if (shader) shader->setUniform("uShapeRoughnessGreenChannel", (int32_t)roughnessGreen);
+        if (shader) shader->setUniform("uUseModernSurfaceMaps", (int32_t)(modernMaps && (useNormalMap || useRoughnessMap || useORMMap)));
         float reflectionAmount = 0.0f;
         if (materialReflectionAmount.empty())
             reflectionAmount = 1.0f;

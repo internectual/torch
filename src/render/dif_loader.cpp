@@ -4,6 +4,7 @@
 #include "core/engine.h"
 #include "fs/file_system.h"
 #include "stb_image.h"
+#include "won/won_json.h"
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -106,27 +107,39 @@ static Texture resolveDIFTexture(const std::string& matName) {
         candidates.push_back(base);
     }
 
-    static const char* exts[] = {".png", ".bm8", ".jpg", ".jpeg", ".gif", ".bmp", ".tga", ".dds"};
     for (auto& cand : candidates) {
-        auto exactData = fs.read(cand.c_str());
-        if (!exactData.empty()) {
-            Texture exactTexture;
-            exactTexture.load(exactData.data(), exactData.size());
-            if (exactTexture.loaded)
-                return exactTexture;
-        }
-        for (auto* ext : exts) {
-            auto data = fs.read((cand + ext).c_str());
-            if (!data.empty()) {
-                if (strcmp(ext, ".bm8") == 0)
-                    tex.loadBM8(data.data(), data.size());
-                else
-                    tex.load(data.data(), data.size());
-                if (tex.loaded) return tex;
-            }
-        }
+        Texture candidate;
+        if (Renderer::loadTextureAsset(fs, cand.c_str(), candidate)) return candidate;
     }
     return tex;
+}
+
+static bool profileMarksExteriorFixture(const Texture& texture) {
+    if (texture.resolvedAssetPath.empty()) return false;
+    std::string text;
+    if (!Renderer::readTextureRenderProfile(Engine::instance().fs(), texture.resolvedAssetPath, text)) return false;
+    try {
+        const auto profile = won::Json::parse(text);
+        const auto* value = profile.find("exteriorFixture");
+        return profile.isObject() && value && value->isBool() && value->asBool();
+    } catch (...) {
+        return false;
+    }
+}
+
+static int profileInteriorRockFamily(const Texture& texture) {
+    if (texture.resolvedAssetPath.empty()) return 0;
+    std::string text;
+    if (!Renderer::readTextureRenderProfile(Engine::instance().fs(), texture.resolvedAssetPath, text)) return 0;
+    try {
+        const auto profile = won::Json::parse(text);
+        const auto* family = profile.find("rockFamily");
+        if (!profile.isObject() || !family || !family->isString()) return 0;
+        if (family->asString() == "badlands") return 1;
+        if (family->asString() == "lush") return 2;
+        if (family->asString() == "lava") return 3;
+    } catch (...) {}
+    return 0;
 }
 
 // ─── Interior Surface ────────────────────────────────────────────
@@ -621,6 +634,7 @@ static bool interiorToMeshes(DIFInterior& interior,
                               std::vector<Texture>& outLightmaps,
                               std::vector<std::string>& outMatNames,
                               bool skipGpu = false,
+                              bool enableRockSeams = false,
                               std::vector<float>* outCollVerts = nullptr,
                               std::vector<uint32_t>* outCollIndices = nullptr)
 {
@@ -785,6 +799,100 @@ static bool interiorToMeshes(DIFInterior& interior,
         return {0, 0};
     };
 
+    struct RockFace {
+        Point3F normal{};
+        std::vector<Point3F> points;
+        std::vector<Point2F> uvs;
+        std::array<std::vector<Point3F>, 3> charts;
+        uint8_t chartCount = 0;
+    };
+    std::vector<RockFace> rockFaces(interior.surfaces.size());
+    if (enableRockSeams) {
+        using PositionKey = std::array<int64_t, 3>;
+        using EdgeKey = std::pair<PositionKey, PositionKey>;
+        struct Side { size_t face; uint32_t a, b; PositionKey from; };
+        std::map<EdgeKey, std::vector<Side>> edges;
+        auto pointKey = [&](uint32_t id) {
+            const size_t o = (size_t)id * 3;
+            constexpr double scale = 10000.0;
+            return PositionKey{(int64_t)std::llround(interior.points[o] * scale),
+                               (int64_t)std::llround(interior.points[o+1] * scale),
+                               (int64_t)std::llround(interior.points[o+2] * scale)};
+        };
+        auto boundary = [](size_t count) {
+            std::vector<size_t> order{0};
+            for (size_t i=1; i<count; i+=2) order.push_back(i);
+            for (size_t i=(count-1)&~size_t(1); i>0; i-=2) order.push_back(i);
+            return order;
+        };
+        for (size_t fi=0; fi<interior.surfaces.size(); ++fi) {
+            const auto& surface = interior.surfaces[fi];
+            auto& face = rockFaces[fi];
+            face.normal = getPlaneNormal(surface.planeIndex);
+            for (uint32_t j=0; j<surface.windingCount && surface.windingStart+j<interior.windings.size(); ++j) {
+                const uint32_t id = interior.windings[surface.windingStart+j];
+                const size_t o = (size_t)id*3;
+                if (o+2>=interior.points.size()) continue;
+                Point3F p{interior.points[o],interior.points[o+1],interior.points[o+2]};
+                face.points.push_back(p); face.uvs.push_back(genUV(surface.texGenIndex,p));
+            }
+            for (auto& chart:face.charts) chart.resize(face.points.size(), Point3F{0,0,1});
+            if (face.points.size()!=surface.windingCount || face.points.size()<3) continue;
+            const auto order=boundary(face.points.size());
+            for (size_t i=0;i<order.size();++i) {
+                const uint32_t a=interior.windings[surface.windingStart+order[i]];
+                const uint32_t b=interior.windings[surface.windingStart+order[(i+1)%order.size()]];
+                if ((size_t)a*3+2>=interior.points.size() || (size_t)b*3+2>=interior.points.size()) continue;
+                auto ka=pointKey(a), kb=pointKey(b);
+                if (ka==kb) continue;
+                const EdgeKey key=ka<kb?EdgeKey{ka,kb}:EdgeKey{kb,ka};
+                edges[key].push_back({fi,a,b,ka});
+            }
+        }
+        auto uvAt=[&](size_t fi, Point3F p) { return genUV(interior.surfaces[fi].texGenIndex,p); };
+        for (const auto& [_, pair]:edges) {
+            if (pair.size()!=2) continue;
+            const auto& a=pair[0]; const auto& b=pair[1];
+            const auto& sa=interior.surfaces[a.face]; const auto& sb=interior.surfaces[b.face];
+            if (a.face==b.face || a.from==b.from || sa.textureIndex!=sb.textureIndex ||
+                ((sa.surfaceFlags^sb.surfaceFlags)&(1u<<4))) continue;
+            const size_t oa=(size_t)a.a*3, ob=(size_t)a.b*3;
+            Point3F p0{interior.points[oa],interior.points[oa+1],interior.points[oa+2]};
+            Point3F p1{interior.points[ob],interior.points[ob+1],interior.points[ob+2]};
+            Point2F d0{uvAt(a.face,p0).x-uvAt(b.face,p0).x,uvAt(a.face,p0).y-uvAt(b.face,p0).y};
+            Point2F d1{uvAt(a.face,p1).x-uvAt(b.face,p1).x,uvAt(a.face,p1).y-uvAt(b.face,p1).y};
+            const float wx=std::round((d0.x+d1.x)*0.5f), wy=std::round((d0.y+d1.y)*0.5f);
+            if (std::max(std::hypot(d0.x-wx,d0.y-wy),std::hypot(d1.x-wx,d1.y-wy))<=2.0f/256.0f) continue;
+            auto addChart=[&](const Side& side,const Side& neighbour) {
+                auto& face=rockFaces[side.face]; auto& other=rockFaces[neighbour.face];
+                if(face.chartCount>=3) return;
+                const size_t slot=face.chartCount++;
+                if(slot==3) return;
+                const size_t oa=(size_t)side.a*3, ob=(size_t)side.b*3;
+                Point3F start{interior.points[oa],interior.points[oa+1],interior.points[oa+2]};
+                Point3F end{interior.points[ob],interior.points[ob+1],interior.points[ob+2]};
+                Point3F along{end.x-start.x,end.y-start.y,end.z-start.z};
+                float len=std::sqrt(along.x*along.x+along.y*along.y+along.z*along.z); if(len<1e-6f)return;
+                along={along.x/len,along.y/len,along.z/len};
+                auto acrossFor=[&](Point3F n) { return Point3F{n.y*along.z-n.z*along.y,n.z*along.x-n.x*along.z,n.x*along.y-n.y*along.x}; };
+                Point3F across=acrossFor(face.normal), otherAcross=acrossFor(other.normal);
+                auto norm=[](Point3F& v){float l=std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);if(l>1e-6f){v.x/=l;v.y/=l;v.z/=l;}return l;};
+                if(norm(across)<1e-6f||norm(otherAcross)<1e-6f)return;
+                const Point2F u0=uvAt(side.face,start), u1=uvAt(side.face,{start.x+across.x,start.y+across.y,start.z+across.z});
+                const float rate=std::hypot(u1.x-u0.x,u1.y-u0.y);
+                std::vector<float> distances(face.points.size()); float maxDistance=0;
+                for(size_t i=0;i<face.points.size();++i){const auto&p=face.points[i];float dx=p.x-start.x,dy=p.y-start.y,dz=p.z-start.z;distances[i]=std::fabs(dx*across.x+dy*across.y+dz*across.z);maxDistance=std::max(maxDistance,distances[i]);}
+                const float width=std::min(6.0f/(256.0f*std::max(rate,1e-6f)),0.15f*maxDistance);
+                for(size_t i=0;i<face.points.size();++i){const auto&p=face.points[i];float dx=p.x-start.x,dy=p.y-start.y,dz=p.z-start.z;
+                    float alongD=dx*along.x+dy*along.y+dz*along.z, acrossD=dx*across.x+dy*across.y+dz*across.z;
+                    Point3F unfolded{start.x+along.x*alongD+otherAcross.x*acrossD,start.y+along.y*alongD+otherAcross.y*acrossD,start.z+along.z*alongD+otherAcross.z*acrossD};
+                    const auto uv=uvAt(neighbour.face,unfolded); face.charts[slot][i]={uv.x,uv.y,distances[i]/std::max(width,1e-6f)};
+                }
+            };
+            addChart(a,b); addChart(b,a);
+        }
+    }
+
     // Decode lightmap texgen for a surface
     // returns {genX[0..3], genY[0..3]} where [0]=x coefficient, [1]=y, [2]=z, [3]=offset
     auto decodeLMTexGen = [](uint16_t encoded, float offsetX, float offsetY) -> std::pair<float[4], float[4]> {
@@ -822,19 +930,34 @@ static bool interiorToMeshes(DIFInterior& interior,
         mesh.interiorZone = zone;
         mesh.interiorOutsideVisible = outsideVisible;
         const size_t material = interior.surfaces[surfIdxs.front()].textureIndex;
+        if (material < interior.matNames.size()) {
+            std::string materialName=interior.matNames[material];
+            for(char& c:materialName)c=(char)std::tolower((unsigned char)c);
+            const bool rockMaterial=materialName.find("rock")!=std::string::npos ||
+                materialName.find("brock")!=std::string::npos || materialName.find("drock")!=std::string::npos ||
+                materialName.find("prock")!=std::string::npos;
+            mesh.interiorRockBlend=enableRockSeams && rockMaterial;
+        }
+        if (texIdx >= 0 && (size_t)texIdx < outTextures.size())
+            mesh.interiorRockFamily=profileInteriorRockFamily(outTextures[(size_t)texIdx]);
         mesh.interiorFixture = material < interior.matNames.size() &&
             ModernInterior::fixtureMaterial(interior.matNames[material]);
+        if (material < matSlots.size() && matSlots[material].texIdx >= 0 &&
+            (size_t)matSlots[material].texIdx < outTextures.size())
+            mesh.interiorFixture = mesh.interiorFixture ||
+                profileMarksExteriorFixture(outTextures[(size_t)matSlots[material].texIdx]);
 
         struct VertKey {
             float x, y, z;
             float nx, ny, nz;
             float u, v;
             float u2, v2; // lightmap UV — must be unique per vertex too
+            int surface;
             bool operator==(const VertKey& o) const {
                 return fabsf(x-o.x)<1e-6f && fabsf(y-o.y)<1e-6f && fabsf(z-o.z)<1e-6f
                     && fabsf(nx-o.nx)<1e-4f && fabsf(ny-o.ny)<1e-4f && fabsf(nz-o.nz)<1e-4f
                     && fabsf(u-o.u)<1e-5f && fabsf(v-o.v)<1e-5f
-                    && fabsf(u2-o.u2)<1e-5f && fabsf(v2-o.v2)<1e-5f;
+                    && fabsf(u2-o.u2)<1e-5f && fabsf(v2-o.v2)<1e-5f && surface==o.surface;
             }
         };
         struct VertHash {
@@ -842,7 +965,7 @@ static bool interiorToMeshes(DIFInterior& interior,
                 size_t h1 = std::hash<float>()(k.x) ^ std::hash<float>()(k.y) ^ std::hash<float>()(k.z);
                 size_t h2 = std::hash<float>()(k.u) ^ std::hash<float>()(k.v);
                 size_t h3 = std::hash<float>()(k.u2) ^ std::hash<float>()(k.v2);
-                return h1 ^ (h2 << 1) ^ (h3 << 2);
+                return h1 ^ (h2 << 1) ^ (h3 << 2) ^ (std::hash<int>()(k.surface)<<3);
             }
         };
         std::unordered_map<VertKey, uint32_t, VertHash> vertMap;
@@ -873,7 +996,8 @@ static bool interiorToMeshes(DIFInterior& interior,
                         pos.x * lmGY[0] + pos.y * lmGY[1] + pos.z * lmGY[2] + lmGY[3]
                     };
 
-                    VertKey vk = {pos.x, pos.y, pos.z, normal.x, normal.y, normal.z, uv.x, uv.y, uv2.x, uv2.y};
+                    VertKey vk = {pos.x, pos.y, pos.z, normal.x, normal.y, normal.z, uv.x, uv.y, uv2.x, uv2.y,
+                                  enableRockSeams ? si : -1};
                     auto it = vertMap.find(vk);
                     uint32_t idx;
                     if (it != vertMap.end()) {
@@ -887,6 +1011,12 @@ static bool interiorToMeshes(DIFInterior& interior,
                         vert.uv = uv;
                         vert.uv2 = uv2;
                         vert.color = {1, 1, 1, 1};
+                        if (enableRockSeams) {
+                            const size_t corner=(size_t)j;
+                            vert.difRockChart0=rockFaces[(size_t)si].charts[0][corner];
+                            vert.difRockChart1=rockFaces[(size_t)si].charts[1][corner];
+                            vert.difRockChart2=rockFaces[(size_t)si].charts[2][corner];
+                        }
                         mesh.vertices.push_back(vert);
                     }
                     windVerts.push_back(idx);
@@ -1118,7 +1248,8 @@ static void buildInteriorLighting(const DIFInterior& interior, DIFLoadResult& re
 
 // ─── Main DIF Loader ──────────────────────────────────────────────
 
-DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool skipGpu) {
+DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool skipGpu,
+                      bool enableRockSeams) {
     DIFLoadResult result;
     if (!data || size < 12) return result;
 
@@ -1199,6 +1330,7 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
                           result.lightmaps,
                           result.materialNames,
                           skipGpu,
+                          enableRockSeams,
                           &result.hullCollisionVerts,
                           &result.hullCollisionIndices))
     {

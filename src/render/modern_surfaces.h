@@ -13,6 +13,12 @@ namespace ModernSurfaces {
 // slot. The 64-pixel border isolates all generated mips through level six.
 inline constexpr int Tile = 128, Slot = 256, Columns = 3, Layers = 6;
 inline constexpr int Width = Columns * Slot, Height = 2 * Slot;
+// MapGenius v1 `lush-surfaces.webp` is an 8x8 page sheet of 256px slices.
+// The final two profile-selected pages are lush and desert detail relief.
+inline constexpr int MapGeniusPage = 256, MapGeniusRows = 8;
+inline constexpr int MapGeniusFirstDetailSlice = 52;
+inline constexpr int MapGeniusDetailDepthSlice = 61;
+inline constexpr int MapGeniusSheetSize = 2048;
 
 inline std::string companionPath(const std::string& source, uint32_t crc) {
     char suffix[40];

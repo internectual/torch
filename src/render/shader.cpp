@@ -18,12 +18,18 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
 layout(location = 3) in vec4 aColor;
 layout(location = 4) in vec2 aUV2;
+layout(location = 5) in vec3 aDIFRockChart0;
+layout(location = 6) in vec3 aDIFRockChart1;
+layout(location = 7) in vec3 aDIFRockChart2;
+layout(location = 8) in vec4 aLeafDetail;
+layout(location = 9) in vec2 aBladeWind;
 
 uniform mat4 uProjection;
 uniform mat4 uView;
 uniform mat4 uModel;
 uniform vec3 uCamPos = vec3(0);
 uniform vec4 uModernCanopy; // world XZ displacement, base Y, inverse height
+uniform float uModernCanopyTime = 0.0;
 
 // Tribes 2 shape lighting (SceneObject::installLights), gamma space and
 // per vertex like the engine's fixed-function GL lights.
@@ -45,6 +51,9 @@ out vec2 vUV2;
 out vec4 vColor;
 out vec3 vWorldPos;
 out vec3 vShapeLight;
+out vec3 vDIFRockChart0;
+out vec3 vDIFRockChart1;
+out vec3 vDIFRockChart2;
 
 vec3 shapeLighting(vec3 n, vec3 position) {
     vec3 lighting;
@@ -80,11 +89,21 @@ void main() {
         // Fade the bend before the tree becomes a small, shimmering cutout.
         float nearCanopy = 1.0 - smoothstep(70.0, 155.0, length(worldPos.xyz - uCamPos));
         worldPos.xz += uModernCanopy.xy * sway * sway * nearCanopy;
+        if (aLeafDetail.w >= 0.0) {
+            float flex = clamp(0.025 * abs(aLeafDetail.z) + 0.7 * abs(aBladeWind.y), 0.0, 1.0);
+            float phase = 2.13 * uModernCanopyTime + aLeafDetail.z + aBladeWind.x;
+            float flutter = sin(phase + dot(worldPos.xz, vec2(0.31, 0.23)));
+            vec3 leafNormal = normalize(mat3(uModel) * aNormal);
+            worldPos.xyz += leafNormal * (0.014 * flex * flutter * nearCanopy);
+        }
     }
     gl_Position = uProjection * uView * worldPos;
     vNormal = mat3(uModel) * aNormal;
     vUV = aUV;
     vUV2 = aUV2;
+    vDIFRockChart0 = aDIFRockChart0;
+    vDIFRockChart1 = aDIFRockChart1;
+    vDIFRockChart2 = aDIFRockChart2;
     vColor = aColor;
     vWorldPos = worldPos.xyz;
     vec3 n = length(vNormal) > 1e-6 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
@@ -98,6 +117,9 @@ static const char* weatherGLSL = R"(
 uniform sampler2DShadow uShadowMap;
 uniform mat4 uShadowMatrix;
 uniform bool uShadowedFog;
+uniform float uFogShadowStrength = 1.0;
+uniform float uFogVariation = 0.5;
+uniform float uSunHazeStrength = 0.0;
 uniform float uWeatherWet;
 uniform vec3 uWeatherFlash;
 uniform vec3 uWeatherFlashOrigin;
@@ -129,8 +151,13 @@ vec3 weatherFogColor(vec3 source, vec3 camera, vec3 point, float opacity, float 
                                   fogSunAt(camera + 0.625 * ray) +
                                   fogSunAt(camera + 0.875 * ray));
         float inVolume = clamp(volume / max(0.001, opacity), 0.0, 1.0);
-        outColor *= 1.0 - (1.0 - visibility) * mix(0.29, 0.52, inVolume);
+        float noise = fract(sin(dot(point.xz + camera.xz * 0.37, vec2(12.9898, 78.233))) * 43758.5453);
+        float variation = mix(1.0, mix(0.65, 1.35, noise), clamp(uFogVariation, 0.0, 1.0));
+        float shadowAmount = (1.0 - visibility) * mix(0.29, 0.52, inVolume) *
+                             clamp(uFogShadowStrength, 0.0, 2.0) * variation;
+        outColor *= 1.0 - clamp(shadowAmount, 0.0, 0.9);
     }
+    outColor += uSunColor * (uSunHazeStrength * opacity * 0.025);
     return outColor + 0.75 * weatherFlashAt(mix(camera, point, 0.55));
 }
 
@@ -163,6 +190,9 @@ in vec2 vUV2;
 in vec4 vColor;
 in vec3 vWorldPos;
 in vec3 vShapeLight;
+in vec3 vDIFRockChart0;
+in vec3 vDIFRockChart1;
+in vec3 vDIFRockChart2;
 
 uniform sampler2D uTexture;
 uniform sampler2D uLightmap;
@@ -173,6 +203,11 @@ uniform bool uInterior = false;
 uniform bool uInteriorOutsideVisible = false;
 uniform bool uModernInterior = false;
 uniform bool uInteriorFixture = false;
+uniform float uExteriorLightmapFill = 1.0;
+uniform float uExteriorFixtureGlow = 0.5;
+uniform bool uInteriorRockBlend = false;
+uniform float uRockEdgeWidth = 1.0;
+uniform int uInteriorRockFamily = 0;
 uniform vec4 uInteriorGroundBounce = vec4(0.0); // RGB, sampled ground height
 uniform bool uUseEnvMap = false;
 uniform bool uSelfIlluminated = false;
@@ -227,6 +262,20 @@ uniform float uShadowStrength = 0.5;
 
 uniform float uMetallic = 0.0;
 uniform float uRoughness = 0.5;
+uniform bool uUseShapeNormalMap = false;
+uniform sampler2D uShapeNormalMap;
+uniform bool uUseShapeBaseColorMap = false;
+uniform sampler2D uShapeBaseColorMap;
+uniform bool uUseShapeRoughnessMap = false;
+uniform sampler2D uShapeRoughnessMap;
+uniform bool uShapeRoughnessGreenChannel = false;
+uniform bool uUseShapeWeatheringMap = false;
+uniform sampler2D uShapeWeatheringMap;
+uniform bool uUseShapeORMMap = false;
+uniform sampler2D uShapeORMMap;
+uniform bool uUseRockMacroNormal = false;
+uniform sampler2D uRockMacroNormal;
+uniform bool uUseModernSurfaceMaps = false;
 uniform bool uAlphaTest = false;
 uniform float uAlphaTestThreshold = 0.0001;
 uniform vec4 uModernCanopy;
@@ -240,6 +289,94 @@ uniform bool uDebugTexOnly = false;
 uniform bool uDebugLightmapContent = false;
 
 out vec4 FragColor;
+
+float interiorRockHash(vec2 p) {
+    vec3 h = fract(vec3(p.xyx) * vec3(0.1031, 0.11369, 0.13787));
+    h += dot(h, h.yzx + 19.19);
+    return fract((h.x + h.y) * h.z);
+}
+
+float interiorRockNoise(vec2 p) {
+    vec2 cell=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+    return mix(mix(interiorRockHash(cell),interiorRockHash(cell+vec2(1,0)),f.x),
+               mix(interiorRockHash(cell+vec2(0,1)),interiorRockHash(cell+vec2(1)),f.x),f.y);
+}
+
+vec3 interiorRockWeights() {
+    if (!uInterior || !uInteriorRockBlend) return vec3(0.0);
+    float width = max(uRockEdgeWidth, 0.001);
+    return 1.0 - smoothstep(vec3(0.0), vec3(width),
+        vec3(vDIFRockChart0.z, vDIFRockChart1.z, vDIFRockChart2.z));
+}
+
+vec3 shapeSurfaceNormal(vec3 geometricNormal) {
+    vec3 N = normalize(geometricNormal);
+    if (uUseShapeNormalMap) {
+        vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
+        vec3 weights=interiorRockWeights(), result=vec3(0.0);
+        float total=1.0+dot(weights,vec3(1.0));
+        vec2 uvs[4]=vec2[4](vUV,vDIFRockChart0.xy,vDIFRockChart1.xy,vDIFRockChart2.xy);
+        for(int i=0;i<4;++i){
+            float weight=i==0?1.0:weights[i-1]; if(weight<=0.0)continue;
+            vec2 duv1=dFdx(uvs[i]),duv2=dFdy(uvs[i]);
+            vec3 tangent=dp1*duv2.y-dp2*duv1.y, bitangent=-dp1*duv2.x+dp2*duv1.x;
+            if(dot(tangent,tangent)<1e-10||dot(bitangent,bitangent)<1e-10)continue;
+            vec3 tangentNormal=texture(uShapeNormalMap,uvs[i]).xyz*2.0-1.0;
+            result+=weight*normalize(mat3(normalize(tangent),normalize(bitangent),N)*tangentNormal);
+        }
+        N=normalize(result/total);
+    }
+    if(uUseRockMacroNormal && uInterior) {
+        vec3 base=normalize(geometricNormal);
+        vec3 axes=smoothstep(vec3(0.18),vec3(0.85),abs(base));
+        axes/=max(dot(axes,vec3(1.0)),1e-6);
+        vec3 p=vWorldPos/14.0, dx=dFdx(p), dy=dFdy(p), slope=vec3(0.0);
+        if(axes.x>0.0) {
+            vec3 n=textureGrad(uRockMacroNormal,p.zy,dx.zy,dy.zy).rgb*2.0-1.0;
+            slope.zy+=axes.x*n.xy/max(n.z,0.1);
+        }
+        if(axes.y>0.0) {
+            vec3 n=textureGrad(uRockMacroNormal,p.zx,dx.zx,dy.zx).rgb*2.0-1.0;
+            slope.zx+=axes.y*n.xy/max(n.z,0.1);
+        }
+        if(axes.z>0.0) {
+            vec3 n=textureGrad(uRockMacroNormal,p.xy,dx.xy,dy.xy).rgb*2.0-1.0;
+            slope.xy+=axes.z*n.xy/max(n.z,0.1);
+        }
+        vec3 tilt=slope-base*dot(slope,base);
+        float coverage=uInteriorRockBlend?0.75:1.0;
+        N=normalize(N+tilt*(0.34*coverage)*max(dot(N,base),0.0));
+    }
+    return N;
+}
+
+float shapeSurfaceRoughness() {
+    vec3 w=interiorRockWeights(); float total=1.0+dot(w,vec3(1.0));
+    float base=uUseShapeORMMap?texture(uShapeORMMap,vUV).g:uUseShapeRoughnessMap?(uShapeRoughnessGreenChannel?texture(uShapeRoughnessMap,vUV).g:texture(uShapeRoughnessMap,vUV).r):uRoughness;
+    float r0=uUseShapeORMMap?texture(uShapeORMMap,vDIFRockChart0.xy).g:uUseShapeRoughnessMap?(uShapeRoughnessGreenChannel?texture(uShapeRoughnessMap,vDIFRockChart0.xy).g:texture(uShapeRoughnessMap,vDIFRockChart0.xy).r):uRoughness;
+    float r1=uUseShapeORMMap?texture(uShapeORMMap,vDIFRockChart1.xy).g:uUseShapeRoughnessMap?(uShapeRoughnessGreenChannel?texture(uShapeRoughnessMap,vDIFRockChart1.xy).g:texture(uShapeRoughnessMap,vDIFRockChart1.xy).r):uRoughness;
+    float r2=uUseShapeORMMap?texture(uShapeORMMap,vDIFRockChart2.xy).g:uUseShapeRoughnessMap?(uShapeRoughnessGreenChannel?texture(uShapeRoughnessMap,vDIFRockChart2.xy).g:texture(uShapeRoughnessMap,vDIFRockChart2.xy).r):uRoughness;
+    float roughness=(base+w.x*r0+w.y*r1+w.z*r2)/total;
+    if(uUseShapeWeatheringMap) {
+        vec4 detail=texture(uShapeWeatheringMap,vUV*vec2(2.0,3.0));
+        roughness+=0.08*(detail.g-0.5)+0.04*(detail.b-0.5);
+    }
+    return clamp(roughness, 0.04, 1.0);
+}
+
+float shapeSurfaceMetallic() {
+    if(!uUseShapeORMMap)return clamp(uMetallic,0.0,1.0);
+    vec3 w=interiorRockWeights();float t=1.0+dot(w,vec3(1.0));
+    return clamp((texture(uShapeORMMap,vUV).b+w.x*texture(uShapeORMMap,vDIFRockChart0.xy).b+
+        w.y*texture(uShapeORMMap,vDIFRockChart1.xy).b+w.z*texture(uShapeORMMap,vDIFRockChart2.xy).b)/t,0.0,1.0);
+}
+
+float shapeSurfaceOcclusion() {
+    if(!uUseShapeORMMap)return 1.0;
+    vec3 w=interiorRockWeights();float t=1.0+dot(w,vec3(1.0));
+    return clamp((texture(uShapeORMMap,vUV).r+w.x*texture(uShapeORMMap,vDIFRockChart0.xy).r+
+        w.y*texture(uShapeORMMap,vDIFRockChart1.xy).r+w.z*texture(uShapeORMMap,vDIFRockChart2.xy).r)/t,0.0,1.0);
+}
 
 uniform float uFogRowBase = 0.0;
 uniform float uFogRowStep = 0.0;
@@ -312,7 +449,40 @@ float shadowPCF(vec4 shadowCoord) {
 
 void main() {
     vec4 texColor = uUseTexture ? texture(uTexture, vUV + uUVShift.xy) : vec4(1.0);
+    if (uUseTexture && uUseShapeBaseColorMap)
+        texColor = texture(uShapeBaseColorMap, vUV + uUVShift.xy);
     vec4 col = vColor * texColor * uTint;
+    if (uInterior && uInteriorRockBlend && uUseTexture) {
+        vec3 charts = vec3(vDIFRockChart0.z, vDIFRockChart1.z, vDIFRockChart2.z);
+        vec3 weights = 1.0 - smoothstep(vec3(0.0), vec3(max(uRockEdgeWidth, 0.001)), charts);
+        float total = 1.0 + dot(weights, vec3(1.0));
+        vec3 borrowed = vec3(0.0);
+        if (weights.x > 0.0) borrowed += weights.x * (uUseShapeBaseColorMap
+            ? texture(uShapeBaseColorMap, vDIFRockChart0.xy + uUVShift.xy).rgb
+            : texture(uTexture, vDIFRockChart0.xy + uUVShift.xy).rgb);
+        if (weights.y > 0.0) borrowed += weights.y * (uUseShapeBaseColorMap
+            ? texture(uShapeBaseColorMap, vDIFRockChart1.xy + uUVShift.xy).rgb
+            : texture(uTexture, vDIFRockChart1.xy + uUVShift.xy).rgb);
+        if (weights.z > 0.0) borrowed += weights.z * (uUseShapeBaseColorMap
+            ? texture(uShapeBaseColorMap, vDIFRockChart2.xy + uUVShift.xy).rgb
+            : texture(uTexture, vDIFRockChart2.xy + uUVShift.xy).rgb);
+        col.rgb = vColor.rgb * uTint.rgb * (texColor.rgb + borrowed) / total;
+    }
+    if (uModernInterior && uInteriorOutsideVisible && uInteriorRockFamily > 0 && uUseTexture) {
+        float mossFamily=uInteriorRockFamily==2?1.0:0.0;
+        float ledge=smoothstep(mix(0.60,0.30,mossFamily),mix(0.91,0.76,mossFamily),normalize(vNormal).y);
+        vec2 p=vWorldPos.xz+vWorldPos.y*vec2(0.12,-0.09);
+        float broad=interiorRockNoise(p*0.56);
+        float cushion=interiorRockNoise(p*3.2+1.7*broad);
+        float tufts=interiorRockNoise(p*7.0);
+        float edge=0.60*broad+0.32*cushion+0.08*tufts;
+        float deposit=ledge*smoothstep(0.50,0.70,edge);
+        vec3 soil=uInteriorRockFamily==3?vec3(0.25,0.20,0.17):
+                  uInteriorRockFamily==2?vec3(0.39,0.34,0.23):vec3(0.53,0.40,0.28);
+        vec3 green=mix(vec3(0.045,0.054,0.021),vec3(0.13,0.15,0.050),0.65*cushion+0.35*tufts);
+        vec3 finish=mix(soil,green,mossFamily);
+        col.rgb=mix(col.rgb,finish,deposit*(mossFamily>0.5?0.62:0.48));
+    }
     if (uDebugInterior) {
         FragColor = vec4(1.0, 0.0, 0.0, 1.0);
         return;
@@ -360,7 +530,7 @@ void main() {
         // Torque interior (.dif) formula — output = clamp(lighting * texture).
         // lighting = clamp(sceneLighting) + lightmap  (sceneLighting in gamma
         // space: sunColor*NdotL + ambient). Matches t2-mapper interiorMaterial.ts.
-        vec3 N = normalize(vNormal);
+        vec3 N = shapeSurfaceNormal(vNormal);
         vec3 L = normalize(uLightDir);
         float NdotL = max(dot(N, L), 0.0);
 
@@ -378,6 +548,8 @@ void main() {
         vec3 baked = vec3(0.0);
         if (uUseLightmap) {
             baked = texture(uLightmap, vUV2).rgb;
+            if (uModernInterior && uInteriorOutsideVisible)
+                baked *= clamp(uExteriorLightmapFill, 0.0, 2.0);
             lighting = clamp(lighting + baked, 0.0, 1.0);
         }
         if (uModernInterior && uInteriorOutsideVisible) {
@@ -390,6 +562,18 @@ void main() {
             lighting += uInteriorGroundBounce.rgb * reach * towardGround;
         }
         vec3 lit = clamp(lighting * col.rgb, 0.0, 1.0);
+        if (uUseModernSurfaceMaps) {
+            float metallic = shapeSurfaceMetallic();
+            lit *= mix(1.0, shapeSurfaceOcclusion(), 0.72);
+            vec3 V = normalize(uCamPos - vWorldPos);
+            vec3 Lh = normalize(uLightDir);
+            vec3 H = normalize(V + Lh);
+            float roughness = shapeSurfaceRoughness();
+            float exponent = mix(128.0, 3.0, roughness * roughness);
+            float specular = pow(max(dot(N, H), 0.0), exponent) * (1.0 - roughness) *
+                             mix(0.04, 0.65, metallic);
+            lit = min(lit + uSunColor * specular * max(dot(N, Lh), 0.0), vec3(1.0));
+        }
         if (uInteriorOutsideVisible) {
             lit = rainSurface(lit, N, vWorldPos, uCamPos, L, shadowFactor);
             lit += weatherFlashAt(vWorldPos) * col.rgb;
@@ -404,7 +588,7 @@ void main() {
                              0.8 * smoothstep(0.42, 0.85, peak - 0.60 * min(col.r, min(col.g, col.b))));
             float drive = max(baked.r, max(baked.g, baked.b));
             vec3 hue = mix(vec3(1.0), baked / max(drive, 0.001), 0.74);
-            lit = clamp(lit + col.rgb * hue * (0.37 * lens * smoothstep(0.04, 0.62, drive)), 0.0, 1.0);
+            lit = clamp(lit + col.rgb * hue * (0.74 * uExteriorFixtureGlow * lens * smoothstep(0.04, 0.62, drive)), 0.0, 1.0);
         }
 
         if (uFogEnabled) {
@@ -416,8 +600,25 @@ void main() {
     } else {
         // Tribes 2 shapes: interpolated gamma-space vertex lighting times
         // the texture, clamped. Shapes are never shadow-mapped.
-        vec3 N = normalize(vNormal);
+        vec3 N = shapeSurfaceNormal(vNormal);
         vec3 lit = clamp(vShapeLight * col.rgb, 0.0, 1.0);
+        if (uUseShapeNormalMap) {
+            float oldNdotL = max(dot(normalize(vNormal), normalize(uLightDir)), 0.16);
+            float newNdotL = max(dot(N, normalize(uLightDir)), 0.0);
+            lit *= clamp(newNdotL / oldNdotL, 0.0, 1.65);
+        }
+        if (uUseModernSurfaceMaps) {
+            float metallic = shapeSurfaceMetallic();
+            lit *= mix(1.0, shapeSurfaceOcclusion(), 0.72);
+            vec3 V = normalize(uCamPos - vWorldPos);
+            vec3 L = normalize(uLightDir);
+            vec3 H = normalize(V + L);
+            float roughness = shapeSurfaceRoughness();
+            float exponent = mix(128.0, 3.0, roughness * roughness);
+            float specular = pow(max(dot(N, H), 0.0), exponent) * (1.0 - roughness) *
+                             mix(0.04, 0.65, metallic);
+            lit = min(lit + uSunColor * specular * max(dot(N, L), 0.0), vec3(1.0));
+        }
         if (uModernCanopy.w > 0.0 && uAlphaTest && uUseTexture && uShapeLightMode != 1) {
             // Leaf cards get a little transmitted sun from behind or at a
             // grazing angle. The original texture and alpha remain intact.
@@ -432,7 +633,8 @@ void main() {
             vec2 envUV = vec2(R.x / m + 0.5, R.y / m + 0.5);
             vec4 env = texture(uEnvMap, envUV);
             float baseAlpha = uUseTexture ? texture(uTexture, vUV).a : 1.0;
-            float factor = clamp(baseAlpha * uReflectionAmount, 0.0, 1.0);
+            float roughness = shapeSurfaceRoughness();
+            float factor = clamp(baseAlpha * uReflectionAmount * (1.0 - roughness * roughness * 0.9), 0.0, 1.0);
             lit = mix(lit, env.rgb, factor);
         }
         if (uFogEnabled) {
@@ -466,6 +668,9 @@ uniform mat4 uModel;
 uniform bool uUseOverlayDetail = false;
 uniform float uSquareSize = 8.0;
 uniform float uViewportHeight = 1080.0;
+uniform float uTerrainStockReach = 1.0;
+uniform float uTerrainStockStart = 0.0;
+uniform bool uModernLighting = false;
 uniform vec3 uCamPos;
 uniform bool uFogEnabled = false;
 uniform float uFogStart = -1.0;
@@ -490,10 +695,14 @@ void main() {
     vDetailFade = 0.0;
     if (uUseOverlayDetail) {
         // dglProjectRadius(1, 1) with the viewport and projection scale.
-        float detailDistance = uSquareSize * uViewportHeight * uProjection[1][1] / 128.0
-            - floor(uSquareSize / 2.0);
+        float stockReach = uModernLighting ? uTerrainStockReach : 1.0;
+        float stockStart = uModernLighting ? uTerrainStockStart : 0.0;
+        float detailDistance = (uSquareSize * uViewportHeight * uProjection[1][1] / 128.0
+            - floor(uSquareSize / 2.0)) * stockReach;
         float dist = length(worldPos.xyz - uCamPos);
-        float fade = detailDistance > 0.0 ? clamp(1.0 - dist / detailDistance, 0.0, 1.0) : 0.0;
+        float fade = detailDistance > 0.0
+            ? clamp((1.0 - dist / detailDistance) / max(0.1, 1.0 - stockStart), 0.0, 1.0)
+            : 0.0;
         if (uFogEnabled) {
             float haze = (uFogEnd > uFogStart && dist >= uFogEnd) ? 1.0 : 0.0;
             if (uFogStart >= 0.0 && uFogEnd > uFogStart && dist > uFogStart && dist < uFogEnd) {
@@ -532,6 +741,10 @@ in float vDetailFade;
 uniform bool uUseOverlayDetail = false;
 uniform sampler2D uOverlayDetail;
 uniform vec3 uOverlayDetailTiling = vec3(1.0);
+uniform bool uUseOverlayDetailNormal = false;
+uniform sampler2D uOverlayDetailNormal;
+uniform bool uUseOverlayDetailORM = false;
+uniform sampler2D uOverlayDetailORM;
 uniform sampler2D uSplatMap;
 uniform sampler2D uSplatMap2;
 uniform bool uUseSplatMap2 = false;
@@ -550,12 +763,17 @@ uniform vec3 uAmbient = vec3(0.3);
 // TORCH_WEATHER_SHARED
 uniform bool uModernLighting = false;
 uniform vec3 uSkyFillTint;
+uniform float uHorizonAtmosphere = 0.5;
 uniform sampler2D uCloudShadowMap;
 uniform vec4 uCloudShadowProjection; // X/Z sun slope, plane height, inverse period
 uniform vec3 uCloudShadowOffset;
 uniform float uCloudShadowStrength;
 uniform sampler2D uSurfaceAtlas;
 uniform int uSurfaceMask;
+uniform sampler2D uTerrainMacroNormal;
+uniform bool uUseTerrainMacroNormal = false;
+uniform float uTerrainMacroNormalStrength = 1.0;
+uniform float uTerrainMacroNormalTiling = 4.0;
 uniform float uDetailTiling = 32.0;
 uniform float uDetailTiling0 = 32.0;
 uniform float uDetailTiling1 = 32.0;
@@ -563,6 +781,12 @@ uniform float uDetailTiling2 = 32.0;
 uniform float uDetailTiling3 = 32.0;
 uniform float uDetailTiling4 = 32.0;
 uniform float uDetailTiling5 = 32.0;
+uniform float uTerrainNormalStrength = 1.0;
+uniform float uTerrainParallaxStrength = 0.5;
+uniform float uTerrainDetailStrength = 0.5;
+uniform float uTerrainCrackStrength = 0.5;
+uniform float uTerrainReliefReach = 40.0;
+uniform float uTerrainReliefStart = 0.25;
 
 uniform bool uFogEnabled = false;
 uniform vec3 uFogColor = vec3(0.75, 0.8, 0.85);
@@ -663,6 +887,8 @@ vec4 terrainLayer(sampler2D layer, float weight, float tiling, int slot,
 
 void main() {
     vec4 base;
+    vec2 overlayUV = vUV * uOverlayDetailTiling.xy;
+    vec4 overlayDetail = uUseOverlayDetail ? texture(uOverlayDetail, overlayUV) : vec4(1.0);
     vec4 relief = vec4(0.0);
     float reliefFade = 0.0;
     if (uUseVertexColor) {
@@ -676,9 +902,12 @@ void main() {
         if (uSurfaceMask != 0) {
             vec3 toEye = uCamPos - vWorldPos;
             float distanceToEye = length(toEye);
-            reliefFade = 1.0 - smoothstep(18.0, 95.0, distanceToEye);
+            float reliefReach = max(8.0, uTerrainReliefReach);
+            reliefFade = 1.0 - smoothstep(reliefReach * uTerrainReliefStart,
+                                           reliefReach, distanceToEye);
             if (reliefFade > 0.0)
-                viewShift = vec2(toEye.x, -toEye.z) / max(abs(toEye.y), distanceToEye * 0.4 + 0.001);
+                viewShift = vec2(toEye.x, -toEye.z) / max(abs(toEye.y), distanceToEye * 0.4 + 0.001)
+                          * (0.023 * uTerrainParallaxStrength / 0.5);
         }
         base = terrainLayer(uDetail0, weights.r, uDetailTiling0, 0, uvDx, uvDy, reliefFade, viewShift, relief)
              + terrainLayer(uDetail1, weights.g, uDetailTiling1, 1, uvDx, uvDy, reliefFade, viewShift, relief)
@@ -694,6 +923,29 @@ void main() {
     }
 
     vec3 N = normalize(vNormal);
+    if (uModernLighting && uUseTerrainMacroNormal && uTerrainMacroNormalStrength > 0.0) {
+        // The MapGenius scan spans 90 metres at 1x. Its RG channels encode
+        // the broad slope for terrain's world Z/X projection.
+        vec2 frequency = vec2(uTerrainMacroNormalTiling / 90.0);
+        vec2 macroUV = vWorldPos.xz * frequency;
+        vec3 macro = textureGrad(uTerrainMacroNormal, macroUV,
+                                 dFdx(macroUV), dFdy(macroUV)).rgb * 2.0 - 1.0;
+        vec2 slope = macro.xy / max(macro.z, 0.1);
+        vec3 tilt = vec3(slope.y, 0.0, slope.x);
+        N = normalize(N + tilt * uTerrainMacroNormalStrength * uTerrainNormalStrength);
+    }
+    float detailWeight = clamp(vDetailFade * overlayDetail.a, 0.0, 1.0);
+    if (uUseOverlayDetailNormal && detailWeight > 0.0) {
+        vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
+        vec2 duv1 = dFdx(overlayUV), duv2 = dFdy(overlayUV);
+        vec3 tangent = dp1 * duv2.y - dp2 * duv1.y;
+        vec3 bitangent = -dp1 * duv2.x + dp2 * duv1.x;
+        if (dot(tangent, tangent) > 1e-10 && dot(bitangent, bitangent) > 1e-10) {
+            vec3 T = normalize(tangent), B = normalize(bitangent);
+            vec3 mapN = texture(uOverlayDetailNormal, overlayUV).xyz * 2.0 - 1.0;
+            N = normalize(mix(N, normalize(mat3(T, B, N) * mapN), detailWeight * 0.65));
+        }
+    }
     if (uUseNormalMap) {
         vec3 nMap = texture(uNormal0, vUV).rgb * 2.0 - 1.0;
         N = normalize(N + nMap * 0.5);
@@ -716,7 +968,7 @@ void main() {
         // add a restrained fill tinted by the mission's horizon colour.
         float skyFacing = clamp(0.5 + 0.5 * N.y, 0.0, 1.0);
         vec3 ambient = uAmbient * mix(0.70, 1.0, skyFacing)
-                     + clamp(uSkyFillTint, 0.0, 1.0) * (0.20 * skyFacing);
+                     + clamp(uSkyFillTint, 0.0, 1.0) * (0.40 * uHorizonAtmosphere * skyFacing);
         float sunThroughCloud = 1.0;
         if (uCloudShadowStrength > 0.0) {
             vec2 atCloud = vWorldPos.xz + uCloudShadowProjection.xy *
@@ -732,18 +984,33 @@ void main() {
             vec3 right = vec3(1.0, 0.0, 0.0);
             vec3 forward = vec3(0.0, 0.0, -1.0);
             vec3 bend = right * relief.x + forward * relief.y;
-            vec3 detailedN = normalize(N + 0.45 * (bend - dot(bend, N) * N));
+            vec3 detailedN = normalize(N + 0.45 * uTerrainNormalStrength * (bend - dot(bend, N) * N));
             float localSun = max(dot(detailedN, sunDir), 0.0);
             // The stock lightmap already contains baked shadows and N.L.
             // Modulate only its existing light, never lift a baked shadow.
             details = clamp(1.0 + (localSun - ndotl) / max(ndotl, 0.32)
-                                 + 0.28 * relief.w - 0.07 * relief.z, 0.55, 1.45);
+                                 + 0.28 * relief.w * (uTerrainDetailStrength / 0.5)
+                                 - 0.07 * relief.z * (uTerrainCrackStrength / 0.5), 0.55, 1.45);
             vec3 halfVector = normalize(sunDir + normalize(uCamPos - vWorldPos + vec3(0.0, 0.001, 0.0)));
-            details += max(-relief.z, 0.0) * pow(max(dot(detailedN, halfVector), 0.0), 18.0) * 0.35;
+            details += max(-relief.z, 0.0) * (uTerrainCrackStrength / 0.5)
+                     * pow(max(dot(detailedN, halfVector), 0.0), 18.0) * 0.35;
         }
         lighting = ambient + (lighting - uAmbient) * (sunThroughCloud * details);
     }
+    if (uUseOverlayDetailORM && detailWeight > 0.0) {
+        vec3 orm = texture(uOverlayDetailORM, overlayUV).rgb;
+        lighting *= mix(1.0, orm.r, detailWeight * 0.65);
+    }
     vec3 lit = base.rgb * lighting;
+    if (uModernLighting && uUseOverlayDetailORM && detailWeight > 0.0) {
+        vec3 orm = texture(uOverlayDetailORM, overlayUV).rgb;
+        float roughness = clamp(orm.g, 0.05, 1.0);
+        float metallic = clamp(orm.b, 0.0, 1.0);
+        vec3 H = normalize(sunDir + normalize(uCamPos - vWorldPos + vec3(0.0, 0.001, 0.0)));
+        float specular = pow(max(dot(N, H), 0.0), mix(128.0, 4.0, roughness * roughness)) *
+                         (1.0 - roughness) * mix(0.025, 0.25, metallic);
+        lit += uSunColor * specular * max(dot(N, sunDir), 0.0) * detailWeight;
+    }
     lit = rainSurface(lit, N, vWorldPos, uCamPos, sunDir, 1.0);
     lit += weatherFlashAt(vWorldPos) * base.rgb;
     if (uFogEnabled) {
@@ -760,8 +1027,7 @@ void main() {
     }
     // The detail pass draws after fog with DST_COLOR, ONE_MINUS_SRC_ALPHA.
     if (uUseOverlayDetail) {
-        vec4 detail = texture(uOverlayDetail, vUV * uOverlayDetailTiling.xy);
-        lit *= detail.rgb * vDetailFade + vec3(1.0 - detail.a * vDetailFade);
+        lit *= overlayDetail.rgb * vDetailFade + vec3(1.0 - overlayDetail.a * vDetailFade);
     }
     // The light pass draws last, onto the fogged, detailed ground.
     lit = min(lit + projectedLightDiscs(vWorldPos), 1.0);
@@ -800,6 +1066,18 @@ uniform vec3 uFogColor = vec3(0.5);
 uniform vec4 uFogBands = vec4(0.0, 60.0, 0.0, 0.0);
 uniform float uSkyRadius = 1.0;
 uniform bool uModernSky = false;
+uniform bool uLitClouds = false;
+uniform vec3 uSkySunDir = vec3(0.5, 0.8, 0.6);
+uniform vec3 uSkySunColor = vec3(1.0);
+uniform vec4 uSkyPaintCurve = vec4(0.18, 0.0, 0.0, 0.0);
+uniform bool uSkyAllowSun = false;
+uniform vec2 uSkySolarRadii = vec2(0.00465, 0.055);
+uniform vec3 uSkySolarColor = vec3(1.0);
+uniform vec3 uSkySolarAirTransmission = vec3(1.0);
+uniform vec3 uSkyHorizonMean = vec3(0.0);
+uniform vec3 uSkyHorizonEast = vec3(0.0);
+uniform vec3 uSkyHorizonNorth = vec3(0.0);
+uniform float uHorizonPaintStrength = 0.0;
 uniform float uSkyFlash = 0.0;
 uniform vec2 uSkyRotation = vec2(1.0, 0.0); // cos, sin of the box's turn about up
 out vec4 FragColor;
@@ -831,6 +1109,60 @@ float skyFogAlpha(vec3 direction) {
     return mix(a0, a1, clamp(t, 0.0, 1.0));
 }
 
+vec3 skySrgbToLinear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+vec3 skyLinearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055,
+               step(vec3(0.0031308), c));
+}
+vec3 exposeSkyPaint(vec3 rgb, float cosSun, bool litMode) {
+    if (uSkyPaintCurve.y == 0.0) return rgb;
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    float pivot = uSkyPaintCurve.x;
+    float shadows = 1.0 - smoothstep(0.0, pivot, y);
+    vec3 fillTint = mix(vec3(1.0), rgb / max(y, 0.015), 0.4);
+    rgb = mix(rgb, pivot * fillTint, shadows * uSkyPaintCurve.y * uSkyPaintCurve.z * 0.48);
+    float knee = 0.86;
+    if (litMode) {
+        float brightPaint = smoothstep(pivot, pivot + max(0.16, 1.15 * pivot), y);
+        float sunward = smoothstep(0.20, 0.96, cosSun) *
+                        min(1.0, dot(uSkySunColor, vec3(0.2126, 0.7152, 0.0722)));
+        float stops = uSkyPaintCurve.a + sunward * mix(1.9, 0.32, uSkyPaintCurve.b);
+        rgb *= exp2(stops * uSkyPaintCurve.y * brightPaint);
+        knee = 0.72;
+    } else {
+        float highlights = smoothstep(pivot, pivot + max(0.09, 0.65 * pivot), y);
+        float gain = exp2(uSkyPaintCurve.y * highlights * mix(0.32, -0.38, uSkyPaintCurve.z));
+        float peak = max(rgb.r, max(rgb.g, rgb.b));
+        rgb *= gain / (1.0 + min(peak, 1.0) * (gain - 1.0));
+    }
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float excess = max(peak - knee, 0.0);
+    return rgb * ((knee + excess / (1.0 + excess / (1.0 - knee))) / max(peak, knee));
+}
+
+vec3 syntheticSolarRadiance(vec3 ray, vec3 paintedSky) {
+    if (!uSkyAllowSun || uSkyPaintCurve.y <= 0.0 || uSkySunDir.y <= 0.0 ||
+        max(max(uSkySolarColor.r, uSkySolarColor.g), uSkySolarColor.b) <= 0.0) return vec3(0.0);
+    vec3 sun = normalize(uSkySunDir);
+    float d2 = dot(ray - sun, ray - sun);
+    float cover = clamp(1.0 - max(max(paintedSky.r, paintedSky.g), paintedSky.b), 0.0, 1.0);
+    float overcast = smoothstep(0.13, 0.62, uSkyPaintCurve.b);
+    float haloRadius = uSkySolarRadii.y * mix(1.0, 2.8, overcast);
+    float halo = 0.34 * cover * exp2(-1.65 * d2 / max(haloRadius * haloRadius, 1e-8)) +
+                 0.10 * cover * exp2(-0.5 * d2 / max(haloRadius * haloRadius, 1e-8));
+    float disc = 0.0;
+    if (uSkySolarRadii.x > 0.0) {
+        float pixel = max(0.00001, length(fwidth(ray)) * 0.5);
+        float mask = 1.0 - smoothstep(uSkySolarRadii.x - pixel,
+                                      uSkySolarRadii.x + pixel, sqrt(d2));
+        disc = 5.0 * mask * cover * cover * (1.0 - overcast);
+    }
+    return uSkySolarColor * uSkySolarAirTransmission * uSkyPaintCurve.y * (disc + halo);
+}
+
 void main() {
     vec3 dir = normalize(vWorldDir);
     if (uUseGradient) {
@@ -842,10 +1174,40 @@ void main() {
         vec3 boxDir = vec3(uSkyRotation.x * dir.x - uSkyRotation.y * dir.z, dir.y,
                            uSkyRotation.y * dir.x + uSkyRotation.x * dir.z);
         FragColor = texture(uSkybox, boxDir);
-        // Keep the original paint and raise midtones without clipping clouds.
-        if (uModernSky) FragColor.rgb += 0.30 * FragColor.rgb * (1.0 - FragColor.rgb);
+        if (uModernSky && uSkyPaintCurve.y > 0.0) {
+            vec3 rgb = skySrgbToLinear(FragColor.rgb);
+            rgb = exposeSkyPaint(rgb, dot(dir, normalize(uSkySunDir)), uLitClouds);
+            rgb += syntheticSolarRadiance(dir, rgb);
+            if (uLitClouds) {
+            float peak = max(rgb.r, max(rgb.g, rgb.b));
+            float floorColor = min(rgb.r, min(rgb.g, rgb.b));
+            float luminance = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+            float cloudMask = (1.0 - smoothstep(0.08, 0.35, peak - floorColor)) *
+                              smoothstep(0.48, 0.82, luminance);
+            float sunFacing = pow(max(dot(dir, normalize(uSkySunDir)), 0.0), 1.6);
+                rgb = min(rgb + uSkySunColor * cloudMask * uSkyPaintCurve.y * (0.025 + 0.13 * sunFacing), vec3(1.0));
+            }
+            FragColor.rgb = skyLinearToSrgb(rgb);
+        }
     }
-    FragColor.rgb = mix(FragColor.rgb, uFogColor, skyFogAlpha(dir));
+    vec3 fogPaint = uFogColor;
+    if (uHorizonPaintStrength > 0.0) {
+        vec3 paintedHorizon = clamp(uSkyHorizonMean + uSkyHorizonEast * dir.x +
+                                    uSkyHorizonNorth * dir.z, 0.0, 1.0);
+        float mu = clamp(dot(dir, normalize(uSkySunDir)), -1.0, 1.0);
+        float forward = max(mu, 0.0);
+        float lobe = forward * forward * forward;
+        // Match MapGenius's painted horizon anchor and its forward aerosol
+        // glow. The finite air mass keeps the glow bounded at grazing rays.
+        vec3 air = uFogColor + clamp(paintedHorizon - uFogColor, -0.26, 0.32);
+        float phase = inversesqrt(max(0.2025, 1.3025 - 1.1 * mu));
+        float aerosol = 0.091125 * phase * phase * phase;
+        vec3 sunThroughAir = uSkySunColor * sqrt(max(uSkySolarAirTransmission, vec3(0.0)));
+        air += (1.0 - clamp(air, 0.0, 1.0)) * sunThroughAir *
+               (0.70 * mix(aerosol, forward * lobe, 0.35));
+        fogPaint = mix(uFogColor, air, clamp(uHorizonPaintStrength, 0.0, 1.0));
+    }
+    FragColor.rgb = mix(FragColor.rgb, fogPaint, skyFogAlpha(dir));
     if (uSkyFlash > 0.0) FragColor.rgb += uSkyFlash * vec3(0.83, 0.91, 1.0);
 }
 )";
@@ -929,6 +1291,19 @@ uniform vec3 uFogColor;
 uniform vec4 uFogBands = vec4(0.0, 60.0, 0.0, 0.0);
 uniform float uSkyRadius = 1.0;
 uniform float uCloudOpacity = 1.0;
+uniform bool uModernSky = false;
+uniform bool uLitClouds = false;
+uniform vec4 uCloudPaintCurve = vec4(0.18, 0.0, 0.0, 0.0);
+uniform bool uHasCloudShapeMap = false;
+uniform sampler2D uCloudShapeMap;
+uniform int uUpperCloudCount = 0;
+uniform sampler2D uUpperCloudOpacity0;
+uniform sampler2D uUpperCloudOpacity1;
+uniform vec4 uUpperCloudLayer0 = vec4(0.0);
+uniform vec4 uUpperCloudLayer1 = vec4(0.0);
+uniform float uCloudDomeRadius = 1.0;
+uniform vec3 uCloudSunDir = vec3(0.5, 0.8, 0.6);
+uniform vec3 uCloudSunColor = vec3(1.0);
 out vec4 FragColor;
 // Sky::calcBans / renderBans: the view ray against the 16-sided strip
 // (rings h0 at alpha 1, h1 at alpha0) and the fan to the apex (alpha1),
@@ -957,12 +1332,112 @@ float skyFogAlpha(vec3 direction) {
     return mix(a0, a1, clamp(t, 0.0, 1.0));
 }
 
+vec3 cloudSrgbToLinear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+vec3 cloudLinearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055,
+               step(vec3(0.0031308), c));
+}
+vec3 exposeCloudPaint(vec3 rgb, float cosSun, bool litMode) {
+    if (uCloudPaintCurve.y == 0.0) return rgb;
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    float pivot = uCloudPaintCurve.x;
+    float shadows = 1.0 - smoothstep(0.0, pivot, y);
+    vec3 fillTint = mix(vec3(1.0), rgb / max(y, 0.015), 0.4);
+    rgb = mix(rgb, pivot * fillTint, shadows * uCloudPaintCurve.y * uCloudPaintCurve.z * 0.48);
+    float knee = 0.86;
+    if (litMode) {
+        float brightPaint = smoothstep(pivot, pivot + max(0.16, 1.15 * pivot), y);
+        float sunward = smoothstep(0.20, 0.96, cosSun) *
+                        min(1.0, dot(uCloudSunColor, vec3(0.2126, 0.7152, 0.0722)));
+        float stops = uCloudPaintCurve.a + sunward * mix(1.9, 0.32, uCloudPaintCurve.z);
+        rgb *= exp2(stops * uCloudPaintCurve.y * brightPaint);
+        knee = 0.72;
+    } else {
+        float highlights = smoothstep(pivot, pivot + max(0.09, 0.65 * pivot), y);
+        float gain = exp2(uCloudPaintCurve.y * highlights * mix(0.32, -0.38, uCloudPaintCurve.z));
+        float peak = max(rgb.r, max(rgb.g, rgb.b));
+        rgb *= gain / (1.0 + min(peak, 1.0) * (gain - 1.0));
+    }
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    float excess = max(peak - knee, 0.0);
+    return rgb * ((knee + excess / (1.0 + excess / (1.0 - knee))) / max(peak, knee));
+}
+
 void main() {
     // GL_MODULATE with white vertex colour: texture x vertex alpha.
     vec4 tex = texture(uTexture, vUV);
     // The fog bands draw over the clouds (walls -> clouds -> strip/fan);
     // blending toward the fog colour by the band alpha reproduces that.
-    vec3 color = mix(tex.rgb, uFogColor, skyFogAlpha(normalize(vEyeRay)));
+    vec3 paintedCloud = tex.rgb;
+    vec3 rgb = cloudSrgbToLinear(paintedCloud);
+    if (uLitClouds) {
+        if (uHasCloudShapeMap) {
+            vec4 shape = texture(uCloudShapeMap, vUV);
+            vec2 shoulder = (shape.rg * 255.0 - 128.0) / 127.0;
+            vec2 sunUv = normalize(uCloudSunDir).xz * vec2(1.0, -1.0);
+            float reliefContrast = mix(1.0, 0.48, smoothstep(0.12, 0.34, uCloudPaintCurve.x));
+            float facing = dot(shoulder, sunUv) * reliefContrast;
+            float bank = shape.b;
+            float density = shape.a;
+            float body = smoothstep(0.08, 0.76, bank) * smoothstep(0.02, 0.62, density);
+            float forward = max(0.0, dot(normalize(vEyeRay), normalize(uCloudSunDir)));
+            float backlight = forward * forward;
+            vec3 direct = uCloudPaintCurve.y * clamp(sqrt(max(uCloudSunColor, vec3(0.0))), 0.0, 1.0);
+            float relief = facing * mix(0.75, 2.8, body) - 0.42 * body;
+            vec3 lit = rgb * exp2(relief * direct);
+            float thinEdge = max(0.0, facing) * mix(0.31, 0.11, body) +
+                             0.46 * max(0.0, tex.a - bank);
+            float sun = 1.0;
+            vec3 point = vEyeRay / max(uCloudDomeRadius, 0.001);
+            float separation = clamp(2.0 * (1.0 - max(abs(point.x), abs(point.z))), 0.0, 1.0);
+            vec3 sunDir = normalize(uCloudSunDir);
+            if (uUpperCloudCount > 0) {
+                vec4 layer = uUpperCloudLayer0;
+                vec3 hit = point + sunDir * (layer.x * separation / max(sunDir.y, 0.08));
+                float cover = 1.0 - smoothstep(0.5, 0.98, length(hit.xz));
+                float opacity = texture(uUpperCloudOpacity0, hit.xz * vec2(2.0, -2.0) + layer.yz).a;
+                sun *= 1.0 - cover * opacity;
+            }
+            if (uUpperCloudCount > 1) {
+                vec4 layer = uUpperCloudLayer1;
+                vec3 hit = point + sunDir * (layer.x * separation / max(sunDir.y, 0.08));
+                float cover = 1.0 - smoothstep(0.5, 0.98, length(hit.xz));
+                float opacity = texture(uUpperCloudOpacity1, hit.xz * vec2(2.0, -2.0) + layer.yz).a;
+                sun *= 1.0 - cover * opacity;
+            }
+            float texel = 1.0 / 64.0;
+            vec4 nearFold = texture(uCloudShapeMap, vUV + sunUv * texel);
+            vec4 farFold = texture(uCloudShapeMap, vUV + 3.0 * sunUv * texel);
+            float ridge = max(nearFold.a - density, 0.65 * (farFold.b - bank));
+            vec2 uphill = (128.0 - 255.0 * nearFold.rg) / 127.0;
+            ridge += 0.45 * max(0.0, dot(uphill, sunUv));
+            sun *= 1.0 - 0.70 * smoothstep(0.02, 0.40, ridge) * smoothstep(0.06, 0.52, density);
+            vec3 fillTint = mix(vec3(0.80, 0.87, 1.0), cloudSrgbToLinear(uFogColor), 0.25);
+            float forwardLobe = backlight * backlight;
+            float scatter = (0.12 + 0.55 * forwardLobe) * (1.0 - density) +
+                            (0.60 + 2.8 * forwardLobe) * thinEdge;
+            vec3 shaded = rgb * 0.48 + fillTint * (0.10 * uCloudPaintCurve.x);
+            rgb = mix(lit, shaded, (1.0 - sun * sun) * direct);
+            rgb += fillTint * uCloudPaintCurve.x * uCloudPaintCurve.y * body *
+                   (0.21 + 0.48 * reliefContrast * dot(shoulder, shoulder));
+            rgb += fillTint * uCloudPaintCurve.x * uCloudPaintCurve.y * max(facing, 0.0) *
+                   body * (0.55 + 0.85 * sun);
+            scatter += body * max(facing, 0.0) * (1.45 + 0.35 * forwardLobe);
+            rgb += (0.48 + 0.55 * rgb) * scatter * uCloudSunColor * uCloudPaintCurve.y * sun * sun;
+        } else {
+            float sunFacing = pow(max(dot(normalize(vEyeRay), normalize(uCloudSunDir)), 0.0), 1.6);
+            float cloudBody = smoothstep(0.04, 0.8, tex.a) * vAlpha;
+            rgb = min(rgb * (1.0 + 0.10 * cloudBody) +
+                      uCloudSunColor * cloudBody * (0.025 + 0.12 * sunFacing), vec3(1.0));
+        }
+    }
+    if (uModernSky && uCloudPaintCurve.y > 0.0)
+        rgb = exposeCloudPaint(rgb, dot(normalize(vEyeRay), normalize(uCloudSunDir)), uLitClouds);
+    paintedCloud = cloudLinearToSrgb(rgb);
+    vec3 color = mix(paintedCloud, uFogColor, skyFogAlpha(normalize(vEyeRay)));
     FragColor = vec4(color, tex.a * vAlpha * uCloudOpacity);
 }
 )";
@@ -1040,16 +1515,38 @@ in vec3 vWorldPos;
 uniform float uSeconds;
 uniform sampler2D uBaseTexture;
 uniform sampler2D uEnvMap;
+uniform vec3 uSunColor = vec3(1.0);
 uniform bool uUseEnvMap;
 uniform float uEnvIntensity;
 // TORCH_WEATHER_SHARED
 uniform bool uModernWater;
+uniform int uWaterBank = 0;
 uniform float uModernSeconds;
 uniform bool uReflectSky;
 uniform samplerCube uWaterSky;
 uniform vec2 uReflectionRotation;
+uniform vec3 uWaterSunDir = vec3(0.0, 1.0, 0.0);
+uniform vec3 uWaterSolarColor = vec3(0.0);
+uniform vec3 uWaterSolarAirTransmission = vec3(1.0);
+uniform vec4 uWaterSkyPaintCurve = vec4(0.18, 0.0, 0.0, 0.0);
+uniform vec2 uWaterSolarRadii = vec2(0.00465, 0.055);
+uniform bool uWaterAllowSolar = false;
 uniform bool uUseShoreHeights;
 uniform sampler2D uShoreHeights;
+uniform sampler2D uRippleNormal;
+uniform sampler2D uShoreDebris;
+uniform sampler2D uShoreFoam;
+uniform sampler2D uSwampFilm;
+uniform sampler2D uSwampNormal;
+uniform sampler2D uFloatingLeaves;
+uniform sampler2D uFloatingSlopes;
+uniform bool uRippleNormalEnabled = false;
+uniform bool uShoreDebrisEnabled = false;
+uniform bool uShoreFoamEnabled = false;
+uniform bool uSwampFilmEnabled = false;
+uniform bool uSwampNormalEnabled = false;
+uniform bool uFloatingLeavesEnabled = false;
+uniform bool uFloatingSlopesEnabled = false;
 uniform vec3 uTerrainGrid;
 uniform vec2 uHeightDecode;
 uniform vec4 uShoreBounds;
@@ -1095,12 +1592,44 @@ vec2 rotate(vec2 p, float degrees) {
     float a = radians(degrees), c = cos(a), s = sin(a);
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
+vec3 waterSkyDirection(vec3 d) {
+    return vec3(uReflectionRotation.x*d.x-uReflectionRotation.y*d.z,d.y,
+                uReflectionRotation.y*d.x+uReflectionRotation.x*d.z);
+}
+float waterSolarOpening(vec3 sun) {
+    if (!uWaterAllowSolar || sun.y <= 0.0) return 1.0;
+    vec3 axis = abs(sun.y) < 0.95 ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0);
+    vec3 right = normalize(cross(axis,sun));
+    vec3 up = normalize(cross(sun,right));
+    vec3 a=(right+up)*(0.5*uWaterSolarRadii.x);
+    vec3 b=(right-up)*(0.5*uWaterSolarRadii.x);
+    float aa=texture(uWaterSky,waterSkyDirection(normalize(sun+a))).a;
+    float ab=texture(uWaterSky,waterSkyDirection(normalize(sun-a))).a;
+    float ba=texture(uWaterSky,waterSkyDirection(normalize(sun+b))).a;
+    float bb=texture(uWaterSky,waterSkyDirection(normalize(sun-b))).a;
+    // Opaque legacy sky faces carry no cloud mask; keep their sun opening clear.
+    if (min(min(aa,ab),min(ba,bb)) > 0.995) return 1.0;
+    vec4 clear=1.0-clamp(vec4(aa,ab,ba,bb),0.0,1.0);
+    return 0.25*dot(clear,clear);
+}
+vec3 waterSolarGlow(vec3 ray, float cloudCover, float opening) {
+    if (!uWaterAllowSolar || uWaterSolarRadii.y <= 0.0 || uWaterSunDir.y <= 0.0) return vec3(0.0);
+    vec3 sun=normalize(uWaterSunDir);
+    float d2=dot(ray-sun,ray-sun);
+    float cover=clamp(cloudCover,0.0,1.0), clear=1.0-cover;
+    float overcast=smoothstep(0.13,0.62,uWaterSkyPaintCurve.b);
+    float radius=uWaterSolarRadii.y*mix(1.0,2.8,overcast);
+    float r2=d2/max(radius*radius,1e-8);
+    float veil=4.0*cover*clear;
+    float halo=opening*(0.34*clear*exp2(-1.65*r2)+(0.10*clear+0.46*veil)*exp2(-0.5*r2));
+    return uWaterSolarColor*uWaterSolarAirTransmission*uWaterSkyPaintCurve.y*halo;
+}
 float terrainHeight(ivec2 cell) {
     vec2 bytes = floor(texelFetch(uShoreHeights, cell, 0).rg * 255.0 + 0.5);
     return uHeightDecode.x + dot(bytes, vec2(256.0, 1.0)) * (uHeightDecode.y / 65535.0);
 }
 
-float shoreCoverage(vec2 worldXZ) {
+float shoreCoverage(vec2 worldXZ, out float shoreDepth) {
     ivec2 dim = textureSize(uShoreHeights, 0);
     vec2 grid = vec2(worldXZ.x - uTerrainGrid.x, uTerrainGrid.y - worldXZ.y) / uTerrainGrid.z;
     ivec2 cell = ivec2(mod(floor(grid), vec2(dim)));
@@ -1115,12 +1644,12 @@ float shoreCoverage(vec2 worldXZ) {
         ? (f.x >= f.y ? a + (b-a)*f.x + (d-b)*f.y : a + (c-a)*f.y + (d-c)*f.x)
         : (f.x + f.y <= 1.0 ? a + (b-a)*f.x + (c-a)*f.y :
                              d + (c-d)*(1.0-f.x) + (b-d)*(1.0-f.y));
-    float depth = uSurfaceZ - ground;
-    float aa = max(fwidth(depth), 0.04);
+    shoreDepth = uSurfaceZ - ground;
+    float aa = max(fwidth(shoreDepth), 0.04);
     bool inside = all(greaterThanEqual(worldXZ, uShoreBounds.xy)) &&
                   all(lessThan(worldXZ, uShoreBounds.zw));
-    return inside ? cellMask * smoothstep(-aa, aa, depth) *
-                    (1.0 - smoothstep(0.2, uShoreWidth, depth)) : 0.0;
+    return inside ? cellMask * smoothstep(-aa, aa, shoreDepth) *
+                    (1.0 - smoothstep(0.2, uShoreWidth, shoreDepth)) : 0.0;
 }
 
 void main() {
@@ -1151,22 +1680,77 @@ void main() {
         float bandA = farFade * (1.0 - smoothstep(0.25, 1.1, fwidth(waveA)));
         float bandB = farFade * (1.0 - smoothstep(0.25, 1.1, fwidth(waveB)));
         vec3 N = normalize(vec3(0.055 * cos(waveA) * bandA, 1.0, 0.038 * sin(waveB) * bandB));
+        vec2 detailUV=p*0.045+vec2(uModernSeconds*0.009,-uModernSeconds*0.006);
+        if(uRippleNormalEnabled) {
+            vec2 ripple=texture(uRippleNormal,detailUV).rg*2.0-1.0;
+            N=normalize(N+vec3(ripple.x,0.0,ripple.y)*0.025*farFade);
+        }
+        if(uWaterBank==1&&uSwampNormalEnabled) {
+            vec2 marshNormal=texture(uSwampNormal,detailUV*0.58).rg*2.0-1.0;
+            N=normalize(N+vec3(marshNormal.x,0.0,marshNormal.y)*0.045*farFade);
+        }
         if (uReflectSky) {
             vec3 R = reflect(-V, N);
             R.y = max(R.y, 0.025);
-            vec3 skyRay = vec3(uReflectionRotation.x * R.x - uReflectionRotation.y * R.z, R.y,
-                               uReflectionRotation.y * R.x + uReflectionRotation.x * R.z);
-            vec3 sky = texture(uWaterSky, skyRay).rgb;
+            vec3 skyRay = waterSkyDirection(R);
+            vec4 skyPaint = texture(uWaterSky, skyRay);
+            float solarOpening = waterSolarOpening(normalize(uWaterSunDir));
+            float cloudCover = skyPaint.a > 0.995 ? 0.0 : skyPaint.a;
+            vec3 sky = skyPaint.rgb + waterSolarGlow(R, cloudCover, solarOpening);
             sky += 0.30 * sky * (1.0 - sky);
             float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
             float reflectance = (0.045 + 0.59 * pow(grazing, 5.0)) * sqrt(uOpacity);
+            if (uWaterBank == 1) reflectance *= 0.78;
             color = mix(color, sky, reflectance);
             keep *= 1.0 - reflectance;
+            float directSun = pow(max(dot(R, normalize(uWaterSunDir)), 0.0), 96.0);
+            float sunVisible = 1.0 - cloudCover;
+            color += uWaterSolarColor * uWaterSolarAirTransmission *
+                     (directSun * solarOpening * sunVisible * 0.35 * sqrt(max(uOpacity, 0.0)));
         }
         if (uUseShoreHeights) {
             float swash = 0.7 + 0.3 * sin(p.x * 0.47 + p.y * 0.63 + uModernSeconds * 1.25);
-            float shallow = shoreCoverage(p) * 0.30 * swash * sqrt(uOpacity);
-            vec3 tint = mix(0.5 * (t1a.rgb + t1b.rgb), vec3(0.72, 0.80, 0.76), 0.45);
+            float depth;
+            float coverage = shoreCoverage(p, depth);
+            float shallow = coverage * 0.30 * swash * sqrt(uOpacity);
+            vec3 bankTint = uWaterBank == 1 ? vec3(0.34, 0.43, 0.31)
+                          : uWaterBank == 2 ? vec3(0.78, 0.68, 0.49)
+                          : uWaterBank == 3 ? vec3(0.67, 0.58, 0.43)
+                          : vec3(0.72, 0.80, 0.76);
+            float band = 0.0;
+            if (uWaterBank == 2 || uWaterBank == 3) {
+                float sediment = fract(max(depth, 0.0) * (uWaterBank == 2 ? 2.1 : 1.35)
+                                     + sin(p.x * 0.19 + p.y * 0.13) * 0.12);
+                band = (1.0 - smoothstep(0.02, 0.12, min(sediment, 1.0 - sediment)))
+                     * (1.0 - smoothstep(uShoreWidth * 0.72, uShoreWidth, max(depth, 0.0)));
+            }
+            if (uWaterBank == 1) {
+                float marsh = 0.5 + 0.5 * sin(p.x * 0.31 + sin(p.y * 0.23) * 2.0);
+                bankTint = mix(bankTint, vec3(0.20, 0.31, 0.20), marsh * 0.32);
+                if(uSwampFilmEnabled) {
+                    vec3 film=texture(uSwampFilm,detailUV*0.62).rgb;
+                    bankTint=mix(bankTint,bankTint*(0.58+0.78*film),0.38);
+                }
+            }
+            vec3 tint = mix(0.5 * (t1a.rgb + t1b.rgb), bankTint, 0.45);
+            tint = mix(tint, bankTint * (uWaterBank == 2 ? 1.14 : 0.88), band * 0.35);
+            float foam = coverage * (0.5 + 0.5 * sin(p.x * 1.6 - p.y * 1.1 + uModernSeconds * 2.0));
+            if(uShoreFoamEnabled) {
+                float foamTexture=texture(uShoreFoam,detailUV*1.7).r;
+                foam*=0.35+0.85*foamTexture;
+            }
+            tint = mix(tint, vec3(0.78, 0.84, 0.79), foam * (uWaterBank == 1 ? 0.10 : 0.22));
+            if(uShoreDebrisEnabled&&(uWaterBank==1||uWaterBank==3)) {
+                vec4 debris=texture(uShoreDebris,detailUV*0.72);
+                float debrisMask=coverage*(1.0-smoothstep(uShoreWidth*0.42,uShoreWidth,max(depth,0.0)));
+                tint=mix(tint,debris.rgb,debrisMask*debris.a*0.16);
+            }
+            if(uWaterBank==1&&uFloatingLeavesEnabled) {
+                vec4 leaves=texture(uFloatingLeaves,detailUV*0.34+vec2(0.13,0.37));
+                float slope=uFloatingSlopesEnabled?texture(uFloatingSlopes,detailUV*0.34).r:1.0;
+                float leafMask=coverage*leaves.a*0.12*slope;
+                tint=mix(tint,leaves.rgb,leafMask);
+            }
             color = mix(color, tint, shallow);
             keep *= 1.0 - shallow;
         }
