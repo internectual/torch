@@ -40,6 +40,10 @@ If you want FFmpeg support, also install `libavformat-dev`, `libavcodec-dev`,
 
 ## Build
 
+The WON emulator comes from the shared [wonemu](https://github.com/internectual/wonemu)
+library, a submodule at `third_party/wonemu` (t2launch uses the same one). Fetch it
+first: `git submodule update --init`, or clone with `--recurse-submodules`.
+
 ### Linux
 
 ```sh

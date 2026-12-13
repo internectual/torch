@@ -317,44 +317,21 @@ if(BUILD_TESTING)
     )
 endif()
 
+find_package(Threads REQUIRED)
+set(WONEMU_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(WONEMU_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(WONEMU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/wonemu)
+
 add_library(torch_won STATIC
-    src/won/hash.cpp
-    src/won/bignum.cpp
-    src/won/blowfish.cpp
-    src/won/won_crypto.cpp
-    src/won/cd_key.cpp
-    src/won/won_wire.cpp
-    src/won/community_store.cpp
-    src/won/won_accounts.cpp
-    src/won/won_directory.cpp
-    src/won/won_emulator.cpp
-    src/won/won_auth.cpp
-    src/won/won_client.cpp
-    src/won/won_master.cpp
-    src/won/won_json.cpp
-    src/won/won_backends.cpp
-    src/won/won_traffic.cpp
-    src/won/tribesnext.cpp
-    src/won/tribesnext_native.cpp
-    src/won/tribesnext_robot.cpp
-    src/won/won_dbquery.cpp
-    src/won/won_irc.cpp
-    src/won/won_dbproxy.cpp
     src/won/credential_store.cpp
     src/won/won_runtime.cpp
     src/won/won_natives.cpp)
 target_include_directories(torch_won PUBLIC src)
-find_package(Threads REQUIRED)
-find_package(SQLite3 REQUIRED)
-if(TARGET SQLite3::SQLite3)
-    set(TORCH_SQLITE_TARGET SQLite3::SQLite3)
-else()
-    set(TORCH_SQLITE_TARGET SQLite::SQLite3)
-endif()
-target_link_libraries(torch_won PUBLIC Threads::Threads CURL::libcurl ${TORCH_SQLITE_TARGET})
+target_link_libraries(torch_won PUBLIC won)
 
-add_executable(torch_wonemu src/won/wonemu_main.cpp)
-target_link_libraries(torch_wonemu PRIVATE torch_won)
+add_executable(torch_wonemu third_party/wonemu/src/wonemu_main.cpp)
+target_link_libraries(torch_wonemu PRIVATE won)
 
 # Install rules and CPack packaging
 install(TARGETS torch torch_server torch_wonemu
@@ -378,42 +355,6 @@ include(CPack)
 if(BUILD_TESTING)
 add_test(NAME torch_wonemu_cli
          COMMAND ${CMAKE_SOURCE_DIR}/tests/wonemu_cli_test.sh $<TARGET_FILE:torch_wonemu>)
-
-torch_add_won_test(torch_won_crypto_test torch_won_crypto tests/won_crypto_test.cpp)
-target_include_directories(torch_won_crypto_test PRIVATE tests)
-
-torch_add_won_test(torch_won_auth_test torch_won_auth tests/won_auth_test.cpp)
-
-torch_add_won_test(torch_won_community_test torch_won_community
-    tests/won_community_test.cpp)
-
-torch_add_won_test(torch_won_services_test torch_won_services tests/won_services_test.cpp)
-
-torch_add_won_test(torch_won_tribesnext_test torch_won_tribesnext
-    tests/won_tribesnext_test.cpp)
-target_include_directories(torch_won_tribesnext_test PRIVATE tests)
-
-torch_add_won_test(torch_won_backends_test torch_won_backends tests/won_backends_test.cpp)
-target_include_directories(torch_won_backends_test PRIVATE tests)
-
-torch_add_won_test(torch_won_dbquery_test torch_won_dbquery tests/won_dbquery_test.cpp)
-target_compile_definitions(torch_won_dbquery_test PRIVATE WON_TEST_DIR="${CMAKE_SOURCE_DIR}/tests")
-
-torch_add_won_test(torch_won_dbquery_tn_test torch_won_dbquery_tn
-    tests/won_dbquery_tn_test.cpp)
-target_compile_definitions(torch_won_dbquery_tn_test PRIVATE WON_TEST_DIR="${CMAKE_SOURCE_DIR}/tests")
-
-torch_add_won_test(torch_won_tribesnext_account_test torch_won_tribesnext_account
-    tests/won_tribesnext_account_test.cpp)
-
-torch_add_won_test(torch_won_irc_relay_test torch_won_irc_relay tests/won_irc_relay_test.cpp)
-
-torch_add_won_test(torch_won_native_auth_test torch_won_native_auth tests/won_native_auth_test.cpp)
-
-torch_add_won_test(torch_won_robot_test torch_won_robot tests/won_robot_test.cpp)
-target_compile_definitions(torch_won_robot_test PRIVATE WON_TEST_DIR="${CMAKE_SOURCE_DIR}/tests")
-
-torch_add_won_test(torch_won_master_test torch_won_master tests/won_master_test.cpp)
 
 torch_add_won_test(torch_won_runtime_test torch_won_runtime tests/won_runtime_test.cpp)
 
