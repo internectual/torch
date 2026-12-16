@@ -89,6 +89,7 @@ struct MeshData {
     int32_t materialIdx = -1;   // raw material index from GLB file
     int32_t nodeIndex = -1;     // DTS node index (-1 = no node)
     int32_t interiorZone = -1;  // DIF zone owning this mesh; -1 for non-interior meshes
+    int32_t originalDIFLightmap = -1, originalDIFAlarmLightmap = -1;
     bool interiorOutsideVisible = false;
     bool interiorFixture = false;
     bool interiorRockBlend = false;
@@ -487,6 +488,7 @@ struct TerrainBlock {
     std::vector<std::string> detailTextureSources;
     std::vector<std::string> detailTerrainPaints;
     std::vector<int> detailTerrainDetailKinds; // -1 none, 0 MapGenius lush, 1 desert
+    std::vector<int> detailTerrainSnowKinds; // 0 none, 1 full, 2 patches, 3 frost
     std::vector<float> detailGrassHeights; // -1 uses legacy material-name inference
     std::vector<std::string> modernSurfacePaths;
     Texture modernSurfaceAtlas;

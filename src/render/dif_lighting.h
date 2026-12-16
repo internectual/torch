@@ -128,6 +128,20 @@ struct DIFLightingData {
     // Decoded base images of the planned lightmaps (RGBA), by lightmap index.
     struct Pixels { int width = 0, height = 0; std::vector<uint8_t> rgba; };
     std::map<int, Pixels> basePixels;
+    // Each stitched atlas can borrow animated texels from multiple native maps.
+    struct StitchedAtlas {
+        int index = -1, width = 0, height = 0;
+        bool alarm = false;
+        std::vector<uint8_t> rgba;
+        std::map<int, std::vector<uint32_t>> donors; // native map -> (source, destination) pairs
+    };
+    std::vector<StitchedAtlas> stitched;
+    // MapGenius surface probe volumes, in its (Y,Z,X) coordinate order.
+    struct ProbeTextures {
+        uint32_t visibility = 0;
+        uint32_t directions[2][2] = {}; // emissive list, power state
+        float origin[3] = {}, step = 0;
+    } probes;
     bool hasAlarmState = false;
     // Instances need their own lighting state.
     bool animated() const { return hasAlarmState || !plans.empty(); }

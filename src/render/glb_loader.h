@@ -17,7 +17,12 @@ struct MaterialInfo {
 };
 
 struct GLBMesh {
+    struct TreeDetail {
+        float size = 0;
+        std::vector<int32_t> meshIndices;
+    };
     std::vector<MeshData> meshes;
+    std::vector<TreeDetail> treeDetails;
     std::vector<Texture> textures; // loaded embedded textures (base colors)
     std::vector<Texture> lightmaps; // loaded embedded lightmap textures
     std::vector<MaterialInfo> materials; // per-GLB-material metadata

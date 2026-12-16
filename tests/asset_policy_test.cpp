@@ -52,6 +52,15 @@ int main() {
     assert(isOriginalRuntimePath("recordings/sample.rec"));
     assert(isOriginalRuntimePath("shapes/bioderm_light"));
     assert(isOriginalRuntimePath("textures/terrain/LushWorld.RockLight"));
+    assert(isOriginalRuntimePath("textures/skins/horde.lbioderm"));
+    assert(isOriginalRuntimePath("textures/skins/horde.hfemale"));
+    assert(!isOriginalRuntimePath("textures/skins/horde.lbioderm.exe"));
+    assert(isOriginalRuntimePath("interiors/@sbunk2.dif/sbunk2.lighting.bin"));
+    assert(isOriginalRuntimePath("shapes/@borg19.dts/borg19.tree.json"));
+    assert(isOriginalRuntimePath("@BORG16.DTS/BORG16.TREE.JSON"));
+    assert(!isOriginalRuntimePath("shapes/@borg19.dts/other.tree.json"));
+    assert(!isOriginalRuntimePath("converted/@borg19.dts/borg19.tree.json"));
+    assert(!isOriginalRuntimePath("shapes/borg19.tree.json"));
 
     assert(!isOriginalRuntimePath("shapes/bioderm_light.glb"));
     assert(!isOriginalRuntimePath("generated/font.ttf"));

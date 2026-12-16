@@ -10,6 +10,8 @@
 #include "render/fog_math.h"
 #include "render/modern_lighting.h"
 #include "render/modern_surfaces.h"
+#include "render/planar_water.h"
+#include "render/local_reflection.h"
 #include "sim/engine_crc.h"
 #include "render/dts_detail.h"
 #include "game/animation_parity.h"
@@ -37,6 +39,7 @@ struct TerrainRenderFields {
     std::string paint;
     float grassHeight = -1.0f;
     int detailKind = -1;
+    int snowKind = 0;
 };
 
 static TerrainRenderFields terrainProfileFields(FileSystem& fs, const std::string& sourcePath) {
@@ -50,6 +53,12 @@ static TerrainRenderFields terrainProfileFields(FileSystem& fs, const std::strin
             version->asInt() != 1) return {};
         std::string paint;
         int detailKind = -1;
+        int snowKind = 0;
+        if (const auto* snow = json.find("terrainSnow"); snow && snow->isString()) {
+            if (snow->asString() == "full") snowKind = 1;
+            else if (snow->asString() == "patches") snowKind = 2;
+            else if (snow->asString() == "frost") snowKind = 3;
+        }
         if (const auto* value = json.find("terrainPaint"); value && value->isString())
             paint = value->asString();
         // Biome detail selection is independent of the terrain paint profile.
@@ -74,7 +83,7 @@ static TerrainRenderFields terrainProfileFields(FileSystem& fs, const std::strin
             const float height = (float)value->asNumber();
             if (std::isfinite(height) && height >= 0.0f && height <= 1.0f) grassHeight = height;
         }
-        return {std::move(paint), grassHeight, detailKind};
+        return {std::move(paint), grassHeight, detailKind, snowKind};
     } catch (...) {
         return {};
     }
@@ -111,6 +120,51 @@ static bool torchRockEdgesEnabled() {
 static bool torchModernLightingEnabled() {
     auto* script = Engine::instance().script().ts();
     return script && script->getGlobal("$pref::Torch::ModernLighting").toBool();
+}
+
+static void bindDIFProbes(const DTSShape& shape, Shader* shader) {
+    if (!shader) return;
+    auto* script = Engine::instance().script().ts();
+    const int view = shape.isInterior && script
+        ? std::clamp((int)script->getGlobal("$pref::Torch::DIFMapView").toFloat(), 0, 5) : 0;
+    shader->setUniform("uDIFMapView", (int32_t)view);
+    shader->setUniform("uHasOriginalDIFMap", (int32_t)0);
+    const auto& probes = shape.interiorLighting.probes;
+    const bool enabled = shape.isInterior && shape.modernInteriorDraw && probes.visibility && probes.directions[0][0];
+    shader->setUniform("uDIFProbes", (int32_t)enabled);
+    if (!enabled) return;
+    const auto preference = script ? script->getGlobal("$pref::Torch::UseEmissiveTextureList") : VMValue();
+    const int mode = !preference.toString().empty() && !preference.toBool() && probes.directions[1][0] ? 1 : 0;
+    const int alarm = shape.interiorLightingInstance && shape.interiorLightingInstance->alarm() &&
+                      probes.directions[mode][1] ? 1 : 0;
+    GLint active = GL_TEXTURE0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+    glActiveTexture(GL_TEXTURE13);
+    glBindTexture(GL_TEXTURE_2D_ARRAY, probes.directions[mode][alarm]);
+    glActiveTexture(GL_TEXTURE15);
+    glBindTexture(GL_TEXTURE_2D, probes.visibility);
+    glActiveTexture((GLenum)active);
+    shader->setUniform("uDIFProbeOrigin", Point3F{probes.origin[0], probes.origin[1], probes.origin[2]});
+    shader->setUniform("uDIFProbeStep", probes.step);
+}
+
+static void bindOriginalDIFMap(const DTSShape& shape, const MeshData& mesh, Shader* shader) {
+    if (!shader || !shape.isInterior) return;
+    auto* script = Engine::instance().script().ts();
+    if (!script || (int)script->getGlobal("$pref::Torch::DIFMapView").toFloat() != 1) return;
+    const bool alarm = shape.interiorLightingInstance && shape.interiorLightingInstance->alarm();
+    const int index = alarm ? mesh.originalDIFAlarmLightmap : mesh.originalDIFLightmap;
+    uint32_t id = 0;
+    if (index >= 0 && index < (int)shape.lightmaps.size() && shape.lightmaps[index].loaded) {
+        id = shape.lightmaps[index].id;
+        if (shape.interiorLightingInstance)
+            if (uint32_t animated = shape.interiorLightingInstance->animatedLightmap(index)) id = animated;
+    }
+    shader->setUniform("uHasOriginalDIFMap", (int32_t)(id != 0));
+    if (id) {
+        glActiveTexture(GL_TEXTURE14);
+        glBindTexture(GL_TEXTURE_2D, id);
+    }
 }
 
 static float torchRockEdgeAngle() {
@@ -261,6 +315,7 @@ void TerrainBlock::reset() {
     detailTextureSources.clear();
     detailTerrainPaints.clear();
     detailTerrainDetailKinds.clear();
+    detailTerrainSnowKinds.clear();
     detailGrassHeights.clear();
     normalTextures.clear();
     modernSurfacePaths.clear();
@@ -303,6 +358,7 @@ void TerrainBlock::loadMaterialTextures() {
     detailTextureSources.clear();
     detailTerrainPaints.clear();
     detailTerrainDetailKinds.clear();
+    detailTerrainSnowKinds.clear();
     detailGrassHeights.clear();
     normalTextures.clear();
     if (!hasGL) return;
@@ -339,6 +395,7 @@ void TerrainBlock::loadMaterialTextures() {
         detailTerrainPaints.push_back(profile.paint);
         detailGrassHeights.push_back(profile.grassHeight);
         detailTerrainDetailKinds.push_back(profile.detailKind);
+        detailTerrainSnowKinds.push_back(profile.snowKind);
         modernSurfacePaths.push_back(std::move(surfacePath));
         Texture normal;
         if (!detailTextureSources.back().empty())
@@ -373,6 +430,69 @@ void TerrainBlock::prepareModernSurfaceAtlas() {
     std::vector<uint8_t> atlas;
     Texture mapGeniusSheet;
     std::vector<uint8_t> mapGeniusPixels;
+    // MapGenius can author per-paint normal, height and ORM companions
+    // instead of a stock surface page (notably the IceWorld materials).
+    // Pack them into the same padded atlas used by the terrain shader.
+    auto loadAuthoredPage = [&](int layer) {
+        if (layer < 0 || (size_t)layer >= detailTextureSources.size() ||
+            detailTextureSources[layer].empty()) return false;
+        Texture height, orm;
+        Renderer::loadTextureCompanionAsset(fs, detailTextureSources[layer], "height", height);
+        Renderer::loadTextureCompanionAsset(fs, detailTextureSources[layer], "orm", orm);
+        auto pixels = [](const Texture& texture) {
+            std::vector<uint8_t> result;
+            if (!texture.loaded || texture.width <= 0 || texture.height <= 0 ||
+                texture.width > 2048 || texture.height > 2048) return result;
+            result.resize((size_t)texture.width * texture.height * 4);
+            GLint active = GL_TEXTURE0, binding = 0, pack = 0;
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+            glActiveTexture(GL_TEXTURE0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glBindTexture(GL_TEXTURE_2D, texture.id);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, result.data());
+            glBindTexture(GL_TEXTURE_2D, (GLuint)binding);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack);
+            glActiveTexture((GLenum)active);
+            return result;
+        };
+        const Texture* normal = (size_t)layer < normalTextures.size() ? &normalTextures[layer] : nullptr;
+        const auto n = normal ? pixels(*normal) : std::vector<uint8_t>{};
+        const auto h = pixels(height), o = pixels(orm);
+        if (n.empty() && h.empty() && o.empty()) {
+            height.destroy(); orm.destroy();
+            return false;
+        }
+        auto sample = [](const Texture& t, const std::vector<uint8_t>& data, int x, int y, int channel, int fallback) {
+            if (data.empty()) return fallback;
+            const int sx = std::min(t.width - 1, (2 * x + 1) * t.width / (2 * Surface::Tile));
+            const int sy = std::min(t.height - 1, (2 * y + 1) * t.height / (2 * Surface::Tile));
+            return (int)data[((size_t)sy * t.width + sx) * 4 + channel];
+        };
+        if (atlas.empty()) atlas.resize(Surface::Width * Surface::Height * 4, 128);
+        for (int y = 0; y < Surface::Slot; ++y) for (int x = 0; x < Surface::Slot; ++x) {
+            const int sx = Surface::paddedSource(x), sy = Surface::paddedSource(y);
+            const size_t dst = Surface::atlasPixel(layer, x, y);
+            atlas[dst] = normal ? sample(*normal, n, sx, sy, 0, 128) : 128;
+            atlas[dst + 1] = normal ? sample(*normal, n, sx, sy, 1, 128) : 128;
+            atlas[dst + 2] = (uint8_t)(128 + (255 - sample(orm, o, sx, sy, 0, 255)) / 2);
+            atlas[dst + 3] = sample(height, h, sx, sy, 0, 128);
+            if ((size_t)layer < detailTerrainSnowKinds.size() && detailTerrainSnowKinds[layer] == 3 && !h.empty()) {
+                // Frost height companions encode the ice top, mineral bed and
+                // exposed ice fraction in RGB.
+                for (int c=0;c<3;++c) atlas[dst+c]=sample(height,h,sx,sy,c,0);
+                atlas[dst+3]=sample(orm,o,sx,sy,0,255);
+            }
+        }
+        height.destroy(); orm.destroy();
+        modernSurfaceMask |= 1u << layer;
+        if ((size_t)layer < detailTerrainSnowKinds.size() && detailTerrainSnowKinds[layer] == 3 && !h.empty())
+            modernSurfaceMask |= 1u << (8 + layer);
+        Console::instance().printf(LogLevel::Info, "Modern terrain: loaded MapGenius paint companions for %s",
+                                   detailTextureSources[layer].c_str());
+        return true;
+    };
     bool mapGeniusAttempted = false;
     auto loadMapGeniusPage = [&](int kind, int layer) {
         if (kind < 0 || kind > 1 || layer < 0 || layer >= Surface::Layers) return false;
@@ -442,14 +562,17 @@ void TerrainBlock::prepareModernSurfaceAtlas() {
             ? detailTerrainDetailKinds[(size_t)layer] : -1;
         if (detailKind >= 0 && loadMapGeniusPage(detailKind, layer)) continue;
         const auto& path = modernSurfacePaths[layer];
-        if (path.empty()) continue;
+        if (path.empty()) { loadAuthoredPage(layer); continue; }
         const auto bytes = fs.read(path.c_str());
         int w, h, channels;
         if (bytes.empty() || bytes.size() > 512 * 1024 ||
             !stbi_info_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &channels) ||
-            w != Surface::Tile || h != Surface::Tile || channels != 4) continue;
+            w != Surface::Tile || h != Surface::Tile || channels != 4) {
+            loadAuthoredPage(layer);
+            continue;
+        }
         auto* pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &channels, 4);
-        if (!pixels) continue;
+        if (!pixels) { loadAuthoredPage(layer); continue; }
         if (atlas.empty()) atlas.resize(Surface::Width * Surface::Height * 4, 128);
         for (int y = 0; y < Surface::Slot; ++y)
             for (int x = 0; x < Surface::Slot; ++x) {
@@ -947,6 +1070,8 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
     detailTerrainPaints.reserve(loadLayers);
     detailTerrainDetailKinds.clear();
     detailTerrainDetailKinds.reserve(loadLayers);
+    detailTerrainSnowKinds.clear();
+    detailTerrainSnowKinds.reserve(loadLayers);
     detailGrassHeights.clear();
     detailGrassHeights.reserve(loadLayers);
     if (SDL_GL_GetCurrentContext()) for (int i = 0; i < loadLayers; i++) {
@@ -989,6 +1114,7 @@ bool TerrainBlock::load(const uint8_t* data, size_t size, bool bakeLightmapNow) 
         detailTerrainPaints.push_back(profile.paint);
         detailGrassHeights.push_back(profile.grassHeight);
         detailTerrainDetailKinds.push_back(profile.detailKind);
+        detailTerrainSnowKinds.push_back(profile.snowKind);
         modernSurfacePaths.push_back(std::move(surfacePath));
         if (!detailTextures.back().loaded)
             Console::instance().printf(LogLevel::Warn,
@@ -1167,6 +1293,10 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
     if (modernSky && modernSurfaceAtlas.loaded) modernSurfaceAtlas.bind(14);
     shader->setUniform("uSurfaceAtlas", (int32_t)14);
     shader->setUniform("uSurfaceMask", (int32_t)(modernSky && modernSurfaceAtlas.loaded ? modernSurfaceMask : 0));
+    int snowKinds = 0;
+    if (modernSky) for (size_t i = 0; i < detailTerrainSnowKinds.size() && i < 6; ++i)
+        snowKinds |= (detailTerrainSnowKinds[i] & 3) << (2 * i);
+    shader->setUniform("uTerrainSnowKinds", (int32_t)snowKinds);
     const bool useTerrainMacroNormal = modernSky && terrainMacroNormal.loaded;
     // Keep the macro normal off unit 5, which is reserved for the shadow
     // sampler. WebGL rejects draws when sampler2D and sampler2DShadow share
@@ -1184,6 +1314,12 @@ void TerrainBlock::render(const Point3F& cameraPos, bool fogEnabled, const Color
     shader->setUniform("uTerrainStockStart", terrainStrength("$pref::Torch::TerrainStockStart", 0.0f, 0.0f, 0.9f));
     shader->setUniform("uTerrainReliefReach", terrainStrength("$pref::Torch::TerrainReliefReach", 40.0f, 8.0f, 160.0f));
     shader->setUniform("uTerrainReliefStart", terrainStrength("$pref::Torch::TerrainReliefStart", 0.25f, 0.0f, 0.9f));
+    shader->setUniform("uTerrainWorldSpan", (float)size * squareSize);
+    auto* terrainScript = Engine::instance().script().ts();
+    int terrainView = terrainScript
+        ? std::clamp((int)terrainScript->getGlobal("$pref::Torch::TerrainMapView").toFloat(), 0, 8) : 0;
+    if (!modernSky && terrainView > 2) terrainView = 0;
+    shader->setUniform("uTerrainMapView", (int32_t)terrainView);
 
     if (splatMap.loaded) splatMap.bind(0);
     if (splatMap2.loaded) splatMap2.bind(7);
@@ -1540,6 +1676,10 @@ void Font::destroy() {
 }
 
 void DTSShape::destroy() {
+    if (interiorLighting.probes.visibility) glDeleteTextures(1, &interiorLighting.probes.visibility);
+    for (auto& mode : interiorLighting.probes.directions)
+        for (auto& texture : mode) if (texture) glDeleteTextures(1, &texture);
+    interiorLighting.probes = {};
     for (auto& mesh : meshes) mesh.destroy();
     for (auto& texture : materialTextures) texture.destroy();
     for (auto& texture : materialNormalMaps) texture.destroy();
@@ -2205,12 +2345,21 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
     // The native renderer still draws the solid sky when a requested DML face
     // is unavailable; do not leave the frame clear-color exposed.
     const bool drawCubemap = useSkyTextures && prefSkyOn && loaded && cubemap;
+    auto* skySettings = Engine::instance().script().ts();
+    float skyGain = 1.0f;
+    if (skySettings) {
+        const auto value = skySettings->getGlobal("$pref::Torch::SkyGain");
+        if (!value.toString().empty() && std::isfinite(value.toFloat()))
+            skyGain = std::clamp(value.toFloat(), 0.0f, 1.0f);
+    }
+    ColorF effectiveSkyCurve = skyPaintCurve;
+    effectiveSkyCurve.g *= skyGain;
     shader->setUniform("uUseGradient", (int32_t)(drawCubemap ? 0 : 1));
     shader->setUniform("uModernSky", (int32_t)(modernLighting && drawCubemap && modernSkyMode >= 1));
-    shader->setUniform("uLitClouds", (int32_t)(modernLighting && drawCubemap && modernSkyMode >= 2 && skyPaintCurve.g > 0.0f));
+    shader->setUniform("uLitClouds", (int32_t)(modernLighting && drawCubemap && modernSkyMode >= 2 && effectiveSkyCurve.g > 0.0f));
     shader->setUniform("uSkySunDir", sunDirection);
     shader->setUniform("uSkySunColor", sunColor);
-    shader->setUniform("uSkyPaintCurve", skyPaintCurve);
+    shader->setUniform("uSkyPaintCurve", effectiveSkyCurve);
     shader->setUniform("uSkyAllowSun", (int32_t)(skyAllowsSyntheticSun && modernLighting && drawCubemap && modernSkyMode >= 2));
     shader->setUniform("uSkySolarRadii", solarRadii);
     shader->setUniform("uSkySolarColor", solarColor);
@@ -2218,7 +2367,6 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
     shader->setUniform("uSkyHorizonMean", skyHorizonMean);
     shader->setUniform("uSkyHorizonEast", skyHorizonEast);
     shader->setUniform("uSkyHorizonNorth", skyHorizonNorth);
-    auto* skySettings = Engine::instance().script().ts();
     float horizonStrength = 0.5f;
     if (skySettings) {
         const auto value = skySettings->getGlobal("$pref::Torch::HorizonAtmosphere");
@@ -2226,12 +2374,12 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
             horizonStrength = std::clamp(value.toFloat(), 0.0f, 1.0f);
     }
     shader->setUniform("uHorizonPaintStrength", modernLighting && drawCubemap && modernSkyMode >= 2
-        ? horizonStrength * skyPaintCurve.g : 0.0f);
+        ? horizonStrength * effectiveSkyCurve.g : 0.0f);
     solarAirTransmission = {1.0f, 1.0f, 1.0f};
-    if (world.fog.enabled && skyPaintCurve.g > 0.0f && sunDirection.y > 0.0f && world.visibleDistance > 0.0f) {
+    if (world.fog.enabled && effectiveSkyCurve.g > 0.0f && sunDirection.y > 0.0f && world.visibleDistance > 0.0f) {
         const float haze = 1.0f - std::clamp(world.fog.distance / world.visibleDistance, 0.0f, 1.0f);
         const float airMass = 1.0f / std::sqrt(0.0324f + sunDirection.y * sunDirection.y) - 1.0f / std::sqrt(1.0324f);
-        const float depth = horizonStrength * skyPaintCurve.g * haze * std::min(1.0f, 400.0f / world.visibleDistance) *
+        const float depth = horizonStrength * effectiveSkyCurve.g * haze * std::min(1.0f, 400.0f / world.visibleDistance) *
                             (0.4f * std::max(0.0f, airMass));
         const Point3F paint{
             std::clamp(skyHorizonMean.x + skyHorizonEast.x*sunDirection.x + skyHorizonNorth.x*sunDirection.z,0.0f,1.0f),
@@ -2366,10 +2514,10 @@ void Sky::render(const MatrixF& view, const MatrixF& proj, float cameraHeight, b
             cloudShader->setUniform("uCloudOpacity",cloudFade);
             const bool modernClouds = modernLighting && drawCubemap && modernSkyMode >= 1;
             cloudShader->setUniform("uModernSky", (int32_t)modernClouds);
-            cloudShader->setUniform("uLitClouds", (int32_t)(modernClouds && modernSkyMode >= 2 && skyPaintCurve.g > 0.0f));
+            cloudShader->setUniform("uLitClouds", (int32_t)(modernClouds && modernSkyMode >= 2 && effectiveSkyCurve.g > 0.0f));
             cloudShader->setUniform("uCloudSunDir", sunDirection);
             cloudShader->setUniform("uCloudSunColor", sunColor);
-            cloudShader->setUniform("uCloudPaintCurve", skyPaintCurve);
+            cloudShader->setUniform("uCloudPaintCurve", effectiveSkyCurve);
             cloudShader->setUniform("uCloudShapeMap", (int32_t)1);
             cloudShader->setUniform("uUpperCloudOpacity0", (int32_t)2);
             cloudShader->setUniform("uUpperCloudOpacity1", (int32_t)3);
@@ -2498,6 +2646,17 @@ bool DTSShape::loadGLB(const uint8_t* data, size_t size,
         }
     }
     meshes = std::move(glb.meshes);
+    if (!glb.treeDetails.empty()) {
+        details.clear();
+        for (auto& treeDetail : glb.treeDetails) {
+            DetailLevel detail{};
+            detail.size = treeDetail.size;
+            detail.meshIndices = std::move(treeDetail.meshIndices);
+            detail.meshIndex = detail.meshIndices.empty() ? 0 : detail.meshIndices.front();
+            details.push_back(std::move(detail));
+        }
+        DTSDetail::smallestVisible(details, smallestVisibleSize, smallestVisibleDL);
+    }
     // MapGenius tree GLBs replace a stock DTS draw but still need stable
     // shape-space bounds for canopy sway and culling.
     Point3F boundsMin{std::numeric_limits<float>::infinity(),
@@ -3027,9 +3186,9 @@ struct MirroredFrontFace {
         const float det = m.m[0][0] * (m.m[1][1] * m.m[2][2] - m.m[1][2] * m.m[2][1]) -
                           m.m[0][1] * (m.m[1][0] * m.m[2][2] - m.m[1][2] * m.m[2][0]) +
                           m.m[0][2] * (m.m[1][0] * m.m[2][1] - m.m[1][1] * m.m[2][0]);
-        glFrontFace(det < 0.0f ? GL_CW : GL_CCW);
+        glFrontFace((det < 0.0f) != PlanarWater::capturing ? GL_CW : GL_CCW);
     }
-    ~MirroredFrontFace() { glFrontFace(GL_CCW); }
+    ~MirroredFrontFace() { glFrontFace(PlanarWater::capturing ? GL_CW : GL_CCW); }
 };
 } // namespace
 
@@ -3054,6 +3213,7 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     if (shader) shader->setUniform("uShadowStrength", r.shadowsActive ? 0.6f : 0.0f);
     shader->setUniform("uDebugInterior", (int32_t)(cachedEnvFlag("TORCH_DIF_RED") ? 1 : 0));
     shader->setUniform("uInterior", (int32_t)(isInterior ? 1 : 0));
+    bindDIFProbes(*this, shader);
     if (isInterior) {
         shader->setUniform("uModernInterior", (int32_t)modernInteriorDraw);
         if (modernInteriorDraw) shader->setUniform("uInteriorGroundBounce", modernTerrainBounce);
@@ -3318,6 +3478,9 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
             useEnvMap = true;
         if (shader) shader->setUniform("uUseEnvMap", (int32_t)(useEnvMap ? 1 : 0));
 
+        LocalReflection::bind(shader,!isInterior && LocalReflection::available() && torchModernLightingEnabled() &&
+            reflectionAmount>0.0f && !(flags & MatFlag_NeverEnvMap));
+        bindOriginalDIFMap(*this, mesh, shader);
         mesh.render();
     };
 
@@ -3409,6 +3572,11 @@ void DTSShape::render(int32_t detailLevel, const NodeOverride* overrides, int nu
     glEnable(GL_CULL_FACE);
     if (shader && isInterior && modernInteriorDraw)
         shader->setUniform("uModernInterior", (int32_t)0);
+    if (shader) {
+        shader->setUniform("uDIFProbes", (int32_t)0);
+        shader->setUniform("uDIFMapView", (int32_t)0);
+        shader->setUniform("uUseRoomReflection", (int32_t)0);
+    }
     if (auto* fogShader = ShaderManager::getDefaultShader()) { fogShader->setUniform("uFogAdditive", (int32_t)0); fogShader->setUniform("uUVShift", Point3F{0, 0, 0}); }
     } catch (const std::exception& e) {
         fprintf(stderr, "DBG DTSShape::render EXCEPTION: %s\n", e.what());
@@ -3876,6 +4044,7 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
     shader->setUniform("uView", r.view);
     shader->setUniform("uCamPos", r.cameraPos);
     shader->setUniform("uInterior", (int32_t)(isInterior ? 1 : 0));
+    bindDIFProbes(*this, shader);
     if (isInterior) {
         shader->setUniform("uModernInterior", (int32_t)modernInteriorDraw);
         if (modernInteriorDraw) shader->setUniform("uInteriorGroundBounce", modernTerrainBounce);
@@ -4154,6 +4323,9 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
             useEnvMap = true;
         if (shader) shader->setUniform("uUseEnvMap", (int32_t)(useEnvMap ? 1 : 0));
 
+        LocalReflection::bind(shader,!isInterior && LocalReflection::available() && torchModernLightingEnabled() &&
+            reflectionAmount>0.0f && !(flags & MatFlag_NeverEnvMap));
+        bindOriginalDIFMap(*this, mesh, shader);
         mesh.render();
     };
 
@@ -4239,5 +4411,10 @@ void DTSShape::renderAnimationIndex(int animationIndex, float time,
     glEnable(GL_CULL_FACE);
     if (shader && isInterior && modernInteriorDraw)
         shader->setUniform("uModernInterior", (int32_t)0);
+    if (shader) {
+        shader->setUniform("uDIFProbes", (int32_t)0);
+        shader->setUniform("uDIFMapView", (int32_t)0);
+        shader->setUniform("uUseRoomReflection", (int32_t)0);
+    }
     if (auto* fogShader = ShaderManager::getDefaultShader()) { fogShader->setUniform("uFogAdditive", (int32_t)0); fogShader->setUniform("uUVShift", Point3F{0, 0, 0}); }
 }

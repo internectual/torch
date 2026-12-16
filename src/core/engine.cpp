@@ -36,6 +36,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <cmath>
+#include <cerrno>
 #include <vector>
 #include <glob.h>
 #include <chrono>
@@ -436,8 +438,14 @@ bool Engine::init(int argc, char* argv[]) {
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-campos") == 0 || strcmp(argv[i], "-camtarget") == 0) {
-            if (i + 3 >= argc || argv[i + 1][0] == '-' || argv[i + 2][0] == '-' ||
-                argv[i + 3][0] == '-') {
+            auto numericCoordinate = [](const char* value) {
+                char* end = nullptr;
+                errno = 0;
+                const float parsed = strtof(value, &end);
+                return errno != ERANGE && end != value && *end == '\0' && std::isfinite(parsed);
+            };
+            if (i + 3 >= argc || !numericCoordinate(argv[i + 1]) ||
+                !numericCoordinate(argv[i + 2]) || !numericCoordinate(argv[i + 3])) {
                 fprintf(stderr, "Missing value for %s\n", argv[i]);
                 return false;
             }
@@ -1159,7 +1167,35 @@ bool Engine::init(int argc, char* argv[]) {
     // (a zip cannot be extended) supplies its terrain, e.g. TWL_Damnation.
     if (!outputDir.empty()) {
         const std::string addOnRoot = (std::filesystem::path(outputDir) / modPath).string();
-        for (const std::string& archive : scanArchives(addOnRoot)) {
+        auto alreadyMounted = [&](const std::string& archive) {
+            if (zipRoot) return false;
+            for (const auto& mounted : archives) {
+                std::error_code error;
+                if (std::filesystem::equivalent(archive, mounted, error) && !error) return true;
+            }
+            return false;
+        };
+        // MapGenius is a base overlay even when a different mod is active.
+        // The normal add-on scan below already covers it for the base mod.
+        if (strcasecmp(modPath.c_str(), "base") != 0) {
+            const auto baseOverlayRoot = std::filesystem::path(outputDir) / "base";
+            for (const std::string& archive : scanArchives(baseOverlayRoot.string())) {
+                if (!isMapGeniusArchive(archive) || alreadyMounted(archive)) continue;
+                auto* vl2 = new Vl2Archive;
+                if (vl2->open(archive.c_str())) {
+                    fs.addArchive(vl2);
+                    Console::instance().printf(LogLevel::Info, "Mounted MapGenius VL2: %s", archive.c_str());
+                } else {
+                    delete vl2;
+                }
+            }
+        }
+        auto outputArchives = scanArchives(addOnRoot);
+        std::stable_sort(outputArchives.begin(), outputArchives.end(), [&](const auto& a, const auto& b) {
+            return !isMapGeniusArchive(a) && isMapGeniusArchive(b);
+        });
+        for (const std::string& archive : outputArchives) {
+            if (alreadyMounted(archive)) continue;
             std::string extension = std::filesystem::path(archive).extension().string();
             for (char& c : extension) c = (char)std::tolower((unsigned char)c);
             if (extension != ".vl2") continue;

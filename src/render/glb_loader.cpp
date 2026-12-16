@@ -9,6 +9,8 @@
 #include <map>
 #include <cstdlib>
 #include <cmath>
+#include <algorithm>
+#include <functional>
 
 // GLB safety caps
 static const int kMaxGLB = 1 << 20;            // 1M elements per accessor/array
@@ -513,6 +515,11 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
 
     // ─── Parse meshes ──────────────────────────────────────────────
     const JVal& meshArr = root["meshes"];
+    const JVal& nodes = root["nodes"];
+    bool treeParts = false;
+    for (size_t i = 0; i < nodes.size(); ++i)
+        if (nodes[i]["extras"]["treePart"].t == JType::Str) treeParts = true;
+    std::vector<std::vector<size_t>> sourceParts(meshArr.size());
 
     for (size_t m = 0; m < meshArr.size(); m++) {
         const JVal& primArr = meshArr[m]["primitives"];
@@ -606,7 +613,10 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
                     }
                     for (uint32_t index : ribbonIndices) fibers.indices.push_back(base + index);
                 }
-                if (!fibers.vertices.empty()) result.meshes.push_back(std::move(fibers));
+                if (!fibers.vertices.empty()) {
+                    sourceParts[m].push_back(result.meshes.size());
+                    result.meshes.push_back(std::move(fibers));
+                }
                 continue;
             }
             if (primitiveMode != 4) continue;
@@ -639,7 +649,7 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
             // Get vertex data pointers
             size_t vertBase = (size_t)posBV.byteOffset + (size_t)posA.byteOffset;
             size_t nrmBase = 0, uv0Base = 0;
-            int nrmStride = 0, uv0Stride = 0;
+            int nrmStride = 0, nrmComponent = 0, uv0Stride = 0;
             bool hasNormals = false, hasUVs = false;
             size_t colorBase = 0;
             int colorStride = 0, colorComponents = 0, colorComponentType = 0;
@@ -653,11 +663,14 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
             if (nrmAcc >= 0 && nrmAcc < (int)accessors.size()) {
                 GLBAccessor& nrmA = accessors[nrmAcc];
                 if (nrmA.bufferView >= 0 && nrmA.bufferView < (int)bufViews.size() &&
-                    nrmA.componentType == 5126 && nrmA.type == "VEC3" && nrmA.count >= vertexCount) {
+                    (nrmA.componentType == 5126 || nrmA.componentType == 5122 || nrmA.componentType == 5120) &&
+                    nrmA.type == "VEC3" && nrmA.count >= vertexCount) {
                     const auto& nrmBV = bufViews[nrmA.bufferView];
                     nrmBase = (size_t)nrmBV.byteOffset + (size_t)nrmA.byteOffset;
-                    nrmStride = nrmBV.byteStride > 0 ? nrmBV.byteStride : 12;
-                    hasNormals = nrmStride >= 12;
+                    nrmComponent = nrmA.componentType;
+                    const int bytesPerNormal = nrmComponent == 5126 ? 12 : nrmComponent == 5122 ? 6 : 3;
+                    nrmStride = nrmBV.byteStride > 0 ? nrmBV.byteStride : bytesPerNormal;
+                    hasNormals = nrmStride >= bytesPerNormal;
                 }
             }
             if (uv0Acc >= 0 && uv0Acc < (int)accessors.size()) {
@@ -727,11 +740,24 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
 
                 // NORMAL
                 const size_t nrmAt = nrmBase + (size_t)vi * (size_t)nrmStride;
-                if (hasNormals && nrmAt <= binLen && binLen - nrmAt >= 12) {
-                    memcpy(&nx, binData + nrmAt, 4);
-                    memcpy(&ny, binData + nrmAt + 4, 4);
-                    memcpy(&nz, binData + nrmAt + 8, 4);
-                } else { nx = 0; ny = 1; nz = 0; }
+                nx = 0; ny = 1; nz = 0;
+                const size_t normalBytes = nrmComponent == 5126 ? 12 : nrmComponent == 5122 ? 6 : 3;
+                if (hasNormals && nrmAt <= binLen && binLen - nrmAt >= normalBytes) {
+                    float normal[3];
+                    for (int c = 0; c < 3; ++c) {
+                        if (nrmComponent == 5126) std::memcpy(&normal[c], binData + nrmAt + c * 4, 4);
+                        else if (nrmComponent == 5122) {
+                            int16_t value;
+                            std::memcpy(&value, binData + nrmAt + c * 2, 2);
+                            normal[c] = std::max(-1.0f, (float)value / 32767.0f);
+                        } else {
+                            int8_t value;
+                            std::memcpy(&value, binData + nrmAt + c, 1);
+                            normal[c] = std::max(-1.0f, (float)value / 127.0f);
+                        }
+                    }
+                    nx = normal[0]; ny = normal[1]; nz = normal[2];
+                }
 
                 // TEXCOORD_0
                 const size_t uv0At = uv0Base + (size_t)vi * (size_t)uv0Stride;
@@ -808,8 +834,103 @@ GLBMesh loadGLB(const uint8_t* data, size_t size) {
             // Assign material index (maps to result.textures)
             mesh.materialIdx = rawMatIdx;
             mesh.materialIndex = (rawMatIdx >= 0 && rawMatIdx < (int)matToTexIndex.size()) ? matToTexIndex[rawMatIdx] : -1;
-            mesh.upload();
+            if (!treeParts) mesh.upload();
+            sourceParts[m].push_back(result.meshes.size());
             result.meshes.push_back(std::move(mesh));
+        }
+    }
+
+    // Tree scenes contain instances of shared meshes in node-local space.
+    // Their DetailNN scenes select the parts for each native detail size.
+    // The runtime-data scene is excluded from the visible geometry.
+    if (treeParts) {
+        std::vector<MeshData> instances;
+        std::vector<GLBMesh::TreeDetail> details;
+        const JVal& scenes = root["scenes"];
+        size_t vertexBudget = 0;
+        size_t visitBudget = 0;
+        bool overBudget = false;
+        auto localTransform = [](const JVal& node) {
+            MatrixF transform;
+            const JVal& matrix = node["matrix"];
+            if (matrix.size() == 16) {
+                for (int row = 0; row < 4; ++row)
+                    for (int col = 0; col < 4; ++col)
+                        transform.m[row][col] = (float)matrix[(size_t)(col * 4 + row)].asNum();
+            } else {
+                const JVal& rotation = node["rotation"];
+                if (rotation.size() == 4)
+                    transform = QuatF((float)rotation[0u].asNum(), (float)rotation[1u].asNum(),
+                        (float)rotation[2u].asNum(), (float)rotation[3u].asNum()).toMatrix();
+                const JVal& scale = node["scale"];
+                if (scale.size() == 3) {
+                    MatrixF scaling;
+                    scaling.setScale({(float)scale[0u].asNum(), (float)scale[1u].asNum(), (float)scale[2u].asNum()});
+                    transform = transform * scaling;
+                }
+                const JVal& translation = node["translation"];
+                if (translation.size() == 3)
+                    transform.setTranslation({(float)translation[0u].asNum(), (float)translation[1u].asNum(),
+                                              (float)translation[2u].asNum()});
+            }
+            return transform;
+        };
+        for (size_t si = 0; si < scenes.size(); ++si) {
+            const std::string& name = scenes[si]["name"].asStr();
+            if (!name.starts_with("Detail") || name.size() <= 6) continue;
+            const std::string digits = name.substr(6);
+            if (digits.find_first_not_of("0123456789") != std::string::npos || digits.size() > 6) continue;
+            GLBMesh::TreeDetail detail;
+            detail.size = (float)std::stoi(digits);
+            std::vector<bool> visiting(nodes.size(), false);
+            std::function<void(size_t, const MatrixF&, unsigned)> visit;
+            visit = [&](size_t index, const MatrixF& parent, unsigned depth) {
+                if (index >= nodes.size() || visiting[index] || depth > 128 || overBudget) return;
+                if (++visitBudget > 1000000) { overBudget = true; return; }
+                visiting[index] = true;
+                const JVal& node = nodes[index];
+                const MatrixF transform = parent * localTransform(node);
+                if (node["extras"]["treePart"].t == JType::Str && node["mesh"].t == JType::Num) {
+                    const int64_t source = node["mesh"].asInt();
+                    if (source >= 0 && (size_t)source < sourceParts.size()) {
+                        const MatrixF inverse = transform.inverse();
+                        for (size_t part : sourceParts[(size_t)source]) {
+                            if (part >= result.meshes.size()) continue;
+                            vertexBudget += result.meshes[part].vertices.size();
+                            if (vertexBudget > 16000000) { overBudget = true; break; }
+                            MeshData mesh = result.meshes[part];
+                            for (auto& v : mesh.vertices) {
+                                v.pos = transform.transform(v.pos);
+                                const Point3F n = v.normal;
+                                Point3F normal{
+                                    inverse.m[0][0]*n.x + inverse.m[1][0]*n.y + inverse.m[2][0]*n.z,
+                                    inverse.m[0][1]*n.x + inverse.m[1][1]*n.y + inverse.m[2][1]*n.z,
+                                    inverse.m[0][2]*n.x + inverse.m[1][2]*n.y + inverse.m[2][2]*n.z};
+                                const float length = std::sqrt(normal.x*normal.x + normal.y*normal.y + normal.z*normal.z);
+                                if (length > 1e-8f) v.normal = {normal.x/length, normal.y/length, normal.z/length};
+                            }
+                            detail.meshIndices.push_back((int32_t)instances.size());
+                            instances.push_back(std::move(mesh));
+                        }
+                    }
+                }
+                const JVal& children = node["children"];
+                for (size_t ci = 0; ci < children.size(); ++ci)
+                    if (children[ci].t == JType::Num && children[ci].asInt() >= 0)
+                        visit((size_t)children[ci].asInt(), transform, depth + 1);
+                visiting[index] = false;
+            };
+            const JVal& sceneNodes = scenes[si]["nodes"];
+            for (size_t ni = 0; ni < sceneNodes.size(); ++ni)
+                if (sceneNodes[ni].t == JType::Num && sceneNodes[ni].asInt() >= 0)
+                    visit((size_t)sceneNodes[ni].asInt(), MatrixF{}, 0);
+            if (!detail.meshIndices.empty()) details.push_back(std::move(detail));
+        }
+        if (overBudget || details.empty()) return {};
+        if (!details.empty()) {
+            std::sort(details.begin(), details.end(), [](const auto& a, const auto& b) { return a.size > b.size; });
+            result.meshes = std::move(instances);
+            result.treeDetails = std::move(details);
         }
     }
 

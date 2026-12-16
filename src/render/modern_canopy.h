@@ -41,8 +41,8 @@ inline bool allowed(bool modern, bool requested, bool commander, bool live) {
 }
 
 // Original DTS bounds in the actual render transform, including authored
-// scale and tilt. Returns {offset X, offset Z, base Y, inverse height}.
-inline ColorF drawParams(const MatrixF& model, Point3F lo, Point3F hi, Point3F wind, float seconds) {
+// scale and tilt. The last two components describe base Y and inverse height.
+inline ColorF drawParams(const MatrixF& model, Point3F lo, Point3F hi) {
     if (lo.x > hi.x || lo.y > hi.y || lo.z > hi.z) return {};
     const Point3F half{(hi.x - lo.x) * 0.5f, (hi.y - lo.y) * 0.5f, (hi.z - lo.z) * 0.5f};
     const Point3F center{lo.x + half.x, lo.y + half.y, lo.z + half.z};
@@ -52,21 +52,14 @@ inline ColorF drawParams(const MatrixF& model, Point3F lo, Point3F hi, Point3F w
     const float height = radius * 2.0f;
     if (!std::isfinite(y) || !std::isfinite(height) || height < 0.1f) return {};
 
-    // Stable on replay seek: position drives phase, not draw order.
-    const Point3F position = model.transform({0, 0, 0});
-    if (!(std::isfinite(position.x) && std::isfinite(position.z))) return {};
-    const float phase = std::remainder(position.x, 257.0f) * 0.075f +
-                        std::remainder(position.z, 263.0f) * 0.049f;
-    const double time = std::isfinite(seconds) ? seconds : 0.0;
+    return {0, 0, y - radius, 1.0f / height};
+}
+
+// Match MapGenius's downwind convention and speed response. The returned
+// components are world X, world Z and strength.
+inline Point3F windParams(Point3F wind) {
     const float speed = std::hypot(wind.x, wind.z);
-    const bool hasWind = std::isfinite(speed) && speed > 0.025f;
-    const float gain = hasWind ? std::min(speed, 4.5f) / 4.5f : 0.0f;
-    const Point2F direction = hasWind ? Point2F{wind.x / speed, wind.z / speed}
-                                     : Point2F{0.95f, 0.31225f};
-    const float travel = std::min(height * (0.005f + 0.016f * gain), 0.44f);
-    const float primary = travel * (0.34f * gain + 0.64f * float(std::sin(1.54 * time + phase)));
-    const float lateral = travel * 0.26f * float(std::sin(2.43 * time - phase));
-    return {primary * direction.x - lateral * direction.y,
-            primary * direction.y + lateral * direction.x, y - radius, 1.0f / height};
+    if (!std::isfinite(speed) || speed <= 0.0f) return {};
+    return {-wind.x / speed, -wind.z / speed, speed / (2.5f + speed)};
 }
 }

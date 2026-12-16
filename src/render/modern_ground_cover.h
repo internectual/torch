@@ -13,8 +13,31 @@ struct TerrainBlock;
 
 namespace GroundCover {
 constexpr float tileSpan = 32.0f;
-constexpr float drawRadius = 114.0f;
+constexpr float drawRadius = 88.0f;
 constexpr int samplesPerAxis = 7;
+
+struct LodRange { float fadeStart, reach; };
+inline constexpr LodRange lodRange(int kind) {
+    if (kind == 0) return {38.0f, 68.0f};       // grass blades
+    if (kind == 1) return {23.0f, 39.0f};       // stones
+    if (kind == 2) return {22.0f, 36.0f};       // exposed roots
+    if (kind == 3) return {16.0f, 30.0f};       // vines
+    if (kind == 4) return {13.0f, 26.0f};       // broad leaves
+    if (kind == 8) return {83.0f, 88.0f};       // distant grass cover
+    if (kind == 9) return {19.0f, 36.0f};       // hillside sod and exposed earth
+    return {16.0f, 30.0f};                      // litter and gravel
+}
+
+inline float coverCutoff(float rank) {
+    if (rank <= 1.0f / 3.0f) return 88.0f;
+    if (rank <= 0.5f) return 88.0f - 23.0f * ((rank - 1.0f / 3.0f) / (0.5f - 1.0f / 3.0f));
+    return 65.0f - 23.0f * ((rank - 0.5f) / 0.5f);
+}
+
+inline bool withinLodRange(int kind, float dx, float dy, float dz, float cutoff = 88.0f) {
+    const float reach = kind == 8 ? cutoff : lodRange(kind).reach;
+    return dx * dx + dy * dy + dz * dz < reach * reach;
+}
 
 inline bool allowed(bool modern, bool requested, bool commander, bool live) {
     return modern && requested && !commander && !live;

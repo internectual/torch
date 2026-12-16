@@ -226,7 +226,7 @@ in `<output>/base/` when using a ZIP game-data source. If the configured game
 data does not contain it, Torch also looks for an existing copy in
 `$T2LAUNCH_DIR/zGridSkyBox.vl2` or `~/t2launch/zGridSkyBox.vl2`. The sky's environment
 map also uses the stock `lush.vl2`. The settings panel shows both rule paths
-and the sky-rotation control together under Render modifiers.
+under Render modifiers. Sky rotation is on the MapGenius tab.
 
 ## Post-processing (ReShade effects)
 
@@ -267,8 +267,12 @@ assumes the default `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE` of 1000.
 
 ### Modern lighting (opt-in)
 
-In the Developer Panel (Pause), open **Settings → Render modifiers → Modern
-lighting**. Classic is the default. Modern adds subtle sky exposure, terrain
+See the [MapGenius parity audit](docs/mapgenius-parity.md) for the pinned
+reference, verification scope and remaining visual differences.
+
+In the Developer Panel (Pause), open **MapGenius → Modern lighting**. The tab
+links to the upstream repository and the commit used for the backports.
+Classic is the default. Modern adds subtle sky exposure, terrain
 sky fill and moving shadows from the first visible stock cloud layer. This is
 a rendering-only setting: the existing fog ranges, baked terrain shadows,
 sky rotation, and game data are unchanged. It respects the Sky and Clouds
@@ -283,7 +287,7 @@ water seen from above. Water levels, collision, underwater rendering, lava,
 quicksand, and Classic are unchanged. Without a loaded skybox the water keeps
 its stock environment map.
 
-The Render modifiers section exposes MapGenius terrain normal strength
+The MapGenius tab exposes terrain normal strength
 (default 1, range 0–2), parallax strength (0.5, 0–2), close-up detail (0.5,
 0–1), detail relief (0.5, 0–2), macro normal strength (1, 0–2), and macro
 normal tiling (4×, 0.25–16×). These values are live shader controls and are
@@ -309,6 +313,15 @@ Exposure + lit clouds modes. The default is Exposure + lit clouds; its cloud
 lighting is estimated from bright, low-saturation areas of the loaded skybox
 and the mission sun direction.
 
+Sky gain defaults to 1 (0–1). DIF lightmap, sun, and sky exposure each
+default to 0 EV (−2 to +2 EV). These controls apply live in Modern lighting.
+MapGenius's stitched DIF lightmaps are used when the companion matches the
+native DIF. Animated donor texels follow each interior instance's light
+state; unsupported bundles use the native lightmap path. Reload the map after
+enabling Modern lighting to load stitched lightmaps. Terrain paint companions
+supply normal, height, and occlusion data when a matching surface atlas is
+unavailable.
+
 Modern also brightens recognised DIF lamp lenses according to the active
 lightmap and adds a small amount of terrain-coloured bounce to exterior-facing
 surfaces near the ground. It does not change the baked, animated, or alarm
@@ -323,10 +336,11 @@ the width updates the seam blend live.
 but remain inactive until Modern lighting is selected. Shadowed fog samples the existing sun shadow map
 along the view ray; it varies illumination without changing mission fog
 ranges, density, or culling. It falls back to standard fog when dynamic
-shadows are unavailable. **Weather surfaces** adds rain wetness (not snow or
-sand) and brief lightning illumination driven by existing local strikes or
+shadows are unavailable. **Weather surfaces** adds rain wetness, snow cover,
+and brief lightning illumination driven by existing local strikes or
 decoded retail lightning events. The stock particle, bolt, thunder, and
-simulation paths are unchanged. Both options save on normal client exit.
+simulation paths are unchanged. Modern snow accumulates and melts gradually;
+it can be disabled separately. These options save on normal client exit.
 
 **Ground cover** is enabled in preferences by default and requires Modern
 lighting. It uses
@@ -461,20 +475,24 @@ to an extracted installation, or pass `-data` on the command line. ZIP data
 directories are read without extracting them; use `#` to identify the root
 prefix inside the archive. Nested VL2 archives are mounted from ZIP data.
 
-MapGenius's generated texture encodings, companion maps, render profiles, and
+MapGenius's generated texture encodings, companion maps, render profiles, DIF
+lighting bundles, and
 modern GLB companions can be bundled as a `MapGenius.vl2` overlay. The builder
 uses the MapGenius checkout's `meshoptimizer` npm dependency to unpack its
 meshopt-compressed tree GLBs into the format Torch reads. Install the checkout's
 npm dependencies before building. It also fills in the MapGenius `terrainDetail`
 profile for LushWorld and DesertWorld materials while preserving each material's
 existing terrain paint. This activates the bundled biome detail atlas in Torch.
-To refresh the bundle and install it under the ZIP's `base/` directory, run:
+To refresh the bundle in an extracted installation, run
 
 ```sh
 python tools/build_mapgenius_vl2.py /path/to/t2-mapper/docs/base \
-  /tmp/MapGenius.vl2 \
-  --install-data-zip /path/to/t2-linux.zip --data-prefix t2-linux
+  "$HOME/t2-linux/base/MapGenius.vl2"
 ```
+
+Keep source ZIP archives read-only. Torch mounts the standalone
+`MapGenius.vl2` from `dataDir/base/` or `outputDir/base/` after the stock
+archives. The output copy takes precedence when both are present.
 
 To generate WebP and KTX2 siblings for legacy raster textures that do not yet
 have MapGenius encodings, create an overlay and pass it to the same builder:
@@ -482,21 +500,17 @@ have MapGenius encodings, create an overlay and pass it to the same builder:
 ```sh
 python tools/convert_texture_assets.py /path/to/t2-data /tmp/torch-texture-overlay
 python tools/build_mapgenius_vl2.py /path/to/t2-mapper/docs/base \
-  /tmp/MapGenius.vl2 --additional-assets /tmp/torch-texture-overlay \
-  --install-data-zip /path/to/t2-linux.zip --data-prefix t2-linux
+  "$HOME/t2-linux/base/MapGenius.vl2" --additional-assets /tmp/torch-texture-overlay
 ```
 
 This offline conversion preserves the original images and creates encoded
 variants. It does not invent missing normal, roughness, ORM, or weathering maps.
 GUI, HUD, and font assets are skipped unless `--include-ui` is specified.
 
-The installer rebuilds and validates the ZIP before replacing it. Torch mounts
-`MapGenius.vl2` after the stock archives.
-
-For example:
+For example
 
 ```sh
-./build/torch -data "$HOME/Downloads/t2-linux.zip#t2-linux/"
+./build/torch -data "$HOME/t2-linux"
 ```
 
 `torch.cfg` is read from the current directory, falling back to the executable's

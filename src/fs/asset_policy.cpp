@@ -29,6 +29,12 @@ bool isOriginalRuntimePath(std::string_view path) {
                        [](unsigned char c) { return (char)std::tolower(c); });
         if (suffix == ".render.json") return true;
     }
+    if (path.size() >= 13) {
+        std::string suffix(path.substr(path.size() - 13));
+        std::transform(suffix.begin(), suffix.end(), suffix.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (suffix == ".lighting.bin") return true;
+    }
     const auto slash = path.find_last_of('/');
     const auto dot = path.find_last_of('.');
     if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash))
@@ -41,12 +47,35 @@ bool isOriginalRuntimePath(std::string_view path) {
     std::transform(foldedPath.begin(), foldedPath.end(), foldedPath.begin(),
                    [](unsigned char c) { return (char)std::tolower(c); });
 
+    // Authored MapGenius growth recipes belong to their matching DTS
+    // companion directory, just like the generated tree model.
+    if (foldedPath.ends_with(".tree.json")) {
+        std::string_view companion = foldedPath;
+        if (companion.starts_with("shapes/")) companion.remove_prefix(7);
+        if (!companion.starts_with("@")) return false;
+        const size_t sourceEnd = companion.find(".dts/");
+        if (sourceEnd == std::string_view::npos || sourceEnd <= 1) return false;
+        const auto sourceName = companion.substr(1, sourceEnd - 1);
+        const auto recipe = companion.substr(sourceEnd + 5);
+        return recipe.size() == sourceName.size() + 10 &&
+               recipe.substr(0, sourceName.size()) == sourceName &&
+               recipe.substr(sourceName.size()) == ".tree.json";
+    }
+
     // MapGenius modern tree companions are stored beside their stock DTS
     // source. Keep GLB out of the general runtime allowlist so unrelated
     // converted models do not become implicit original assets.
     if (extension == ".glb") {
-        return foldedPath.starts_with("shapes/@") &&
-               foldedPath.find(".dts/") != std::string::npos;
+        std::string_view companion = foldedPath;
+        if (companion.starts_with("shapes/")) companion.remove_prefix(7);
+        if (!companion.starts_with("@")) return false;
+        const size_t sourceEnd = companion.find(".dts/");
+        if (sourceEnd == std::string_view::npos || sourceEnd <= 1) return false;
+        const std::string_view sourceName = companion.substr(1, sourceEnd - 1);
+        const std::string_view companionName = companion.substr(sourceEnd + 5);
+        return companionName.size() == sourceName.size() + 4 &&
+               companionName.substr(0, sourceName.size()) == sourceName &&
+               companionName.substr(sourceName.size()) == ".glb";
     }
 
     // This is intentionally an allowlist. In particular, GLB and other
@@ -70,6 +99,18 @@ bool isOriginalRuntimePath(std::string_view path) {
     // extension (for example `LushWorld.RockLight`). Texture resolution adds
     // the real raster/variant suffix after this policy check.
     if (foldedPath.starts_with("textures/terrain/")) return true;
+    // Player skin materials are also addressed by dotted logical names
+    // (for example `textures/skins/horde.lbioderm`). Let the texture resolver
+    // append the actual image extension while limiting this exception to the
+    // stock armor material names.
+    if (foldedPath.starts_with("textures/skins/")) {
+        static constexpr std::string_view skinMaterials[] = {
+            ".lmale", ".mmale", ".hmale", ".lfemale", ".mfemale", ".hfemale",
+            ".lbioderm", ".mbioderm", ".hbioderm"
+        };
+        for (const auto material : skinMaterials)
+            if (foldedPath.ends_with(material)) return true;
+    }
     return false;
 }
 
