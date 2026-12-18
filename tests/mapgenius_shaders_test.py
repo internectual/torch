@@ -8,6 +8,18 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 validator = sys.argv[1]
 shader = (root / "src/render/shader.cpp").read_text()
+# GLSL linking cannot detect runtime texture-unit aliases. A single point
+# light used to invalidate all subsequent default-shader draws on Katabatic.
+renderer = (root / "src/render/renderer.cpp").read_text()
+terrain = (root / "src/render/terrain.cpp").read_text()
+falloff = int(re.search(r'constexpr int32_t falloffUnit = (\d+);', renderer)[1])
+assert 'glActiveTexture(GL_TEXTURE0 + falloffUnit)' in renderer
+assert 'setUniform("uLightFalloff", falloffUnit)' in renderer
+for source, name in ((shader, "difProbeDirections"), (terrain, "uOverlayDetailORM"),
+                     (shader, "uRoomReflection"), (shader, "uShadowMap"), (shader, "uFogNoise")):
+    unit = int(re.search(r'setUniform\("' + name + r'", \(int32_t\)(\d+)\)', source)[1])
+    if unit == falloff:
+        raise AssertionError(f"Dynamic light falloff collides with {name} on unit {unit}")
 probe = (root / "src/render/dif_probe_shader.h").read_text().split('R"PROBE(', 1)[1].split(')PROBE";', 1)[0]
 for river_path in (
     "float channel = 1.0 - exp(-0.32 * max(mapGeniusRiverDepth, 0.0) / underwaterCosine);",

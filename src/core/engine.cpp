@@ -477,7 +477,16 @@ bool Engine::init(int argc, char* argv[]) {
         ++i;
     }
 
-    Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING " (built " __DATE__ " " __TIME__ ")");
+    // Incremental links can reuse this object file for many builds.
+    struct stat executable{};
+    std::tm modified{};
+    char timestamp[64]{};
+    if (::stat("/proc/self/exe", &executable) == 0 &&
+        localtime_r(&executable.st_mtime, &modified) &&
+        std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S %Z", &modified))
+        Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING " (executable modified %s)", timestamp);
+    else
+        Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING);
 
     // Single-instance lock
     snprintf(s_lockPath, sizeof(s_lockPath), "%s/torch.lock", torchTempDir().c_str());
@@ -1109,12 +1118,27 @@ bool Engine::init(int argc, char* argv[]) {
     std::stable_sort(archives.begin(), archives.end(), [&](const std::string& a, const std::string& b) {
         return !isMapGeniusArchive(a) && isMapGeniusArchive(b);
     });
+    std::vector<std::string> mountedMapGenius;
+    auto reportMapGeniusMount = [&](const std::string& path) {
+        if (!isMapGeniusArchive(path)) return;
+        mountedMapGenius.push_back(path);
+        Console::instance().printf(LogLevel::Info, "Mounted MapGenius VL2: %s", path.c_str());
+    };
+    auto reportMapGeniusFailure = [&](const std::string& path) {
+        if (isMapGeniusArchive(path))
+            Console::instance().printf(LogLevel::Warn, "Failed to mount MapGenius VL2: %s", path.c_str());
+    };
     Console::instance().printf(LogLevel::Info, "Found %zu archives", archives.size());
     for (auto& a : archives) {
         if (zipRoot) {
             auto* nested = new ZipArchive;
-            if (nested->openMember(*zipRoot, a.c_str())) fs.addArchive(nested);
-            else delete nested;
+            if (nested->openMember(*zipRoot, a.c_str())) {
+                fs.addArchive(nested);
+                reportMapGeniusMount(a);
+            } else {
+                delete nested;
+                reportMapGeniusFailure(a);
+            }
             continue;
         }
         std::string extension = std::filesystem::path(a).extension().string();
@@ -1124,8 +1148,10 @@ bool Engine::init(int argc, char* argv[]) {
             if (vl2->open(a.c_str())) {
                 fs.addArchive(vl2);
                 Console::instance().printf(LogLevel::Debug, "Mounted VL2: %s", a.c_str());
+                reportMapGeniusMount(a);
             } else {
                 delete vl2;
+                reportMapGeniusFailure(a);
             }
         } else {
             auto* vol = new VolArchive;
@@ -1184,9 +1210,10 @@ bool Engine::init(int argc, char* argv[]) {
                 auto* vl2 = new Vl2Archive;
                 if (vl2->open(archive.c_str())) {
                     fs.addArchive(vl2);
-                    Console::instance().printf(LogLevel::Info, "Mounted MapGenius VL2: %s", archive.c_str());
+                    reportMapGeniusMount(archive);
                 } else {
                     delete vl2;
+                    reportMapGeniusFailure(archive);
                 }
             }
         }
@@ -1203,11 +1230,23 @@ bool Engine::init(int argc, char* argv[]) {
             if (vl2->open(archive.c_str())) {
                 fs.addArchive(vl2);
                 Console::instance().printf(LogLevel::Info, "Mounted add-on VL2: %s", archive.c_str());
+                reportMapGeniusMount(archive);
             } else {
                 delete vl2;
+                reportMapGeniusFailure(archive);
             }
         }
     }
+
+    Console::instance().addCommand("mapGeniusStatus", [mountedMapGenius](int32_t, const char* const*) {
+        auto& console = Console::instance();
+        if (mountedMapGenius.empty()) {
+            console.printf(LogLevel::Warn, "MapGenius.vl2 is not mounted. Check dataDir/base and outputDir/base.");
+            return;
+        }
+        for (const auto& path : mountedMapGenius)
+            console.printf(LogLevel::Info, "Mounted MapGenius VL2: %s", path.c_str());
+    }, "mapGeniusStatus - show mounted MapGenius archives");
 
     if (!testDifPath.empty()) {
         std::string sourceName = testDifPath;

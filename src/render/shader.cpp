@@ -2341,6 +2341,13 @@ void ShaderManager::init() {
     defaultShader->setUniform("difProbeVisibility", (int32_t)15);
     defaultShader->setUniform("uOriginalDIFMap", (int32_t)14);
     defaultShader->setUniform("uRoomReflection", (int32_t)7);
+    // GUI previews draw before the world sets up weather and shadow uniforms.
+    // Different sampler types cannot share a texture unit, even when their
+    // feature is disabled, or OpenGL rejects the entire draw.
+    defaultShader->setUniform("uShadowMap", (int32_t)5);
+    defaultShader->setUniform("uFogNoise", (int32_t)18);
+    defaultShader->setUniform("uFogCloudMap", (int32_t)17);
+    defaultShader->setUniform("uRainExposure", (int32_t)16);
 
     terrainShader = new Shader();
     if (!terrainShader->load(terrainVert, withWeather(terrainFrag).c_str())) {

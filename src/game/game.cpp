@@ -9016,8 +9016,9 @@ void World::renderWater(bool modernLighting) {
     glDepthMask(depthWriteWasOn);
     glBlendFuncSeparate((GLenum)blendSrcRGB, (GLenum)blendDstRGB,
                         (GLenum)blendSrcAlpha, (GLenum)blendDstAlpha);
-    glPolygonMode(GL_FRONT,(GLenum)polygonMode[0]);
-    glPolygonMode(GL_BACK,(GLenum)polygonMode[1]);
+    // Core profiles accept GL_FRONT_AND_BACK here. Separate faces generate
+    // GL_INVALID_ENUM and leave the water's polygon mode active for the scene.
+    glPolygonMode(GL_FRONT_AND_BACK, (GLenum)polygonMode[0]);
 }
 
 bool World::toggleWaterWireframe(const std::string& name) {
@@ -13904,10 +13905,38 @@ void Game::render(float dt) {
                  rp = {seatFrame->m[0][3], -seatFrame->m[2][3], seatFrame->m[1][3]};
              applyShapeBaseAudio(*g, idx, seatFrame ? rp : p, nativeDatablocks);
 
-            // Try to load a shape for this ghost class
-             if (!g->shape && !isEffectOnlyGhostClass(g->className)) {
-                g->shape = getOrLoadDemoShape(g->className, g->skinName, g->shapeName);
-            }
+            // Live target information can arrive after the ghost, and can
+            // change again on respawn. Resolve the player against the current
+            // datablock and skin rather than retaining the first shape.
+             if (player) {
+                 std::string ref = g->shapeName;
+                 if (g->hasDatablock) {
+                     const auto block = nativeDatablocks.find((uint32_t)g->datablockId);
+                     if (block != nativeDatablocks.end() && !block->second.decoded.shapeFile.empty())
+                         ref = normalizeShapePath(block->second.decoded.shapeFile);
+                 }
+                 const int id = g->hasDatablock ? g->datablockId : -1;
+                 if (!g->shape || g->renderedDatablockId != id ||
+                     g->renderedSkinName != g->skinName || g->renderedShapeRef != ref) {
+                     g->shape = getOrLoadDemoShape(g->className, g->skinName, ref);
+                     g->renderedDatablockId = id;
+                     g->renderedSkinName = g->skinName;
+                     g->renderedShapeRef = ref;
+                     g->skinApplied = false;
+                     g->animLastIndex = g->animPrevIndex = -1;
+                 }
+                 if (g->shape && !g->skinApplied && !g->skinName.empty()) {
+                     auto* playerShape = const_cast<DTSShape*>(g->shape);
+                     auto applied = s_demoSkinApplied.find(playerShape);
+                     if (applied == s_demoSkinApplied.end() || applied->second != g->skinName) {
+                         playerShape->applySkin(g->skinName);
+                         s_demoSkinApplied[playerShape] = g->skinName;
+                     }
+                     g->skinApplied = true;
+                 }
+             } else if (!g->shape && !isEffectOnlyGhostClass(g->className)) {
+                 g->shape = getOrLoadDemoShape(g->className, g->skinName, g->shapeName);
+             }
 
             if (g->shape && g->shape->loaded) {
                 MatrixF model;

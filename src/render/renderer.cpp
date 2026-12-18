@@ -481,9 +481,13 @@ void Renderer::setDynamicLights(const std::vector<DynamicPointLight>& lights) {
     }
     // Projected radius in pixels: radius / distance x height / (2 tan(fov/2)).
     const float pixelsPerUnit = (float)cfg.height * 0.5f * projection.m[1][1];
+    // Unit 13 holds the DIF probe array and the terrain ORM map. Sharing
+    // it with a sampler2D invalidates shape draws even after lights expire.
+    constexpr int32_t falloffUnit = 19;
     auto apply = [&](Shader* shader) {
         if (!shader) return;
         shader->bind();
+        shader->setUniform("uLightFalloff", falloffUnit);
         shader->setUniform("uPointLightCount", (int32_t)dynamicLights.size());
         for (int i = 0; i < MAX_DYNAMIC_LIGHTS; ++i) {
             const auto* light = i < (int)dynamicLights.size() ? &dynamicLights[i] : nullptr;
@@ -505,16 +509,11 @@ void Renderer::setDynamicLights(const std::vector<DynamicPointLight>& lights) {
     // textures its projected discs with.
     if (!lightFalloffTexture) lightFalloffTexture = loadTexture("textures/special/lightFalloffMono");
     if (lightFalloffTexture) {
-        glActiveTexture(GL_TEXTURE13);
+        glActiveTexture(GL_TEXTURE0 + falloffUnit);
         glBindTexture(GL_TEXTURE_2D, lightFalloffTexture->id);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glActiveTexture(GL_TEXTURE0);
-        for (Shader* shader : {ShaderManager::getDefaultShader(), ShaderManager::getTerrainShader()}) {
-            if (!shader) continue;
-            shader->bind();
-            shader->setUniform("uLightFalloff", (int32_t)13);
-        }
     }
 }
 
