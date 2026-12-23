@@ -1,5 +1,6 @@
 #include "render/shader.h"
 #include "core/console.h"
+#include "render/dif_probe_shader.h"
 
 Shader* ShaderManager::defaultShader = nullptr;
 Shader* ShaderManager::terrainShader = nullptr;
@@ -27,9 +28,46 @@ layout(location = 9) in vec2 aBladeWind;
 uniform mat4 uProjection;
 uniform mat4 uView;
 uniform mat4 uModel;
+uniform vec3 uDIFProbeOrigin;
+uniform float uDIFProbeStep = 1.0;
 uniform vec3 uCamPos = vec3(0);
-uniform vec4 uModernCanopy; // world XZ displacement, base Y, inverse height
+uniform vec4 uModernCanopy; // base Y and inverse height in Z and W
+uniform vec3 uModernCanopyWind; // downwind XZ direction and strength
 uniform float uModernCanopyTime = 0.0;
+uniform float uWeatherWet, uWeatherRainTime;
+uniform sampler2D uRainExposure;
+uniform bool uRainExposureEnabled, uAlphaTest;
+uniform vec3 uRainExposureCenter;
+
+float canopyLeafHash(vec2 key) {
+    vec3 p = fract(key.xyx * vec3(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+float canopyRainImpulse(vec2 key) {
+    float seed = canopyLeafHash(key);
+    float cycle = uWeatherRainTime * 1.6 + seed;
+    vec2 event = vec2(seed * 127.1, floor(cycle));
+    float arrival = canopyLeafHash(event.yx + 2.7);
+    float age = (fract(cycle) - 0.44 * arrival) / 1.6;
+    if (age <= 0.0 || age >= 0.32 || canopyLeafHash(event) >= uWeatherWet * 0.22) return 0.0;
+    return exp(-14.0*age) * sin(38.0*age) * (1.0-smoothstep(0.24,0.32,age))
+        * (0.74 + 0.38 * seed + 0.55 * arrival);
+}
+float canopyRainExposure(vec3 p) {
+    if (!uRainExposureEnabled) return 1.0;
+    vec2 uv = (p.xz - uRainExposureCenter.xz) / 352.0 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return 1.0;
+    vec2 grid = uv * 512.0 - 0.5;
+    ivec2 base = ivec2(floor(grid));
+    vec2 f = fract(grid);
+    float a = smoothstep(-0.35,-0.07,p.y-texelFetch(uRainExposure,clamp(base,ivec2(0),ivec2(511)),0).r);
+    float b = smoothstep(-0.35,-0.07,p.y-texelFetch(uRainExposure,clamp(base+ivec2(1,0),ivec2(0),ivec2(511)),0).r);
+    float c = smoothstep(-0.35,-0.07,p.y-texelFetch(uRainExposure,clamp(base+ivec2(0,1),ivec2(0),ivec2(511)),0).r);
+    float d = smoothstep(-0.35,-0.07,p.y-texelFetch(uRainExposure,clamp(base+ivec2(1,1),ivec2(0),ivec2(511)),0).r);
+    float edge = smoothstep(0.0,0.025,min(min(uv.x,uv.y),min(1.0-uv.x,1.0-uv.y)));
+    return mix(1.0,mix(mix(a,b,f.x),mix(c,d,f.x),f.y),edge);
+}
 
 // Tribes 2 shape lighting (SceneObject::installLights), gamma space and
 // per vertex like the engine's fixed-function GL lights.
@@ -54,6 +92,9 @@ out vec3 vShapeLight;
 out vec3 vDIFRockChart0;
 out vec3 vDIFRockChart1;
 out vec3 vDIFRockChart2;
+out vec2 vOriginalDIFUV;
+out vec3 vDifProbe;
+flat out vec3 vDifReceiverNormal;
 
 vec3 shapeLighting(vec3 n, vec3 position) {
     vec3 lighting;
@@ -82,19 +123,40 @@ vec3 shapeLighting(vec3 n, vec3 position) {
 }
 
 void main() {
+    vec3 probeNormal = length(aNormal) > 1.e-6 ? normalize(aNormal.yzx) : vec3(0, 1, 0);
+    vDifReceiverNormal = probeNormal;
+    vDifProbe = (aPos.yzx + probeNormal * 0.001 - uDIFProbeOrigin) / max(uDIFProbeStep, 0.001);
     vec4 worldPos = uModel * vec4(aPos, 1.0);
     if (uModernCanopy.w > 0.0) {
         float height = (worldPos.y - uModernCanopy.z) * uModernCanopy.w;
-        float sway = smoothstep(0.21, 0.96, height);
-        // Fade the bend before the tree becomes a small, shimmering cutout.
-        float nearCanopy = 1.0 - smoothstep(70.0, 155.0, length(worldPos.xyz - uCamPos));
-        worldPos.xz += uModernCanopy.xy * sway * sway * nearCanopy;
-        if (aLeafDetail.w >= 0.0) {
-            float flex = clamp(0.025 * abs(aLeafDetail.z) + 0.7 * abs(aBladeWind.y), 0.0, 1.0);
-            float phase = 2.13 * uModernCanopyTime + aLeafDetail.z + aBladeWind.x;
-            float flutter = sin(phase + dot(worldPos.xz, vec2(0.31, 0.23)));
-            vec3 leafNormal = normalize(mat3(uModel) * aNormal);
-            worldPos.xyz += leafNormal * (0.014 * flex * flutter * nearCanopy);
+        float strength = uModernCanopyWind.z;
+        if (strength > 0.0) {
+            float crown = smoothstep(0.32, 1.0, height);
+            float along = dot(worldPos.xz, uModernCanopyWind.xy);
+            float slow = sin(along * 0.22 - uModernCanopyTime * 0.82);
+            float fast = sin(along * 0.37 - uModernCanopyTime * 2.1 + 0.55 * slow);
+            float gust = 0.58 + mix(0.34*slow + 0.08*fast, 0.10*slow + 0.32*fast, strength);
+            float treeHeight = 1.0 / uModernCanopy.w;
+            float sway = min(0.012 * treeHeight, 0.20) * crown * crown * gust;
+            worldPos.xz += uModernCanopyWind.xy * strength * sway;
+            if (aLeafDetail.w >= 0.0 && length(aNormal) > 0.00001) {
+                vec2 blade = vec2(aLeafDetail.w - 2.0, aLeafDetail.z);
+                if (aBladeWind.y > 0.0) blade = aBladeWind;
+                float phase = dot(worldPos.xz, uModernCanopyWind.xy) * 0.16 - uModernCanopyTime * 1.37;
+                float flutter = sin(2.13 * uModernCanopyTime + phase * 0.32 + blade.x);
+                vec3 leafNormal = normalize(mat3(uModel) * aNormal);
+                worldPos.xyz += leafNormal * (blade.y * strength * (0.15 + 0.11*gust) * flutter);
+            }
+        }
+        if (uAlphaTest && uWeatherWet > 0.0) {
+            vec2 windUv = aUV + (aLeafDetail.w >= 0.0 ? aLeafDetail.xy : vec2(0.0));
+            float tip = clamp(1.0-windUv.y,0.0,1.0);
+            if (tip > 0.0) {
+                vec2 key = floor(worldPos.xz * 0.7) + floor(worldPos.y * 0.6) * vec2(7.1,-2.3);
+                float impulse = canopyRainImpulse(key);
+                if (impulse != 0.0)
+                    worldPos.y -= 0.033 * tip * tip * impulse * canopyRainExposure(worldPos.xyz);
+            }
         }
     }
     gl_Position = uProjection * uView * worldPos;
@@ -104,6 +166,7 @@ void main() {
     vDIFRockChart0 = aDIFRockChart0;
     vDIFRockChart1 = aDIFRockChart1;
     vDIFRockChart2 = aDIFRockChart2;
+    vOriginalDIFUV = aLeafDetail.xy;
     vColor = aColor;
     vWorldPos = worldPos.xyz;
     vec3 n = length(vNormal) > 1e-6 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
@@ -117,10 +180,24 @@ static const char* weatherGLSL = R"(
 uniform sampler2DShadow uShadowMap;
 uniform mat4 uShadowMatrix;
 uniform bool uShadowedFog;
+uniform bool uVolumetricFog;
 uniform float uFogShadowStrength = 1.0;
 uniform float uFogVariation = 0.5;
+uniform vec3 uFogSunShare;
+uniform vec3 uFogSunDirection;
+uniform vec3 uFogWindOffset;
+uniform sampler2D uFogCloudMap;
+uniform vec4 uFogCloudProjection;
+uniform vec3 uFogCloudOffset;
+uniform float uFogCloudStrength;
+uniform sampler3D uFogNoise;
 uniform float uSunHazeStrength = 0.0;
 uniform float uWeatherWet;
+uniform float uWeatherRainTime;
+uniform sampler2D uRainExposure;
+uniform bool uRainExposureEnabled;
+uniform vec3 uRainExposureCenter;
+uniform float uWeatherSnow;
 uniform vec3 uWeatherFlash;
 uniform vec3 uWeatherFlashOrigin;
 uniform float uWeatherFlashRadius;
@@ -139,31 +216,156 @@ vec3 weatherFlashAt(vec3 point) {
     return uWeatherFlash * (reach * reach);
 }
 
-vec3 weatherFogColor(vec3 source, vec3 camera, vec3 point, float opacity, float volume) {
+float fogNoise(vec3 p) {
+    return texture(uFogNoise, p / 32.0).r;
+}
+
+// Cumulative mission extinction at a point along the sight line.
+float fogMass(vec3 camera, vec3 p, float nearDist, float farDist, vec4 v0, vec4 v1, vec4 v2) {
+    float dist = length(p - camera);
+    float haze = 0.0;
+    if (nearDist >= 0.0 && farDist > nearDist) {
+        float r = clamp((dist - nearDist) / (farDist - nearDist), 0.0, 1.0);
+        haze = r * (2.0 - r);
+    }
+    vec4 bands[3] = vec4[3](v0, v1, v2);
+    float volume = 0.0, dy = abs(p.y - camera.y);
+    for (int i = 0; i < 3; ++i) {
+        vec4 v = bands[i];
+        if (v.x <= 0.0 || v.z <= v.y) continue;
+        if (dy > 0.01) {
+            float overlap = max(0.0, min(max(camera.y, p.y), v.z) -
+                                     max(min(camera.y, p.y), v.y));
+            volume += dist * overlap / dy * v.x * v.w;
+        } else if (camera.y >= v.y && camera.y <= v.z) volume += dist * v.x * v.w;
+    }
+    volume = clamp(volume, 0.0, 1.0);
+    return volume + min(haze, 1.0 - volume);
+}
+
+vec3 weatherFogColor(vec3 source, vec3 camera, vec3 point, inout float opacity, float volume,
+                     float nearDist, float farDist, vec4 v0, vec4 v1, vec4 v2) {
     if (opacity <= 0.0) return source;
     vec3 outColor = source;
-    if (uShadowedFog) {
-        // Four samples along the air path. The mission's original extinction
-        // and fog cut-offs are deliberately left intact.
+    if (uVolumetricFog) {
         vec3 ray = point - camera;
-        float visibility = 0.25 * (fogSunAt(camera + 0.125 * ray) +
-                                  fogSunAt(camera + 0.375 * ray) +
-                                  fogSunAt(camera + 0.625 * ray) +
-                                  fogSunAt(camera + 0.875 * ray));
-        float inVolume = clamp(volume / max(0.001, opacity), 0.0, 1.0);
-        float noise = fract(sin(dot(point.xz + camera.xz * 0.37, vec2(12.9898, 78.233))) * 43758.5453);
-        float variation = mix(1.0, mix(0.65, 1.35, noise), clamp(uFogVariation, 0.0, 1.0));
-        float shadowAmount = (1.0 - visibility) * mix(0.29, 0.52, inVolume) *
-                             clamp(uFogShadowStrength, 0.0, 2.0) * variation;
-        outColor *= 1.0 - clamp(shadowAmount, 0.0, 0.9);
+        float mass = 0.0, blocked = 0.0, variation = 0.0, weightSum = 0.0;
+        // Short intervals near the eye preserve thin height bands. Weight
+        // samples by extinction so clear air contributes no shadow or noise.
+        float phase = fract(dot(mod(floor(gl_FragCoord.xy), 4.0), vec2(0.25, 0.0625)));
+        for (int i = 0; i < 8; ++i) {
+            float end = float(i + 1) / 8.0;
+            float next = fogMass(camera, camera + ray * (end * end), nearDist, farDist, v0, v1, v2);
+            float weight = max(0.0, next - mass);
+            if (weight > 0.0) {
+                float a = float(i) / 8.0;
+                vec3 p = camera + ray * mix(a * a, end * end, 0.25 + 0.5 * phase);
+                if (uFogShadowStrength > 0.0) {
+                    float sun = uShadowedFog ? fogSunAt(p) : 1.0;
+                    if (uFogCloudStrength > 0.0) {
+                        vec2 cloud = p.xz + uFogCloudProjection.xy * max(uFogCloudProjection.z - p.y, 0.0);
+                        vec2 uv = -cloud.yx * uFogCloudProjection.w + uFogCloudOffset.xy;
+                        sun *= 1.0 - smoothstep(0.15, 0.85, texture(uFogCloudMap, uv).a) * uFogCloudStrength;
+                    }
+                    blocked += weight * (1.0 - sun);
+                }
+                if (uFogVariation > 0.0) {
+                    vec3 q = (p - uFogWindOffset) * vec3(0.030, 0.070, 0.030);
+                    float n = 0.72 * fogNoise(q) + 0.28 * fogNoise(q * 2.13);
+                    variation += weight * (2.0 * smoothstep(0.27, 0.73, n) - 1.0);
+                }
+                weightSum += weight;
+            }
+            mass = next;
+            if (mass >= 1.0) break;
+        }
+        if (weightSum > 0.0) {
+            float occluded = clamp(blocked / weightSum, 0.0, 1.0);
+            outColor *= 1.0 - uFogSunShare * occluded * clamp(uFogShadowStrength, 0.0, 1.0);
+            float noise = clamp(variation / weightSum, -1.0, 1.0);
+            opacity = clamp(opacity + opacity * (1.0 - opacity) * noise * uFogVariation, 0.0, 1.0);
+        }
     }
-    outColor += uSunColor * (uSunHazeStrength * opacity * 0.025);
+    float mu = clamp(dot(normalize(point - camera + vec3(0, 0.0001, 0)),
+                         normalize(uFogSunDirection + vec3(0, 0.0001, 0))), -1.0, 1.0);
+    float phase = inversesqrt(max(0.2025, 1.3025 - 1.1 * mu));
+    float aerosol = 0.091125 * phase * phase * phase;
+    outColor += (1.0 - clamp(outColor, 0.0, 1.0)) * uSunColor *
+                (uSunHazeStrength * 0.70 * aerosol);
     return outColor + 0.75 * weatherFlashAt(mix(camera, point, 0.55));
+}
+
+float rainExposureAt(vec3 point) {
+    if (!uRainExposureEnabled) return 1.0;
+    vec2 uv = (point.xz - uRainExposureCenter.xz) / 352.0 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return 1.0;
+    vec2 grid = uv * 512.0 - 0.5;
+    ivec2 base = ivec2(floor(grid));
+    vec2 f = fract(grid);
+    float a = smoothstep(-0.35, -0.07, point.y - texelFetch(uRainExposure, clamp(base, ivec2(0), ivec2(511)), 0).r);
+    float b = smoothstep(-0.35, -0.07, point.y - texelFetch(uRainExposure, clamp(base + ivec2(1, 0), ivec2(0), ivec2(511)), 0).r);
+    float c = smoothstep(-0.35, -0.07, point.y - texelFetch(uRainExposure, clamp(base + ivec2(0, 1), ivec2(0), ivec2(511)), 0).r);
+    float d = smoothstep(-0.35, -0.07, point.y - texelFetch(uRainExposure, clamp(base + ivec2(1, 1), ivec2(0), ivec2(511)), 0).r);
+    float edge = smoothstep(0.0, 0.025, min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y)));
+    return mix(1.0, mix(mix(a, b, f.x), mix(c, d, f.x), f.y), edge);
+}
+
+float rainHash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+vec2 rainRingCell(vec2 local, vec2 cell, float edge, float chance, float scale) {
+    float seed = rainHash(cell);
+    float cycle = uWeatherRainTime * mix(0.94, 2.1, seed) + seed * 37.0;
+    float age = fract(cycle);
+    if (rainHash(cell + floor(cycle) * vec2(0.713, -0.371)) >
+        clamp(uWeatherWet * chance, 0.0, 0.96) || age > 0.54) return vec2(0.0);
+    vec2 center = 0.30 + 0.40 * vec2(seed, rainHash(cell + vec2(7.2, 3.8)));
+    vec2 delta = (local - center) / scale;
+    float dist = length(delta);
+    float radius = mix(0.10, 0.24, rainHash(cell + vec2(-8.2, 1.6))) * age / 0.54;
+    float band = 1.0 - smoothstep(edge * 0.45, edge, abs(dist - radius));
+    float damping = smoothstep(0.015, 0.07, age) * (1.0 - smoothstep(0.18, 0.54, age));
+    return delta / max(0.001, dist) * clamp((dist - radius) / edge, -1.0, 1.0) * band * damping;
+}
+
+vec2 rainRingSlope(vec2 world, float spacing, vec2 offset, float footprint, float chance, float scale) {
+    vec2 grid = world / spacing + offset, cell = floor(grid), local = fract(grid);
+    float edge = 0.016 + min(0.045, footprint / (spacing * scale));
+    vec2 slope = rainRingCell(local, cell, edge, chance, scale);
+    vec2 nearCenter = min(local, 1.0 - local) + 0.30;
+    vec2 side = sign(local - 0.5);
+    float reach = scale * (0.24 + edge);
+    if (scale > 1.0 && nearCenter.x < reach)
+        slope += rainRingCell(local - vec2(side.x, 0.0), cell + vec2(side.x, 0.0), edge, chance, scale);
+    if (scale > 1.0 && nearCenter.y < reach)
+        slope += rainRingCell(local - vec2(0.0, side.y), cell + vec2(0.0, side.y), edge, chance, scale);
+    if (scale > 1.0 && dot(nearCenter, nearCenter) < reach * reach)
+        slope += rainRingCell(local - side, cell + side, edge, chance, scale);
+    return slope;
+}
+
+vec2 rainRipples(vec3 point, bool water) {
+    float footprint = max(length(dFdx(point.xz)), length(dFdy(point.xz)));
+    float detail = 1.0 - smoothstep(0.072, 0.27, footprint);
+    if (uWeatherWet <= 0.0 || detail <= 0.0) return vec2(0.0);
+    detail *= rainExposureAt(point);
+    if (!water)
+        return rainRingSlope(point.xz, 1.32, vec2(3.21, -1.74), footprint, 0.16, 1.0) * detail * uWeatherWet;
+    vec2 a = rainRingSlope(point.xz, 1.32, vec2(0.37, 0.63), footprint, 0.78, 2.0);
+    vec2 b = rainRingSlope(point.xz, 1.90, vec2(7.81, -11.25), footprint, 0.78, 2.0);
+    return (a + b * 0.83) * (0.46 * detail * uWeatherWet);
 }
 
 vec3 rainSurface(vec3 lit, vec3 n, vec3 point, vec3 camera, vec3 sun, float sunVisibility) {
     float grazingWet = uWeatherWet * smoothstep(0.15, 0.87, n.y);
     if (grazingWet <= 0.0) return lit;
+    grazingWet *= rainExposureAt(point);
+    vec2 ripple = rainRipples(point, false) * smoothstep(0.78, 0.98, n.y);
+    n = normalize(n + vec3(ripple.x, 0.0, ripple.y) * 0.52);
+    lit *= 1.0 + 0.35 * dot(ripple, vec2(0.6, 0.8));
     vec3 viewDir = normalize(camera - point + vec3(0.0, 0.001, 0.0));
     vec3 H = sun + viewDir;
     H /= max(length(H), 0.001);
@@ -173,12 +375,35 @@ vec3 rainSurface(vec3 lit, vec3 n, vec3 point, vec3 camera, vec3 sun, float sunV
     return lit * (1.0 - 0.26 * grazingWet) +
            vec3(0.82, 0.90, 1.0) * grazingWet * (0.18 * glint + 0.023 * fresnel);
 }
+
+vec3 snowSurface(vec3 lit, vec3 n, vec3 point) {
+    if (uWeatherSnow <= 0.0) return lit;
+    float facing = smoothstep(0.35, 0.9, n.y);
+    vec2 p = point.xz * 0.16, cell = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = fract(sin(dot(cell, vec2(12.9898, 78.233))) * 43758.5453);
+    float b = fract(sin(dot(cell + vec2(1, 0), vec2(12.9898, 78.233))) * 43758.5453);
+    float c = fract(sin(dot(cell + vec2(0, 1), vec2(12.9898, 78.233))) * 43758.5453);
+    float d = fract(sin(dot(cell + vec2(1, 1), vec2(12.9898, 78.233))) * 43758.5453);
+    float drift = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    float cover = uWeatherSnow * facing * mix(0.72, 1.0, drift);
+    float luminance = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+    return mix(lit, vec3(0.88, 0.94, 1.0) * sqrt(max(luminance, 0.0)),
+               clamp(cover * 0.72, 0.0, 1.0));
+}
 )";
 
 static std::string withWeather(const char* source) {
     std::string text(source);
     constexpr const char* tag = "// TORCH_WEATHER_SHARED";
     text.replace(text.find(tag), std::char_traits<char>::length(tag), weatherGLSL);
+    return text;
+}
+
+static std::string withDIFProbes(const char* source) {
+    std::string text = withWeather(source);
+    constexpr const char* tag = "// TORCH_DIF_PROBES";
+    text.replace(text.find(tag), std::char_traits<char>::length(tag), difProbeGLSL);
     return text;
 }
 
@@ -193,10 +418,20 @@ in vec3 vShapeLight;
 in vec3 vDIFRockChart0;
 in vec3 vDIFRockChart1;
 in vec3 vDIFRockChart2;
+in vec2 vOriginalDIFUV;
+// TORCH_DIF_PROBES
+uniform bool uDIFProbes = false;
+uniform mat4 uModel;
 
 uniform sampler2D uTexture;
 uniform sampler2D uLightmap;
+uniform sampler2D uOriginalDIFMap;
+uniform int uDIFMapView = 0;
+uniform bool uHasOriginalDIFMap = false;
 uniform sampler2D uEnvMap;
+uniform samplerCube uRoomReflection;
+uniform bool uUseRoomReflection = false;
+uniform vec3 uRoomOrigin,uRoomMin,uRoomMax;
 uniform bool uUseTexture;
 uniform bool uUseLightmap = false;
 uniform bool uInterior = false;
@@ -205,6 +440,9 @@ uniform bool uModernInterior = false;
 uniform bool uInteriorFixture = false;
 uniform float uExteriorLightmapFill = 1.0;
 uniform float uExteriorFixtureGlow = 0.5;
+uniform float uDIFLightmapExposure = 0.0;
+uniform float uDIFSunExposure = 0.0;
+uniform float uDIFSkyExposure = 0.0;
 uniform bool uInteriorRockBlend = false;
 uniform float uRockEdgeWidth = 1.0;
 uniform int uInteriorRockFamily = 0;
@@ -431,7 +669,9 @@ vec3 applyAuthoredFog(vec3 color, float distance) {
     // Additive and subtractive materials fade by 1 - fog instead of mixing
     // toward the fog colour (tsMesh.cc disables their fog stage).
     if (uFogAdditive) return color * (1.0 - factor);
-    return mix(color, weatherFogColor(uFogColor, uCamPos, vWorldPos, factor, volume), factor);
+    vec3 fogTint = weatherFogColor(uFogColor, uCamPos, vWorldPos, factor, volume,
+                                   uFogStart, uFogEnd, uFogVolume0, uFogVolume1, uFogVolume2);
+    return mix(color, fogTint, factor);
 }
 
 float shadowPCF(vec4 shadowCoord) {
@@ -524,7 +764,11 @@ void main() {
             FragColor = vec4(0.5, 0.5, 0.5, 1.0);
         return;
     }
-    if (uSelfIlluminated) {
+    if (uInterior && uDIFMapView == 1) {
+        FragColor = vec4(uHasOriginalDIFMap ? texture(uOriginalDIFMap, vOriginalDIFUV).rgb : vec3(0.0), 1.0);
+        return;
+    }
+    if (uSelfIlluminated && !(uInterior && uDIFMapView != 0)) {
         FragColor = vec4(col.rgb, col.a);
     } else if (uInterior) {
         // Torque interior (.dif) formula — output = clamp(lighting * texture).
@@ -542,12 +786,37 @@ void main() {
             shadowFactor = mix(shadowPCF(shadowCoord), 1.0, 1.0 - uShadowStrength);
         }
         // Scene lighting, clamped to [0,1] BEFORE adding the lightmap
-        vec3 sceneLighting = clamp(uSunColor * NdotL * shadowFactor + uAmbient, 0.0, 1.0);
+        vec4 roomColor = vec4(0.0), roomResponse = vec4(0.0);
+        float openSky = 1.0, ambientExposure = 1.0;
+        if (uModernInterior && uDIFProbes)
+            roomResponse = sampleLocalRoomResponse(roomColor, openSky, ambientExposure);
+        if (uDIFMapView >= 2) {
+            vec3 inspection = vec3(0.0);
+            if (uDIFMapView == 2 && uUseLightmap)
+                inspection = texture(uLightmap, vUV2).rgb * (uModernInterior ? exp2(uDIFLightmapExposure) : 1.0);
+            if (uDIFMapView == 3) inspection = vec3(ambientExposure);
+            if (uDIFMapView == 4) inspection = vec3(openSky);
+            if (uDIFMapView == 5) inspection = vec3(openSky, ambientExposure, ambientExposure);
+            FragColor = vec4(inspection, 1.0);
+            return;
+        }
+        vec3 sceneLighting = uModernInterior
+            ? clamp(uSunColor * exp2(uDIFSunExposure) * NdotL * shadowFactor * openSky +
+                    uAmbient * exp2(uDIFSkyExposure) * ambientExposure, 0.0, 1.0)
+            : clamp(uSunColor * NdotL * shadowFactor + uAmbient, 0.0, 1.0);
 
         vec3 lighting = uInteriorOutsideVisible ? sceneLighting : vec3(0.0);
         vec3 baked = vec3(0.0);
         if (uUseLightmap) {
             baked = texture(uLightmap, vUV2).rgb;
+            if (uModernInterior && uDIFProbes) {
+                vec3 flatNormal = normalize(vNormal);
+                vec3 tangent = mat3(uModel) * roomResponse.xyz.zxy;
+                tangent *= length(roomResponse.xyz) / max(length(tangent), 1.e-6);
+                vec3 incident = tangent + flatNormal * roomResponse.w;
+                baked *= clamp(1.0 + dot(N - flatNormal, incident), 0.0, 3.0);
+            }
+            if (uModernInterior) baked *= exp2(uDIFLightmapExposure);
             if (uModernInterior && uInteriorOutsideVisible)
                 baked *= clamp(uExteriorLightmapFill, 0.0, 2.0);
             lighting = clamp(lighting + baked, 0.0, 1.0);
@@ -562,6 +831,8 @@ void main() {
             lighting += uInteriorGroundBounce.rgb * reach * towardGround;
         }
         vec3 lit = clamp(lighting * col.rgb, 0.0, 1.0);
+        if (uModernInterior && uDIFProbes && uUseLightmap)
+            lit += roomColor.rgb * roomColor.a * (1.0 - roomResponse.w) * baked * col.rgb * 0.35;
         if (uUseModernSurfaceMaps) {
             float metallic = shapeSurfaceMetallic();
             lit *= mix(1.0, shapeSurfaceOcclusion(), 0.72);
@@ -575,6 +846,7 @@ void main() {
             lit = min(lit + uSunColor * specular * max(dot(N, Lh), 0.0), vec3(1.0));
         }
         if (uInteriorOutsideVisible) {
+            lit = snowSurface(lit, N, vWorldPos);
             lit = rainSurface(lit, N, vWorldPos, uCamPos, L, shadowFactor);
             lit += weatherFlashAt(vWorldPos) * col.rgb;
         }
@@ -620,22 +892,47 @@ void main() {
             lit = min(lit + uSunColor * specular * max(dot(N, L), 0.0), vec3(1.0));
         }
         if (uModernCanopy.w > 0.0 && uAlphaTest && uUseTexture && uShapeLightMode != 1) {
-            // Leaf cards get a little transmitted sun from behind or at a
-            // grazing angle. The original texture and alpha remain intact.
-            float forwardLight = clamp(dot(N, normalize(uLightDir)), 0.0, 1.0);
-            float leafFill = mix(0.23, 0.035, forwardLight);
-            lit = min(lit + uSunColor * col.rgb * leafFill, vec3(1.0));
+            // MapGenius treats the stock painting as a thin diffuse sheet.
+            // Green pigment controls transmission through the leaf, while
+            // the opposite sky hemisphere supplies diffuse fill.
+            vec3 eye = normalize(uCamPos - vWorldPos);
+            vec3 face = dot(N, eye) < 0.0 ? -N : N;
+            float pigment = smoothstep(0.90, 1.30, col.g / max(col.r, 0.001));
+            float thinness = 0.67 * pigment;
+            vec3 transmission = thinness * sqrt(max(col.rgb, vec3(0.0))) * vec3(0.41, 0.59, 0.29);
+            vec3 sun = normalize(uLightDir);
+            float facing = dot(face, sun);
+            float back = clamp((0.22 - facing) / 1.22, 0.0, 1.0);
+            float viewScatter = clamp(-dot(sun, eye), 0.0, 1.0);
+            float forwardScatter = 0.78 + 0.22 * viewScatter * viewScatter;
+            float skyFacing = smoothstep(-0.82, 0.88, face.y);
+            lit *= mix(1.0, mix(0.59, 1.08, skyFacing), pigment);
+            lit += uSunColor * transmission * (0.58 / 3.14159265) * back * forwardScatter;
+            lit += uAmbient * transmission * mix(0.24, 0.59, 0.5 - 0.5 * face.y) / 3.14159265;
+            lit = min(lit, vec3(1.0));
         }
-        if (uUseEnvMap) {
+        if (uUseEnvMap || uUseRoomReflection) {
             vec3 V = normalize(uCamPos - vWorldPos);
             vec3 R = reflect(-V, N);
-            float m = 2.0 * sqrt(R.x*R.x + R.y*R.y + (R.z + 1.0)*(R.z + 1.0));
-            vec2 envUV = vec2(R.x / m + 0.5, R.y / m + 0.5);
-            vec4 env = texture(uEnvMap, envUV);
+            bool inRoom=uUseRoomReflection && all(greaterThanEqual(vWorldPos,uRoomMin)) &&
+                        all(lessThanEqual(vWorldPos,uRoomMax));
+            vec3 environment=vec3(0.0);
+            if(inRoom) {
+                vec3 signDir=mix(vec3(-1.0),vec3(1.0),step(vec3(0.0),R));
+                vec3 exitPlane=mix(uRoomMin,uRoomMax,step(vec3(0.0),R));
+                vec3 exitDistance=(exitPlane-vWorldPos)/(signDir*max(abs(R),vec3(0.00001)));
+                float distanceToExit=min(exitDistance.x,min(exitDistance.y,exitDistance.z));
+                vec3 projected=vWorldPos+R*distanceToExit-uRoomOrigin;
+                environment=textureLod(uRoomReflection,projected,shapeSurfaceRoughness()*6.0).rgb;
+            } else if(uUseEnvMap) {
+                float m = max(0.00001,2.0 * sqrt(R.x*R.x + R.y*R.y + (R.z + 1.0)*(R.z + 1.0)));
+                vec2 envUV = vec2(R.x / m + 0.5, R.y / m + 0.5);
+                environment=texture(uEnvMap,envUV).rgb;
+            }
             float baseAlpha = uUseTexture ? texture(uTexture, vUV).a : 1.0;
             float roughness = shapeSurfaceRoughness();
             float factor = clamp(baseAlpha * uReflectionAmount * (1.0 - roughness * roughness * 0.9), 0.0, 1.0);
-            lit = mix(lit, env.rgb, factor);
+            if(inRoom || uUseEnvMap) lit = mix(lit, environment, factor);
         }
         if (uFogEnabled) {
             float dist = length(vWorldPos - uCamPos);
@@ -643,7 +940,11 @@ void main() {
         }
         FragColor = vec4(lit, col.a);
     }
-    if (uAlphaTest && FragColor.a < uAlphaTestThreshold) discard;
+    // MapGenius treats compatible foliage as a masked surface. Preserve the
+    // stock threshold for other materials and when modern canopies are off.
+    float alphaThreshold = (uModernCanopy.w > 0.0 && uAlphaTest && uUseTexture)
+        ? 0.44 : uAlphaTestThreshold;
+    if (uAlphaTest && FragColor.a < alphaThreshold) discard;
     // Screen-door transparency (dithered transparency for cloak effect)
     if (uScreenDoor > 0.01) {
         vec2 screenPos = gl_FragCoord.xy;
@@ -770,6 +1071,7 @@ uniform vec3 uCloudShadowOffset;
 uniform float uCloudShadowStrength;
 uniform sampler2D uSurfaceAtlas;
 uniform int uSurfaceMask;
+uniform int uTerrainSnowKinds;
 uniform sampler2D uTerrainMacroNormal;
 uniform bool uUseTerrainMacroNormal = false;
 uniform float uTerrainMacroNormalStrength = 1.0;
@@ -787,6 +1089,9 @@ uniform float uTerrainDetailStrength = 0.5;
 uniform float uTerrainCrackStrength = 0.5;
 uniform float uTerrainReliefReach = 40.0;
 uniform float uTerrainReliefStart = 0.25;
+uniform int uTerrainMapView = 0;
+uniform mat4 uView;
+uniform float uTerrainWorldSpan = 2048.0;
 
 uniform bool uFogEnabled = false;
 uniform vec3 uFogColor = vec3(0.75, 0.8, 0.85);
@@ -867,10 +1172,55 @@ float torqueVolumeFog(float height, float dist) {
 // gradients so skipping a fetch for only some pixels in a quad does not
 // change the mip level of pixels which still sample it.
 vec4 terrainLayer(sampler2D layer, float weight, float tiling, int slot,
-                  vec2 uvDx, vec2 uvDy, float reliefFade, vec2 viewShift, inout vec4 relief) {
+                  vec2 uvDx, vec2 uvDy, float reliefFade, vec2 viewShift, inout vec4 relief,
+                  inout float snowCover, inout vec3 frostDelta, inout vec3 frostScatter,
+                  inout vec3 frostSun, inout float frostWet) {
     if (weight <= 0.0) return vec4(0.0);
     vec2 uv = vUV * tiling;
     vec2 dx = uvDx * tiling, dy = uvDy * tiling;
+    int snow = (uTerrainSnowKinds >> (2 * slot)) & 3;
+    if (snow == 3 && (uSurfaceMask & (1 << (8 + slot))) != 0) {
+        const vec2 atlasScale = vec2(1.0 / 6.0, 1.0 / 4.0);
+        vec2 cell = vec2(float(slot % 3), float(slot / 3)) * 2.0 + 0.5;
+        vec2 at = (cell + fract(uv)) * atlasScale;
+        vec2 adx = dx * atlasScale, ady = dy * atlasScale;
+        vec4 field = textureGrad(uSurfaceAtlas, at, adx, ady);
+        vec4 pigment = textureGrad(layer, uv, dx, dy);
+        float top = 8.0 * field.r;
+        float thickness = max(0.0, top - 8.0 * field.g);
+        vec3 plane = normalize(vNormal);
+        vec3 eye = normalize(uCamPos - vWorldPos + vec3(0, 0.001, 0));
+        vec3 ray = refract(-eye, plane, 1.0 / 1.31);
+        float path = thickness / max(0.40, -dot(plane, ray));
+        float transmit = 0.982 * (1.0 - pow(1.0 - clamp(dot(eye, plane), 0.0, 1.0), 5.0));
+        vec2 offset = vec2(ray.x, -ray.z) * (path / 128.0) *
+                      (4.0 * uTerrainParallaxStrength) * reliefFade;
+        vec3 bed = textureGrad(layer, uv + offset, dx, dy).rgb;
+        float frost = smoothstep(0.19, 0.38, dot(pigment.rgb, vec3(0.2126, 0.7152, 0.0722)));
+        vec3 scattering = mix(vec3(0.62, 1.18, 1.32), vec3(4.2, 4.3, 4.5), frost);
+        vec3 extinction = scattering + mix(vec3(2.8, 0.64, 0.33), vec3(0.30, 0.18, 0.12), frost);
+        float metresPerTexel = uTerrainWorldSpan / max(1.0, tiling * 128.0);
+        vec3 transmission = exp(-extinction * path * metresPerTexel);
+        float cover = weight * field.b * smoothstep(0.0, 0.16, thickness);
+        frostDelta += cover * transmit * (bed * transmission - pigment.rgb) * reliefFade;
+        vec3 scatter = cover * transmit * (1.0 - transmission) * scattering / extinction * reliefFade;
+        frostScatter += scatter;
+        float incidence = max(dot(plane, normalize(uLightDir)), 0.0);
+        float forward = 0.65 + 1.45 * pow(clamp(0.5 - 0.5 * dot(eye, normalize(uLightDir)), 0.0, 1.0), 3.0);
+        frostSun += scatter * forward * (0.24 + 1.70 * incidence) * smoothstep(0.0, 0.34, incidence);
+        snowCover += weight * 0.18 * smoothstep(0.36, 0.62, min(pigment.r, pigment.g));
+        frostWet += weight * smoothstep(0.61, 0.85, min(pigment.r, pigment.g));
+        if (reliefFade > 0.0) {
+            vec2 texel = atlasScale / 128.0;
+            float x0=textureGrad(uSurfaceAtlas,at-vec2(texel.x,0),adx,ady).r;
+            float x1=textureGrad(uSurfaceAtlas,at+vec2(texel.x,0),adx,ady).r;
+            float y0=textureGrad(uSurfaceAtlas,at-vec2(0,texel.y),adx,ady).r;
+            float y1=textureGrad(uSurfaceAtlas,at+vec2(0,texel.y),adx,ady).r;
+            relief.xy -= vec2(x1-x0,y1-y0) * (4.0 * weight * reliefFade);
+            relief.w += (field.r-0.5) * weight * reliefFade;
+        }
+        return pigment * weight;
+    }
     if (reliefFade > 0.0 && (uSurfaceMask & (1 << slot)) != 0) {
         // Six padded slots, independent mips. Gradients come from the
         // unwrapped UVs so neither repeat seams nor splat boundaries shimmer.
@@ -882,7 +1232,11 @@ vec4 terrainLayer(sampler2D layer, float weight, float tiling, int slot,
         vec2 slopes = clamp((maps.rg * 255.0 - 128.0) / 127.0, -1.0, 1.0);
         relief += vec4(slopes, maps.b - 0.5, maps.a - 0.5) * (weight * reliefFade);
     }
-    return textureGrad(layer, uv, dx, dy) * weight;
+    vec4 color = textureGrad(layer, uv, dx, dy);
+    if (snow == 1) snowCover += weight;
+    else if (snow == 2) snowCover += weight * smoothstep(0.50, 0.78, min(color.r, color.g));
+    else if (snow == 3) snowCover += weight * 0.18 * smoothstep(0.36, 0.62, min(color.r, color.g));
+    return color * weight;
 }
 
 void main() {
@@ -890,6 +1244,9 @@ void main() {
     vec2 overlayUV = vUV * uOverlayDetailTiling.xy;
     vec4 overlayDetail = uUseOverlayDetail ? texture(uOverlayDetail, overlayUV) : vec4(1.0);
     vec4 relief = vec4(0.0);
+    float snowCover = 0.0;
+    vec3 frostDelta=vec3(0.0), frostScatter=vec3(0.0), frostSun=vec3(0.0);
+    float frostWet=0.0;
     float reliefFade = 0.0;
     if (uUseVertexColor) {
         base = vColor;
@@ -905,24 +1262,28 @@ void main() {
             float reliefReach = max(8.0, uTerrainReliefReach);
             reliefFade = 1.0 - smoothstep(reliefReach * uTerrainReliefStart,
                                            reliefReach, distanceToEye);
+            // Inspection views show the underlying maps at any distance.
+            if (uTerrainMapView >= 3 && uTerrainMapView <= 7) reliefFade = 1.0;
             if (reliefFade > 0.0)
                 viewShift = vec2(toEye.x, -toEye.z) / max(abs(toEye.y), distanceToEye * 0.4 + 0.001)
                           * (0.023 * uTerrainParallaxStrength / 0.5);
         }
-        base = terrainLayer(uDetail0, weights.r, uDetailTiling0, 0, uvDx, uvDy, reliefFade, viewShift, relief)
-             + terrainLayer(uDetail1, weights.g, uDetailTiling1, 1, uvDx, uvDy, reliefFade, viewShift, relief)
-             + terrainLayer(uDetail2, weights.b, uDetailTiling2, 2, uvDx, uvDy, reliefFade, viewShift, relief)
-             + terrainLayer(uDetail3, weights.a, uDetailTiling3, 3, uvDx, uvDy, reliefFade, viewShift, relief);
+        base = terrainLayer(uDetail0, weights.r, uDetailTiling0, 0, uvDx, uvDy, reliefFade, viewShift, relief, snowCover, frostDelta, frostScatter, frostSun, frostWet);
+        base += terrainLayer(uDetail1, weights.g, uDetailTiling1, 1, uvDx, uvDy, reliefFade, viewShift, relief, snowCover, frostDelta, frostScatter, frostSun, frostWet);
+        base += terrainLayer(uDetail2, weights.b, uDetailTiling2, 2, uvDx, uvDy, reliefFade, viewShift, relief, snowCover, frostDelta, frostScatter, frostSun, frostWet);
+        base += terrainLayer(uDetail3, weights.a, uDetailTiling3, 3, uvDx, uvDy, reliefFade, viewShift, relief, snowCover, frostDelta, frostScatter, frostSun, frostWet);
         if (uUseSplatMap2) {
             vec4 weights2 = texture(uSplatMap2, splatUv);
-            base = base + terrainLayer(uDetail4, weights2.r, uDetailTiling4, 4, uvDx, uvDy, reliefFade, viewShift, relief)
-                        + terrainLayer(uDetail5, weights2.g, uDetailTiling5, 5, uvDx, uvDy, reliefFade, viewShift, relief);
+            base += terrainLayer(uDetail4, weights2.r, uDetailTiling4, 4, uvDx, uvDy, reliefFade, viewShift, relief, snowCover, frostDelta, frostScatter, frostSun, frostWet);
+            base += terrainLayer(uDetail5, weights2.g, uDetailTiling5, 5, uvDx, uvDy, reliefFade, viewShift, relief, snowCover, frostDelta, frostScatter, frostSun, frostWet);
         }
         // Clamp the blended result back into range
+        base.rgb += frostDelta;
         base = clamp(base, 0.0, 1.0);
     }
 
     vec3 N = normalize(vNormal);
+    vec3 geometricN = N;
     if (uModernLighting && uUseTerrainMacroNormal && uTerrainMacroNormalStrength > 0.0) {
         // The MapGenius scan spans 90 metres at 1x. Its RG channels encode
         // the broad slope for terrain's world Z/X projection.
@@ -934,6 +1295,7 @@ void main() {
         vec3 tilt = vec3(slope.y, 0.0, slope.x);
         N = normalize(N + tilt * uTerrainMacroNormalStrength * uTerrainNormalStrength);
     }
+    vec3 macroN = N;
     float detailWeight = clamp(vDetailFade * overlayDetail.a, 0.0, 1.0);
     if (uUseOverlayDetailNormal && detailWeight > 0.0) {
         vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
@@ -949,6 +1311,29 @@ void main() {
     if (uUseNormalMap) {
         vec3 nMap = texture(uNormal0, vUV).rgb * 2.0 - 1.0;
         N = normalize(N + nMap * 0.5);
+    }
+    if (uTerrainMapView != 0) {
+        vec3 inspection = vec3(0.5);
+        if (uTerrainMapView == 1) inspection = base.rgb;
+        if (uTerrainMapView == 2 && uUseOverlayDetail) inspection = overlayDetail.rgb;
+        if (uTerrainMapView == 3 || uTerrainMapView == 8) {
+            vec3 surfaceN = uTerrainMapView == 8 ? macroN :
+                normalize(N + 0.45 * uTerrainNormalStrength * vec3(relief.x, 0.0, -relief.y));
+            vec3 n = normalize(mat3(uView) * surfaceN);
+            vec3 b = normalize(mat3(uView) * geometricN);
+            vec3 axis = abs(b.x) < 0.999 ? vec3(1,0,0) : vec3(0,1,0);
+            vec3 u = normalize(cross(axis, b));
+            inspection = 0.5 + 0.5 * vec3(dot(n, u), dot(n, cross(b, u)), dot(n, b));
+        }
+        if (uTerrainMapView == 4) inspection = vec3(clamp(0.5 + relief.w, 0.0, 1.0));
+        if (uTerrainMapView == 5) {
+            float roughness = uUseOverlayDetailORM ? texture(uOverlayDetailORM, overlayUV).g : 0.95;
+            inspection = vec3(roughness);
+        }
+        if (uTerrainMapView == 6) inspection = vec3(clamp(1.0 - 2.0 * relief.z, 0.0, 1.0));
+        if (uTerrainMapView == 7) inspection = vec3(clamp(0.5 - relief.w, 0.0, 1.0));
+        FragColor = vec4(inspection, 1.0);
+        return;
     }
     vec3 sunDir = normalize(uLightDir);
     float ndotl = max(dot(N, sunDir), 0.0);
@@ -996,12 +1381,32 @@ void main() {
                      * pow(max(dot(detailedN, halfVector), 0.0), 18.0) * 0.35;
         }
         lighting = ambient + (lighting - uAmbient) * (sunThroughCloud * details);
+        if (snowCover > 0.0) {
+            // MapGenius snow wraps some direct light around grain faces.
+            float wrapped = max(dot(N, sunDir) + 0.24, 0.0) / (1.24 * 1.24);
+            lighting += uSunColor * (0.45 * snowCover * (wrapped - ndotl) * sunThroughCloud);
+            lighting += vec3(0.025, 0.035, 0.05) * snowCover * skyFacing;
+        }
     }
     if (uUseOverlayDetailORM && detailWeight > 0.0) {
         vec3 orm = texture(uOverlayDetailORM, overlayUV).rgb;
         lighting *= mix(1.0, orm.r, detailWeight * 0.65);
     }
     vec3 lit = base.rgb * lighting;
+    lit += frostScatter * uAmbient + frostSun * uSunColor;
+    if (frostWet > 0.0) {
+        vec3 eye=normalize(uCamPos-vWorldPos+vec3(0,0.001,0));
+        vec3 halfDir=normalize(eye+sunDir+vec3(0,0.00001,0));
+        float nl=max(dot(N,sunDir),0.0), nv=max(dot(N,eye),0.0);
+        float nh=max(dot(N,halfDir),0.0), vh=max(dot(eye,halfDir),0.0);
+        if(nl>0.0 && nv>0.0) {
+            float a2=0.09*0.09;
+            float d=a2/(3.14159265*pow(nh*nh*(a2-1.0)+1.0,2.0));
+            float visibility=0.5/max(nl*sqrt(nv*nv*(1.0-a2)+a2)+nv*sqrt(nl*nl*(1.0-a2)+a2),0.0001);
+            float fresnel=0.020+0.980*pow(1.0-vh,5.0);
+            lit+=uSunColor*(frostWet*fresnel*d*visibility*nl);
+        }
+    }
     if (uModernLighting && uUseOverlayDetailORM && detailWeight > 0.0) {
         vec3 orm = texture(uOverlayDetailORM, overlayUV).rgb;
         float roughness = clamp(orm.g, 0.05, 1.0);
@@ -1011,6 +1416,7 @@ void main() {
                          (1.0 - roughness) * mix(0.025, 0.25, metallic);
         lit += uSunColor * specular * max(dot(N, sunDir), 0.0) * detailWeight;
     }
+    lit = snowSurface(lit, N, vWorldPos);
     lit = rainSurface(lit, N, vWorldPos, uCamPos, sunDir, 1.0);
     lit += weatherFlashAt(vWorldPos) * base.rgb;
     if (uFogEnabled) {
@@ -1023,7 +1429,9 @@ void main() {
             ? clamp(1.0 - hazeRamp * hazeRamp, 0.0, 1.0) : 0.0;
         float volume = min(volumeFog, 1.0);
         float opacity = volume + min(haze, 1.0 - volume);
-        lit = mix(lit, weatherFogColor(uFogColor, uCamPos, vWorldPos, opacity, volume), opacity);
+        vec3 fogTint = weatherFogColor(uFogColor, uCamPos, vWorldPos, opacity, volume,
+                                       uFogStart, uFogEnd, uFogVolume0, uFogVolume1, uFogVolume2);
+        lit = mix(lit, fogTint, opacity);
     }
     // The detail pass draws after fog with DST_COLOR, ONE_MINUS_SRC_ALPHA.
     if (uUseOverlayDetail) {
@@ -1520,10 +1928,16 @@ uniform bool uUseEnvMap;
 uniform float uEnvIntensity;
 // TORCH_WEATHER_SHARED
 uniform bool uModernWater;
+uniform mat4 uProjection;
+uniform mat4 uView;
 uniform int uWaterBank = 0;
 uniform float uModernSeconds;
 uniform bool uReflectSky;
 uniform samplerCube uWaterSky;
+uniform bool uPlanarReflection;
+uniform sampler2D uPlanarMap;
+uniform mat4 uPlanarMatrix;
+uniform float uPlanarLevel;
 uniform vec2 uReflectionRotation;
 uniform vec3 uWaterSunDir = vec3(0.0, 1.0, 0.0);
 uniform vec3 uWaterSolarColor = vec3(0.0);
@@ -1533,6 +1947,8 @@ uniform vec2 uWaterSolarRadii = vec2(0.00465, 0.055);
 uniform bool uWaterAllowSolar = false;
 uniform bool uUseShoreHeights;
 uniform sampler2D uShoreHeights;
+uniform sampler2D uRiverScene;
+uniform bool uRiverSceneReady = false;
 uniform sampler2D uRippleNormal;
 uniform sampler2D uShoreDebris;
 uniform sampler2D uShoreFoam;
@@ -1629,27 +2045,47 @@ float terrainHeight(ivec2 cell) {
     return uHeightDecode.x + dot(bytes, vec2(256.0, 1.0)) * (uHeightDecode.y / 65535.0);
 }
 
-float shoreCoverage(vec2 worldXZ, out float shoreDepth) {
+float shoreBed(vec2 worldXZ, out float cellMask) {
     ivec2 dim = textureSize(uShoreHeights, 0);
     vec2 grid = vec2(worldXZ.x - uTerrainGrid.x, uTerrainGrid.y - worldXZ.y) / uTerrainGrid.z;
     ivec2 cell = ivec2(mod(floor(grid), vec2(dim)));
-    float cellMask = texelFetch(uShoreHeights, cell, 0).b;
+    cellMask = texelFetch(uShoreHeights, cell, 0).b;
     ivec2 right = ivec2((cell.x + 1) % dim.x, cell.y);
     ivec2 next = ivec2(cell.x, (cell.y + 1) % dim.y);
     float a = terrainHeight(cell), b = terrainHeight(right), c = terrainHeight(next);
     float d = terrainHeight(ivec2(right.x, next.y));
     vec2 f = fract(grid);
     // Match the two alternating triangulations used by TerrainBlock.
-    float ground = ((cell.x ^ cell.y) & 1) == 0
+    return ((cell.x ^ cell.y) & 1) == 0
         ? (f.x >= f.y ? a + (b-a)*f.x + (d-b)*f.y : a + (c-a)*f.y + (d-c)*f.x)
         : (f.x + f.y <= 1.0 ? a + (b-a)*f.x + (c-a)*f.y :
                              d + (c-d)*(1.0-f.x) + (b-d)*(1.0-f.y));
+}
+
+float shoreCoverage(vec2 worldXZ, out float shoreDepth) {
+    float cellMask;
+    float ground = shoreBed(worldXZ, cellMask);
     shoreDepth = uSurfaceZ - ground;
     float aa = max(fwidth(shoreDepth), 0.04);
     bool inside = all(greaterThanEqual(worldXZ, uShoreBounds.xy)) &&
                   all(lessThan(worldXZ, uShoreBounds.zw));
     return inside ? cellMask * smoothstep(-aa, aa, shoreDepth) *
                     (1.0 - smoothstep(0.2, uShoreWidth, shoreDepth)) : 0.0;
+}
+
+// Average the bed over a short cross to soften the native triangle creases.
+// Empty squares contribute the center height, as in MapGenius's bank profile.
+float roundedRiverDepth(vec2 p, float surface) {
+    float mask;
+    float bed = shoreBed(p, mask);
+    const float radius = 2.4;
+    vec2 x = vec2(radius, 0.0);
+    float total = 0.0;
+    float h = shoreBed(p+x, mask); total += mask > 0.0 ? h : bed;
+    h = shoreBed(p-x, mask); total += mask > 0.0 ? h : bed;
+    h = shoreBed(p+x.yx, mask); total += mask > 0.0 ? h : bed;
+    h = shoreBed(p-x.yx, mask); total += mask > 0.0 ? h : bed;
+    return max(0.0, surface - bed + 0.35 * (bed - 0.25 * total));
 }
 
 void main() {
@@ -1669,6 +2105,26 @@ void main() {
         vec4 env = texture(uEnvMap, vEnvUV);
         color += env.rgb * env.a * uEnvIntensity * ((uModernWater && uReflectSky) ? 0.32 : 1.0);
     }
+    float mapGeniusRiverDepth = 0.0;
+    float mapGeniusRiverCoverage = 0.0;
+    bool mapGeniusRiverDepthReady = false;
+    if (uModernWater && uUseShoreHeights && uWaterBank == 0) {
+        mapGeniusRiverCoverage = shoreCoverage(vWorldPos.xz, mapGeniusRiverDepth);
+        mapGeniusRiverDepthReady = true;
+        if (mapGeniusRiverDepth < 4.0)
+            mapGeniusRiverDepth = roundedRiverDepth(vWorldPos.xz, vWorldPos.y);
+        vec3 eye = normalize(uCamPos - vWorldPos + vec3(0.0, 0.0001, 0.0));
+        float viewUp = clamp(dot(eye, vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
+        float underwaterCosine = sqrt(max(0.435, 1.0 - 0.565 * (1.0 - viewUp * viewUp)));
+        float channel = 1.0 - exp(-0.32 * max(mapGeniusRiverDepth, 0.0) / underwaterCosine);
+        // Torch's stock river texture and premultiplied blend retain more
+        // channel light than MapGenius's straight-alpha transmission path.
+        vec3 channelTint = mix(vec3(1.22, 0.97, 0.71), vec3(0.35, 0.54, 0.56), channel);
+        float bodyOpacity = mix(0.055, 1.0, channel);
+        color *= channelTint * bodyOpacity;
+        keep = 1.0 - (1.0 - keep) * bodyOpacity;
+    }
+    vec3 mapGeniusWaterNormal = vec3(0.0, 1.0, 0.0);
     if (uModernWater) {
         vec3 V = normalize(uCamPos - vWorldPos + vec3(0.0, 0.0001, 0.0));
         vec2 p = vWorldPos.xz;
@@ -1680,14 +2136,27 @@ void main() {
         float bandA = farFade * (1.0 - smoothstep(0.25, 1.1, fwidth(waveA)));
         float bandB = farFade * (1.0 - smoothstep(0.25, 1.1, fwidth(waveB)));
         vec3 N = normalize(vec3(0.055 * cos(waveA) * bandA, 1.0, 0.038 * sin(waveB) * bandB));
+        vec2 rain = rainRipples(vWorldPos, true);
+        N = normalize(N + vec3(rain.x, 0.0, rain.y));
         vec2 detailUV=p*0.045+vec2(uModernSeconds*0.009,-uModernSeconds*0.006);
         if(uRippleNormalEnabled) {
             vec2 ripple=texture(uRippleNormal,detailUV).rg*2.0-1.0;
             N=normalize(N+vec3(ripple.x,0.0,ripple.y)*0.025*farFade);
         }
+        mapGeniusWaterNormal = N;
         if(uWaterBank==1&&uSwampNormalEnabled) {
             vec2 marshNormal=texture(uSwampNormal,detailUV*0.58).rg*2.0-1.0;
             N=normalize(N+vec3(marshNormal.x,0.0,marshNormal.y)*0.045*farFade);
+        }
+        vec4 planar = vec4(0.0);
+        if (uPlanarReflection && abs(vWorldPos.y - uPlanarLevel) < 0.12) {
+            vec4 projected = uPlanarMatrix * vec4(vWorldPos, 1.0);
+            if (projected.w > 0.0) {
+                vec2 uv = projected.xy / projected.w * 0.5 + 0.5;
+                uv += N.xz * 0.018 * farFade;
+                float edge = smoothstep(0.0, 0.035, min(min(uv.x, uv.y), min(1.0-uv.x, 1.0-uv.y)));
+                planar = vec4(textureLod(uPlanarMap, clamp(uv, 0.0, 1.0), 1.0-farFade).rgb, edge);
+            }
         }
         if (uReflectSky) {
             vec3 R = reflect(-V, N);
@@ -1698,6 +2167,7 @@ void main() {
             float cloudCover = skyPaint.a > 0.995 ? 0.0 : skyPaint.a;
             vec3 sky = skyPaint.rgb + waterSolarGlow(R, cloudCover, solarOpening);
             sky += 0.30 * sky * (1.0 - sky);
+            sky = mix(sky, planar.rgb, planar.a);
             float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
             float reflectance = (0.045 + 0.59 * pow(grazing, 5.0)) * sqrt(uOpacity);
             if (uWaterBank == 1) reflectance *= 0.78;
@@ -1707,11 +2177,18 @@ void main() {
             float sunVisible = 1.0 - cloudCover;
             color += uWaterSolarColor * uWaterSolarAirTransmission *
                      (directSun * solarOpening * sunVisible * 0.35 * sqrt(max(uOpacity, 0.0)));
+        } else if (planar.a > 0.0) {
+            float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
+            float reflection = (0.045 + 0.59 * pow(grazing, 5.0)) * sqrt(max(uOpacity, 0.0)) * planar.a;
+            color = mix(color, planar.rgb, reflection);
+            keep *= 1.0 - reflection;
         }
         if (uUseShoreHeights) {
             float swash = 0.7 + 0.3 * sin(p.x * 0.47 + p.y * 0.63 + uModernSeconds * 1.25);
             float depth;
-            float coverage = shoreCoverage(p, depth);
+            float coverage = mapGeniusRiverDepthReady
+                ? mapGeniusRiverCoverage : shoreCoverage(p, depth);
+            if (mapGeniusRiverDepthReady) depth = mapGeniusRiverDepth;
             float shallow = coverage * 0.30 * swash * sqrt(uOpacity);
             vec3 bankTint = uWaterBank == 1 ? vec3(0.34, 0.43, 0.31)
                           : uWaterBank == 2 ? vec3(0.78, 0.68, 0.49)
@@ -1755,6 +2232,37 @@ void main() {
             keep *= 1.0 - shallow;
         }
     }
+    if (uModernWater && uWaterBank == 0 && uRiverSceneReady && mapGeniusRiverDepthReady &&
+        mapGeniusRiverDepth > 0.0 && mapGeniusRiverDepth < 5.0) {
+        float distanceToEye = length(uCamPos - vWorldPos);
+        float transmitWeight = mapGeniusRiverCoverage * smoothstep(0.0, 0.32, mapGeniusRiverDepth) *
+            (1.0 - smoothstep(2.5, 5.0, mapGeniusRiverDepth)) *
+            (1.0 - smoothstep(32.0, 160.0, distanceToEye));
+        vec3 eye = normalize(uCamPos - vWorldPos + vec3(0.0, 0.0001, 0.0));
+        vec3 ray = refract(-eye, mapGeniusWaterNormal, 0.75);
+        vec3 straight = -eye / max(eye.y, 0.10);
+        vec3 bent = ray / max(-ray.y, 0.5);
+        vec3 shift = (bent - straight) * mapGeniusRiverDepth;
+        vec3 probe = vWorldPos + straight * mapGeniusRiverDepth + shift / (1.0 + length(shift) / 0.30);
+        vec4 clip = uProjection * uView * vec4(probe, 1.0);
+        if (clip.w > 0.01) {
+            vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+            vec2 border = min(uv, 1.0 - uv);
+            transmitWeight *= smoothstep(0.012, 0.06, min(border.x, border.y));
+            if (transmitWeight > 0.001) {
+                vec2 pixel = 1.0 / vec2(textureSize(uRiverScene, 0));
+                vec2 radius = pixel * clamp(0.07 * min(mapGeniusRiverDepth, 1.8) /
+                                            (clip.w * pixel.y), 0.8, 7.0);
+                vec2 a = radius * vec2(0.91, 0.41), b = radius * vec2(-0.41, 0.91);
+                vec3 bed = 0.32 * texture(uRiverScene, uv).rgb + 0.17 * (
+                    texture(uRiverScene, uv + a).rgb + texture(uRiverScene, uv - a).rgb +
+                    texture(uRiverScene, uv + b).rgb + texture(uRiverScene, uv - b).rgb);
+                float filtered = keep * transmitWeight * 0.66 * clamp(uOpacity, 0.0, 1.0);
+                color += bed * filtered;
+                keep -= filtered;
+            }
+        }
+    }
     if (uModernWater) color += 0.85 * weatherFlashAt(vWorldPos) * (1.0 - keep);
     // Pass 4: fog colour at the fog alpha, SRC_ALPHA, ONE_MINUS_SRC_ALPHA.
     if (uFogEnabled) {
@@ -1767,7 +2275,9 @@ void main() {
         if (uFogStart >= 0.0 && uFogEnd > uFogStart && dist >= uFogEnd) haze = 1.0;
         float volume = min(volumeFog, 1.0);
         float f = clamp(volume + min(haze, 1.0 - volume), 0.0, 1.0);
-        color = color * (1.0 - f) + weatherFogColor(uFogColor, uCamPos, vWorldPos, f, volume) * f;
+        vec3 fogTint = weatherFogColor(uFogColor, uCamPos, vWorldPos, f, volume,
+                                       uFogStart, uFogEnd, uFogVolume0, uFogVolume1, uFogVolume2);
+        color = color * (1.0 - f) + fogTint * f;
         keep *= 1.0 - f;
     }
     // Blend ONE, ONE_MINUS_SRC_ALPHA: out = color + scene * keep.
@@ -1823,9 +2333,21 @@ void main() {
 
 void ShaderManager::init() {
     defaultShader = new Shader();
-    if (!defaultShader->load(defaultVert, withWeather(defaultFrag).c_str())) {
+    if (!defaultShader->load(defaultVert, withDIFProbes(defaultFrag).c_str())) {
         Console::instance().printf(LogLevel::Error, "Failed to load default shader");
     }
+    defaultShader->bind();
+    defaultShader->setUniform("difProbeDirections", (int32_t)13);
+    defaultShader->setUniform("difProbeVisibility", (int32_t)15);
+    defaultShader->setUniform("uOriginalDIFMap", (int32_t)14);
+    defaultShader->setUniform("uRoomReflection", (int32_t)7);
+    // GUI previews draw before the world sets up weather and shadow uniforms.
+    // Different sampler types cannot share a texture unit, even when their
+    // feature is disabled, or OpenGL rejects the entire draw.
+    defaultShader->setUniform("uShadowMap", (int32_t)5);
+    defaultShader->setUniform("uFogNoise", (int32_t)18);
+    defaultShader->setUniform("uFogCloudMap", (int32_t)17);
+    defaultShader->setUniform("uRainExposure", (int32_t)16);
 
     terrainShader = new Shader();
     if (!terrainShader->load(terrainVert, withWeather(terrainFrag).c_str())) {

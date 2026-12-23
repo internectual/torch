@@ -36,6 +36,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <cmath>
+#include <cerrno>
 #include <vector>
 #include <glob.h>
 #include <chrono>
@@ -436,8 +438,14 @@ bool Engine::init(int argc, char* argv[]) {
     };
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-campos") == 0 || strcmp(argv[i], "-camtarget") == 0) {
-            if (i + 3 >= argc || argv[i + 1][0] == '-' || argv[i + 2][0] == '-' ||
-                argv[i + 3][0] == '-') {
+            auto numericCoordinate = [](const char* value) {
+                char* end = nullptr;
+                errno = 0;
+                const float parsed = strtof(value, &end);
+                return errno != ERANGE && end != value && *end == '\0' && std::isfinite(parsed);
+            };
+            if (i + 3 >= argc || !numericCoordinate(argv[i + 1]) ||
+                !numericCoordinate(argv[i + 2]) || !numericCoordinate(argv[i + 3])) {
                 fprintf(stderr, "Missing value for %s\n", argv[i]);
                 return false;
             }
@@ -469,7 +477,16 @@ bool Engine::init(int argc, char* argv[]) {
         ++i;
     }
 
-    Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING " (built " __DATE__ " " __TIME__ ")");
+    // Incremental links can reuse this object file for many builds.
+    struct stat executable{};
+    std::tm modified{};
+    char timestamp[64]{};
+    if (::stat("/proc/self/exe", &executable) == 0 &&
+        localtime_r(&executable.st_mtime, &modified) &&
+        std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S %Z", &modified))
+        Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING " (executable modified %s)", timestamp);
+    else
+        Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING);
 
     // Single-instance lock
     snprintf(s_lockPath, sizeof(s_lockPath), "%s/torch.lock", torchTempDir().c_str());
@@ -1101,12 +1118,27 @@ bool Engine::init(int argc, char* argv[]) {
     std::stable_sort(archives.begin(), archives.end(), [&](const std::string& a, const std::string& b) {
         return !isMapGeniusArchive(a) && isMapGeniusArchive(b);
     });
+    std::vector<std::string> mountedMapGenius;
+    auto reportMapGeniusMount = [&](const std::string& path) {
+        if (!isMapGeniusArchive(path)) return;
+        mountedMapGenius.push_back(path);
+        Console::instance().printf(LogLevel::Info, "Mounted MapGenius VL2: %s", path.c_str());
+    };
+    auto reportMapGeniusFailure = [&](const std::string& path) {
+        if (isMapGeniusArchive(path))
+            Console::instance().printf(LogLevel::Warn, "Failed to mount MapGenius VL2: %s", path.c_str());
+    };
     Console::instance().printf(LogLevel::Info, "Found %zu archives", archives.size());
     for (auto& a : archives) {
         if (zipRoot) {
             auto* nested = new ZipArchive;
-            if (nested->openMember(*zipRoot, a.c_str())) fs.addArchive(nested);
-            else delete nested;
+            if (nested->openMember(*zipRoot, a.c_str())) {
+                fs.addArchive(nested);
+                reportMapGeniusMount(a);
+            } else {
+                delete nested;
+                reportMapGeniusFailure(a);
+            }
             continue;
         }
         std::string extension = std::filesystem::path(a).extension().string();
@@ -1116,8 +1148,10 @@ bool Engine::init(int argc, char* argv[]) {
             if (vl2->open(a.c_str())) {
                 fs.addArchive(vl2);
                 Console::instance().printf(LogLevel::Debug, "Mounted VL2: %s", a.c_str());
+                reportMapGeniusMount(a);
             } else {
                 delete vl2;
+                reportMapGeniusFailure(a);
             }
         } else {
             auto* vol = new VolArchive;
@@ -1159,7 +1193,36 @@ bool Engine::init(int argc, char* argv[]) {
     // (a zip cannot be extended) supplies its terrain, e.g. TWL_Damnation.
     if (!outputDir.empty()) {
         const std::string addOnRoot = (std::filesystem::path(outputDir) / modPath).string();
-        for (const std::string& archive : scanArchives(addOnRoot)) {
+        auto alreadyMounted = [&](const std::string& archive) {
+            if (zipRoot) return false;
+            for (const auto& mounted : archives) {
+                std::error_code error;
+                if (std::filesystem::equivalent(archive, mounted, error) && !error) return true;
+            }
+            return false;
+        };
+        // MapGenius is a base overlay even when a different mod is active.
+        // The normal add-on scan below already covers it for the base mod.
+        if (strcasecmp(modPath.c_str(), "base") != 0) {
+            const auto baseOverlayRoot = std::filesystem::path(outputDir) / "base";
+            for (const std::string& archive : scanArchives(baseOverlayRoot.string())) {
+                if (!isMapGeniusArchive(archive) || alreadyMounted(archive)) continue;
+                auto* vl2 = new Vl2Archive;
+                if (vl2->open(archive.c_str())) {
+                    fs.addArchive(vl2);
+                    reportMapGeniusMount(archive);
+                } else {
+                    delete vl2;
+                    reportMapGeniusFailure(archive);
+                }
+            }
+        }
+        auto outputArchives = scanArchives(addOnRoot);
+        std::stable_sort(outputArchives.begin(), outputArchives.end(), [&](const auto& a, const auto& b) {
+            return !isMapGeniusArchive(a) && isMapGeniusArchive(b);
+        });
+        for (const std::string& archive : outputArchives) {
+            if (alreadyMounted(archive)) continue;
             std::string extension = std::filesystem::path(archive).extension().string();
             for (char& c : extension) c = (char)std::tolower((unsigned char)c);
             if (extension != ".vl2") continue;
@@ -1167,11 +1230,23 @@ bool Engine::init(int argc, char* argv[]) {
             if (vl2->open(archive.c_str())) {
                 fs.addArchive(vl2);
                 Console::instance().printf(LogLevel::Info, "Mounted add-on VL2: %s", archive.c_str());
+                reportMapGeniusMount(archive);
             } else {
                 delete vl2;
+                reportMapGeniusFailure(archive);
             }
         }
     }
+
+    Console::instance().addCommand("mapGeniusStatus", [mountedMapGenius](int32_t, const char* const*) {
+        auto& console = Console::instance();
+        if (mountedMapGenius.empty()) {
+            console.printf(LogLevel::Warn, "MapGenius.vl2 is not mounted. Check dataDir/base and outputDir/base.");
+            return;
+        }
+        for (const auto& path : mountedMapGenius)
+            console.printf(LogLevel::Info, "Mounted MapGenius VL2: %s", path.c_str());
+    }, "mapGeniusStatus - show mounted MapGenius archives");
 
     if (!testDifPath.empty()) {
         std::string sourceName = testDifPath;

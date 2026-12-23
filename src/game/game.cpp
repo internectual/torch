@@ -65,6 +65,13 @@
 #include "render/renderer.h"
 #include "render/modern_interior.h"
 #include "render/modern_weather.h"
+#include "render/modern_snow.h"
+#include "render/modern_rain.h"
+#include "render/modern_storm.h"
+#include "render/local_reflection.h"
+#include "render/weather_exposure.h"
+#include "render/snow_drifts.h"
+#include "render/planar_water.h"
 #include "render/modern_ground_cover.h"
 #include "render/modern_canopy.h"
 #include "render/modern_lighting.h"
@@ -1767,8 +1774,113 @@ Point3F Player::cameraTarget() const {
     return {cx, cy, cz};
 }
 
+namespace {
+struct WaterReflectionTarget {
+    GLuint framebuffer = 0, color = 0, depth = 0;
+    int width = 0, height = 0;
+    bool valid = false;
+    float level = 0, age = 1;
+    MatrixF viewProjection, lastView, lastProjection;
+    void release() {
+        if (SDL_GL_GetCurrentContext()) {
+            if (framebuffer) glDeleteFramebuffers(1, &framebuffer);
+            if (color) glDeleteTextures(1, &color);
+            if (depth) glDeleteRenderbuffers(1, &depth);
+        }
+        framebuffer = color = depth = 0;
+        width = height = 0;
+        valid = false;
+        age = 1;
+    }
+    bool resize(int w, int h) {
+        if (framebuffer && width == w && height == h) return true;
+        release();
+        glGenFramebuffers(1, &framebuffer);
+        glGenTextures(1, &color);
+        glGenRenderbuffers(1, &depth);
+        glBindTexture(GL_TEXTURE_2D, color);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindRenderbuffer(GL_RENDERBUFFER, depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            release();
+            return false;
+        }
+        width = w; height = h;
+        return true;
+    }
+} waterReflection;
+
+struct WaterSceneCopy {
+    GLuint color = 0;
+    int width = 0, height = 0;
+    bool capture(int x, int y, int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        if (!color) glGenTextures(1, &color);
+        glBindTexture(GL_TEXTURE_2D, color);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (width != w || height != h) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            width = w;
+            height = h;
+        }
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x, y, w, h);
+        return true;
+    }
+    void release() {
+        if (color && SDL_GL_GetCurrentContext()) glDeleteTextures(1, &color);
+        color = 0;
+        width = height = 0;
+    }
+} waterSceneCopy;
+}
+
+namespace {
+GLuint fogNoiseTexture=0;
+bool bindFogNoise() {
+    GLint active=0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
+    glActiveTexture(GL_TEXTURE0+18);
+    if(!fogNoiseTexture) {
+        std::array<uint8_t,32*32*32> noise{};
+        uint32_t state=0x6d2b79f5u;
+        for(auto& value:noise) {
+            state^=state<<13; state^=state>>17; state^=state<<5;
+            value=(uint8_t)(state>>24);
+        }
+        glGenTextures(1,&fogNoiseTexture);
+        glBindTexture(GL_TEXTURE_3D,fogNoiseTexture);
+        glTexImage3D(GL_TEXTURE_3D,0,GL_R8,32,32,32,0,GL_RED,GL_UNSIGNED_BYTE,noise.data());
+        glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_S,GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_3D,GL_TEXTURE_WRAP_R,GL_REPEAT);
+    } else glBindTexture(GL_TEXTURE_3D,fogNoiseTexture);
+    glActiveTexture((GLenum)active);
+    return fogNoiseTexture!=0;
+}
+}
+
 World::World() {}
 World::~World() {
+    if (SDL_GL_GetCurrentContext()) {
+        if(fogNoiseTexture) { glDeleteTextures(1,&fogNoiseTexture); fogNoiseTexture=0; }
+        ModernSnow::release(); ModernRain::release(); ModernStorm::release(); LocalReflection::release(); WeatherExposure::release();
+        SnowDrifts::release();
+    }
+    waterReflection.release();
+    waterSceneCopy.release();
     for(auto& texture:modernWaterDetailMaps) texture.destroy();
     if (SDL_GL_GetCurrentContext()) for (auto& body : waterBodies) {
         if (body.bankVbo) glDeleteBuffers(1, &body.bankVbo);
@@ -3413,6 +3525,8 @@ bool World::loadObjects(const char* mapName, const std::string& misPath,
                 interiorCollision.addMesh(fieldVerts.data(), (int)fieldVerts.size(), fieldIndices.data(),
                                           (int)fieldIndices.size(), true);
                 interiorCollision.build();
+                WeatherExposure::invalidate();
+                SnowDrifts::invalidate();
                 Console::instance().printf(LogLevel::Info, "Collision mesh built: %zu triangles", interiorCollision.triangles.size());
             }
         }
@@ -4625,6 +4739,108 @@ void World::addSceneEmitter(const Point3F& pos, const Point3F& axis,
 }
 
 void World::render(const Point3F& cameraPos, float dt) {
+    // Capture the visible water plane in a reflected view before drawing the
+    // main scene. The clip plane removes geometry below the water surface.
+    if (!PlanarWater::capturing && loaded && !commanderPass && !waterBodies.empty()) {
+        auto& renderer = Engine::instance().renderer();
+        auto* script = Engine::instance().script().ts();
+        const bool enabled = script && script->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+            torchPreferenceBool(script, "$pref::Torch::ModernWater", true);
+        waterReflection.valid = enabled && waterReflection.valid;
+        if (enabled) {
+            auto transform4 = [](const MatrixF& m, Point4F p) {
+                return Point4F{
+                    m.m[0][0]*p.x+m.m[0][1]*p.y+m.m[0][2]*p.z+m.m[0][3]*p.w,
+                    m.m[1][0]*p.x+m.m[1][1]*p.y+m.m[1][2]*p.z+m.m[1][3]*p.w,
+                    m.m[2][0]*p.x+m.m[2][1]*p.y+m.m[2][2]*p.z+m.m[2][3]*p.w,
+                    m.m[3][0]*p.x+m.m[3][1]*p.y+m.m[3][2]*p.z+m.m[3][3]*p.w};
+            };
+            const MatrixF inverse = (renderer.projection * renderer.view).inverse();
+            float planes[35] = {}, scores[35] = {};
+            int count = 0;
+            for (int iy=0; iy<5; ++iy) for (int ix=0; ix<7; ++ix) {
+                Point4F far = transform4(inverse, {2.0f*(ix+0.5f)/7-1, 2.0f*(iy+0.5f)/5-1, 1, 1});
+                if (std::fabs(far.w) < 1.e-6f) continue;
+                Point3F ray{far.x/far.w-cameraPos.x, far.y/far.w-cameraPos.y, far.z/far.w-cameraPos.z};
+                if (ray.y >= -1.e-5f) continue;
+                float closest = 1.e30f, level = 0;
+                for (const auto& body : waterBodies) {
+                    if (!waterBodyCanAffectSurface(body.active, body.liquidType) || body.surfaceFrames.empty() ||
+                        cameraPos.y <= body.level + 0.08f) continue;
+                    const float t = (body.level-cameraPos.y)/ray.y;
+                    if (t <= 0 || t >= closest) continue;
+                    const float x = cameraPos.x+t*ray.x, z = cameraPos.z+t*ray.z;
+                    if (x < std::min(body.originX,body.originX+body.sizeX) ||
+                        x > std::max(body.originX,body.originX+body.sizeX) ||
+                        z < std::min(body.originZ,body.originZ+body.sizeY) ||
+                        z > std::max(body.originZ,body.originZ+body.sizeY)) continue;
+                    const float dist = t*std::sqrt(ray.x*ray.x+ray.y*ray.y+ray.z*ray.z);
+                    if (dist > 250.0f) continue;
+                    closest = t; level = body.level;
+                }
+                if (closest == 1.e30f) continue;
+                int i = 0;
+                while (i<count && std::fabs(planes[i]-level)>0.05f) ++i;
+                if (i==count) planes[count++] = level;
+                scores[i] += 1.0f;
+            }
+            int best = -1;
+            for (int i=0; i<count; ++i) {
+                if (waterReflection.valid && std::fabs(planes[i]-waterReflection.level)<0.05f) scores[i] += 2;
+                if (best<0 || scores[i]>scores[best]) best=i;
+            }
+            if (best<0) waterReflection.valid = false;
+            else {
+                const float level = planes[best];
+                waterReflection.age += std::isfinite(dt) ? std::max(0.0f,dt) : 0.0f;
+                const bool moved = std::memcmp(renderer.view.data(), waterReflection.lastView.data(), 16*sizeof(float)) ||
+                    std::memcmp(renderer.projection.data(), waterReflection.lastProjection.data(), 16*sizeof(float));
+                if (!waterReflection.valid || moved || std::fabs(level-waterReflection.level)>0.05f || waterReflection.age>=1.0f/6.0f) {
+                    GLint fb=0, viewport[4], front=GL_CCW, active=GL_TEXTURE0, rb=0;
+                    GLfloat clear[4];
+                    glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fb); glGetIntegerv(GL_VIEWPORT,viewport);
+                    glGetIntegerv(GL_FRONT_FACE,&front); glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
+                    glGetIntegerv(GL_RENDERBUFFER_BINDING,&rb); glGetFloatv(GL_COLOR_CLEAR_VALUE,clear);
+                    const int width=512, height=std::clamp((int)(512.0f*viewport[3]/std::max(1,viewport[2])),64,512);
+                    if (waterReflection.resize(width,height)) {
+                        const MatrixF view=renderer.view, projection=renderer.projection;
+                        MatrixF mirror; mirror.m[1][1]=-1; mirror.m[1][3]=2*level;
+                        const MatrixF reflected=view*mirror, inverseView=reflected.inverse();
+                        Point4F plane{0,1,0,-level-0.04f}, clip{};
+                        const float p[4]={plane.x,plane.y,plane.z,plane.w};
+                        float* c[4]={&clip.x,&clip.y,&clip.z,&clip.w};
+                        for(int i=0;i<4;++i) for(int j=0;j<4;++j) *c[i]+=inverseView.m[j][i]*p[j];
+                        Point4F q=transform4(projection.inverse(),{clip.x>=0?1.0f:-1.0f,clip.y>=0?1.0f:-1.0f,1,1});
+                        const float dot=clip.x*q.x+clip.y*q.y+clip.z*q.z+clip.w*q.w;
+                        if (std::isfinite(dot) && std::fabs(dot)>1.e-5f) {
+                            MatrixF oblique=projection;
+                            const float v[4]={clip.x,clip.y,clip.z,clip.w};
+                            for(int i=0;i<4;++i) oblique.m[2][i]=v[i]*2/dot-projection.m[3][i];
+                            waterReflection.viewProjection=oblique*reflected;
+                            waterReflection.lastView=view; waterReflection.lastProjection=projection;
+                            waterReflection.level=level; waterReflection.age=0;
+                            glBindFramebuffer(GL_FRAMEBUFFER,waterReflection.framebuffer);
+                            glViewport(0,0,width,height); glClearColor(0,0,0,1);
+                            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+                            const Point3F savedCamera=renderer.cameraPos;
+                            renderer.cameraPos={cameraPos.x,2*level-cameraPos.y,cameraPos.z};
+                            renderer.setView(reflected); renderer.setProjection(oblique);
+                            PlanarWater::capturing=true; glFrontFace(GL_CW);
+                            render(renderer.cameraPos,0);
+                            renderer.flushSpriteBatch();
+                            PlanarWater::capturing=false;
+                            glBindTexture(GL_TEXTURE_2D,waterReflection.color); glGenerateMipmap(GL_TEXTURE_2D);
+                            renderer.cameraPos=savedCamera; renderer.setView(view); renderer.setProjection(projection);
+                            waterReflection.valid=true;
+                        } else waterReflection.valid=false;
+                    } else waterReflection.valid=false;
+                    glBindFramebuffer(GL_FRAMEBUFFER,fb); glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+                    glBindRenderbuffer(GL_RENDERBUFFER,rb); glClearColor(clear[0],clear[1],clear[2],clear[3]);
+                    glFrontFace(front); glActiveTexture(active);
+                }
+            }
+        }
+    }
     static float forceFieldTime = 0.0f;
     // ForceField animation is simulation-time driven in Torque. Using a fixed
     // increment per render makes frames and UV scrolling run at the wrong rate
@@ -4690,11 +4906,22 @@ void World::render(const Point3F& cameraPos, float dt) {
         torchPreferenceBool(lightingScript, "$pref::Torch::WeatherSurfaces", true);
     const bool modernRain = modernWeather &&
         torchPreferenceBool(lightingScript, "$pref::Torch::ModernRain", true);
+    const bool modernSnow = modernWeather &&
+        torchPreferenceBool(lightingScript, "$pref::Torch::ModernSnow", true);
+    if (!commanderPass) {
+        const float snowfall = precipitation.active && precipitation.visible && precipitation.type == 1 &&
+            std::isfinite(precipitation.percentage) ? std::clamp(precipitation.percentage, 0.0f, 1.0f) : 0.0f;
+        if (weatherSnowCover < 0.0f) weatherSnowCover = 0.36f * snowfall;
+        const float elapsed = std::isfinite(dt) ? std::clamp(dt, 0.0f, 0.1f) : 0.0f;
+        const float response = -std::expm1(-elapsed / (snowfall > weatherSnowCover ? 18.0f : 42.0f));
+        weatherSnowCover = std::fabs(weatherSnowCover - snowfall) < 0.002f ? snowfall :
+            weatherSnowCover + (snowfall - weatherSnowCover) * response;
+    }
     const bool modernLightning = modernWeather &&
         torchPreferenceBool(lightingScript, "$pref::Torch::ModernLightning", true);
-    const bool shadowedFog = modernLighting && fog.enabled && !game.isMapperMode() &&
-        r.shadowsActive && r.shadowDepthTex &&
+    const bool volumetricFog = modernLighting && fog.enabled && !game.isMapperMode() &&
         torchPreferenceBool(lightingScript, "$pref::Torch::ShadowedFog", true);
+    const bool shadowedFog = volumetricFog && r.shadowsActive && r.shadowDepthTex;
     const float wet = modernRain
         ? ModernWeather::rainCoverage(precipitation.active, precipitation.visible,
                                       precipitation.type, precipitation.percentage) : 0.0f;
@@ -4742,17 +4969,61 @@ void World::render(const Point3F& cameraPos, float dt) {
         glBindTexture(GL_TEXTURE_2D, r.shadowDepthTex);
         glActiveTexture(GL_TEXTURE0);
     }
+    if (wet > 0.0f && !commanderPass && !PlanarWater::capturing) {
+        r.flushSpriteBatch();
+        WeatherExposure::update(interiorCollision, cameraPos);
+    }
+    const Point3F fogWind = getTorchWindVelocity();
+    const Point3F fogSun = sunLightDirUsed ? sunLightDir : Point3F{0.5f, 0.8f, 0.6f};
+    const Point3F fogSunShare{
+        sunColor.r * sunStrength / (sunColor.r * sunStrength + sunAmbient.r * skyStrength + 0.12f),
+        sunColor.g * sunStrength / (sunColor.g * sunStrength + sunAmbient.g * skyStrength + 0.12f),
+        sunColor.b * sunStrength / (sunColor.b * sunStrength + sunAmbient.b * skyStrength + 0.12f)};
+    ModernLighting::CloudProjection fogCloud{};
+    if (volumetricFog && fogShadowStrength > 0.0f && sunLightDirUsed &&
+        skyBox.cloudLayersVisible && prefEnabled("$pref::SkyOn") && prefEnabled("$pref::CloudsOn")) {
+        float low = 0.0f, top = 0.0f;
+        if (terrain() && terrain()->loaded) terrain()->heightRange(low, top);
+        const auto layers = lightingScript->getGlobal("$pref::NumCloudLayers").toString();
+        const int count = layers.empty() ? 3 : std::clamp(std::atoi(layers.c_str()), 0, 3);
+        const float strength = torchPreferenceFloat(lightingScript, "$pref::Torch::CloudShadowStrength", 0.5f, 0.0f, 1.0f);
+        for (int i = 0; i < count && i < (int)skyBox.cloudLayers.size(); ++i) {
+            const auto& layer = skyBox.cloudLayers[(size_t)i];
+            if (!layer.texture.loaded) continue;
+            fogCloud = ModernLighting::cloudProjection(fogSun, skyBox.windX, skyBox.windY,
+                layer.speed, layer.height, visibleDistance, top, skyBox.cloudOpacity(game.gameTime()), modernClock);
+            if (fogCloud.strength <= 0.0f) continue;
+            fogCloud.strength *= strength * 2.0f;
+            glActiveTexture(GL_TEXTURE0 + 17);
+            glBindTexture(GL_TEXTURE_2D, layer.texture.id);
+            glActiveTexture(GL_TEXTURE0);
+            break;
+        }
+    }
+    const bool fogNoiseReady=volumetricFog && fogVariation>0.0f && bindFogNoise();
     for (auto* program : {ShaderManager::getDefaultShader(), ShaderManager::getTerrainShader(),
                           ShaderManager::getWaterShader()}) {
         if (!program) continue;
         program->bind();
         program->setUniform("uShadowMap", (int32_t)5);
         program->setUniform("uShadowedFog", (int32_t)shadowedFog);
-        program->setUniform("uFogShadowStrength", fogShadowStrength * 2.0f);
-        program->setUniform("uFogVariation", fogVariation);
+        program->setUniform("uVolumetricFog", (int32_t)volumetricFog);
+        program->setUniform("uFogSunShare", fogSunShare);
+        program->setUniform("uFogSunDirection", fogSun);
+        program->setUniform("uFogWindOffset", Point3F{fogWind.x * modernClock, 0.0f, fogWind.z * modernClock});
+        program->setUniform("uFogCloudMap", (int32_t)17);
+        program->setUniform("uFogNoise", (int32_t)18);
+        program->setUniform("uFogCloudProjection", fogCloud.plane);
+        program->setUniform("uFogCloudOffset", fogCloud.offset);
+        program->setUniform("uFogCloudStrength", fogCloud.strength);
+        program->setUniform("uFogShadowStrength", fogShadowStrength);
+        program->setUniform("uFogVariation", fogNoiseReady ? fogVariation : 0.0f);
         program->setUniform("uSunHazeStrength", sunHazeStrength);
         if (shadowedFog) program->setUniform("uShadowMatrix", r.shadowMatrix());
         program->setUniform("uWeatherWet", wet);
+        program->setUniform("uWeatherRainTime", modernClock);
+        WeatherExposure::bindSurface(*program);
+        program->setUniform("uWeatherSnow", modernSnow ? std::max(0.0f, weatherSnowCover) : 0.0f);
         program->setUniform("uWeatherFlash", flashColor);
         if (flashScore > 0.0f) {
             program->setUniform("uWeatherFlashOrigin", flashPosition);
@@ -4996,6 +5267,12 @@ void World::render(const Point3F& cameraPos, float dt) {
     defShader->setUniform("uFogRowStep", fogRowStep);
     defShader->setUniform("uExteriorLightmapFill", exteriorLightmapFill);
     defShader->setUniform("uExteriorFixtureGlow", exteriorFixtureGlow);
+    defShader->setUniform("uDIFLightmapExposure", modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::DIFLightmapExposure", 0.0f, -2.0f, 2.0f) : 0.0f);
+    defShader->setUniform("uDIFSunExposure", modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::DIFSunExposure", 0.0f, -2.0f, 2.0f) : 0.0f);
+    defShader->setUniform("uDIFSkyExposure", modernLighting
+        ? torchPreferenceFloat(lightingScript, "$pref::Torch::DIFSkyExposure", 0.0f, -2.0f, 2.0f) : 0.0f);
 
     // Apply fog
     const bool mapperNoFog = Engine::instance().game().isMapperMode() || commanderPass;
@@ -5092,6 +5369,7 @@ void World::render(const Point3F& cameraPos, float dt) {
     bool waterRendered = false;
     for (auto* object : renderQueue) {
         auto& obj = *object;
+        if (PlanarWater::capturing && (!obj.shape || obj.translucent || obj.forceField)) continue;
         // Opaque geometry must populate depth before the water surface. Keep
         // translucent world geometry on the far side of this boundary.
         if (!waterRendered && obj.translucent) {
@@ -5263,6 +5541,14 @@ void World::render(const Point3F& cameraPos, float dt) {
                                                                   bounce.b / count, bounce.a / count};
                 }
             }
+            if (modernLighting && obj.shape->isInterior &&
+                obj.shapeName.find("bbase6.dif") != std::string::npos &&
+                std::fabs(obj.pos.x+412.0f)<0.1f && std::fabs(obj.pos.y+623.726f)<0.1f &&
+                std::fabs(obj.pos.z-185.552f)<0.1f && obj.rotAngleDeg==0 &&
+                obj.scale.x==1 && obj.scale.y==1 && obj.scale.z==1) {
+                r.flushSpriteBatch();
+                LocalReflection::update(*obj.shape,model*obj.shape->upOrientation(),cameraPos);
+            }
             // Draw declared and stock tree shapes with their original
             // transform/culling/LOD. No collision, animation thread or ghost
             // state is changed; the shader scope ends before the next object.
@@ -5274,11 +5560,12 @@ void World::render(const Point3F& cameraPos, float dt) {
                              ModernCanopy::nativeFoliageSlot) ||
                  declaredFoliageSlot(treeProfile, obj.shape->materialNames, obj.shape->materialTextures))) {
                 canopy = ModernCanopy::drawParams(model * obj.shape->upOrientation(),
-                    obj.shape->headerBoundsMin, obj.shape->headerBoundsMax, getTorchWindVelocity(), modernClock);
+                    obj.shape->headerBoundsMin, obj.shape->headerBoundsMax);
             }
             if (canopy.a > 0.0f) {
                 defShader->bind();
                 defShader->setUniform("uModernCanopy", canopy);
+                defShader->setUniform("uModernCanopyWind", ModernCanopy::windParams(getTorchWindVelocity()));
                 defShader->setUniform("uModernCanopyTime", modernClock);
             }
             const int requestedDetail=obj.interiorDetailLevel>=0?obj.interiorDetailLevel:DTSShape::SelectDetail;
@@ -5499,6 +5786,7 @@ void World::render(const Point3F& cameraPos, float dt) {
             }
         }
     }
+    if (PlanarWater::capturing) return;
     if (commanderPass) {
         if (!waterRendered) {
             r.flushSpriteBatch();
@@ -6940,6 +7228,7 @@ void World::clearEffects() {
     effectDecals.clear();
     effectLightnings.clear();
     weatherFlash = {};
+    weatherSnowCover = -1.0f;
     scriptedWeatherFlashPending = false;
     effectLights.clear();
     effectCameraShakes.clear();
@@ -7427,6 +7716,10 @@ void World::updateParticles(float dt) {
         [](const EffectCameraShake& shake) { return shake.age >= shake.delay + shake.duration; }),
         effectCameraShakes.end());
     for (auto& lightning : effectLightnings) {
+        if (lightning.visualAge >= 0.0f) {
+            lightning.visualAge += dt;
+            if (lightning.visualAge > 0.85f) lightning.visualAge = -1.0f;
+        }
         if (lightning.strikesPerMinute <= 0.0f) continue;
         lightning.age += dt;
         if (lightning.life > 0.0f) lightning.life -= dt;
@@ -7454,6 +7747,7 @@ void World::updateParticles(float dt) {
                          lightning.pos.y + lightning.rotation.transformNormal(torqueEnd).y,
                          lightning.pos.z + lightning.rotation.transformNormal(torqueEnd).z};
         lightning.life = 0.12f;
+        lightning.visualAge = 0.0f;
     }
     for (auto& decal : effectDecals) decal.age += dt;
     effectDecals.erase(std::remove_if(effectDecals.begin(), effectDecals.end(),
@@ -7744,8 +8038,15 @@ void World::renderParticles() {
                                 shockwave.data.renderBottom, shockwaveNormal);
         }
     }
+    auto* lightningScript=Engine::instance().script().ts();
+    const bool modernStorm=lightningScript &&
+        lightningScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+        torchPreferenceBool(lightningScript,"$pref::Torch::WeatherSurfaces",true) &&
+        torchPreferenceBool(lightningScript,"$pref::Torch::ModernLightning",true);
     for (const auto& lightning : effectLightnings) {
         if (!lightningEnabled || !lightning.enabled || lightning.life <= 0.0f) continue;
+        const auto& game=Engine::instance().game();
+        if (modernStorm && lightning.visualAge >= 0.0f && !game.isDemoPlaying() && !game.isLiveClient()) continue;
         const float fade = std::clamp(lightning.life / 0.12f, 0.0f, 1.0f);
         const ColorF color{
             lightning.fadeColor.r + (lightning.color.r - lightning.fadeColor.r) * fade,
@@ -7759,6 +8060,7 @@ void World::renderParticles() {
 // ─── Precipitation System ─────────────────────────────────────
 
 void World::initPrecipitation(const PrecipitationState& state) {
+    ModernSnow::clearContacts();
     precipitation.randomSeed = state.randomSeed;
     precipitation.textureAge = 0.0f;
     const int dropCount = std::clamp(state.numDrops, 0, kMaxPrecipitationDrops);
@@ -7835,7 +8137,10 @@ void World::noteWeatherStrike(Point3F position, ColorF color, float radius, floa
 bool World::setLightningEnabled(bool enabled) {
     lightningEnabled = enabled;
     if (!enabled) {
-        for (auto& lightning : effectLightnings) lightning.life = 0.0f;
+        for (auto& lightning : effectLightnings) {
+            lightning.life = 0.0f;
+            lightning.visualAge = -1.0f;
+        }
         weatherFlash = {};
         scriptedWeatherFlashPending = false;
     }
@@ -7923,11 +8228,71 @@ void World::updatePrecipitation(float dt, const Point3F& camPos) {
 
     float boxY = precipitation.origin.y + precipitation.boxHeight;
 
+    auto* weatherScript=Engine::instance().script().ts();
+    const bool snowContacts=precipitation.type==1 && weatherScript &&
+        weatherScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+        torchPreferenceBool(weatherScript,"$pref::Torch::WeatherSurfaces",true) &&
+        torchPreferenceBool(weatherScript,"$pref::Torch::ModernSnow",true);
+    const float contactTime=snowContacts ? (float)Engine::instance().game().gameTime() : 0.0f;
+    size_t dropIndex=0, contactQueries=0;
     for (auto& d : precipitation.drops) {
+        const size_t index=dropIndex++;
         if (!d.active) continue;
         // Wind advects drops in all three axes; only moving Y makes weather
         // appear vertical even though the authored wind is replicated locally.
+        const Point3F previous=d.pos;
         d.pos = precipitationAdvancedPosition(d.pos, d.vel, dt);
+        // Track a bounded subset of nearby flakes against actual static surfaces.
+        // These contacts only create short-lived visual deposits.
+        if (snowContacts && (index&1)==0 && contactQueries<256 && d.pos.y<previous.y) {
+            const float cx=previous.x-camPos.x, cy=previous.y-camPos.y, cz=previous.z-camPos.z;
+            const Point3F delta{d.pos.x-previous.x,d.pos.y-previous.y,d.pos.z-previous.z};
+            const float length=std::sqrt(delta.x*delta.x+delta.y*delta.y+delta.z*delta.z);
+            if (cx*cx+cy*cy+cz*cz<80.0f*80.0f && length>1.e-5f && length<20.0f) {
+                ++contactQueries;
+                float best=1.0f;
+                Point3F point{}, normal{};
+                bool hit=false, water=false;
+                if (interiorCollision.loaded) {
+                    float distance=0;
+                    Point3F p{},n{};
+                    const Point3F dir{delta.x/length,delta.y/length,delta.z/length};
+                    if (interiorCollision.raycast(previous,dir,length,distance,p,n)) {
+                        best=distance/length; point=p; normal=n; hit=true;
+                    }
+                }
+                const float h0=getTerrainHeight(previous.x,previous.z);
+                const float h1=getTerrainHeight(d.pos.x,d.pos.z);
+                if (previous.y>=h0 && d.pos.y<h1) {
+                    float lo=0,hi=1;
+                    for(int k=0;k<6;++k) {
+                        const float t=(lo+hi)*0.5f;
+                        const float x=previous.x+delta.x*t,z=previous.z+delta.z*t;
+                        if(previous.y+delta.y*t<getTerrainHeight(x,z)) hi=t; else lo=t;
+                    }
+                    if(hi<best) {
+                        best=hi; point={previous.x+delta.x*hi,previous.y+delta.y*hi,previous.z+delta.z*hi};
+                        normal=terrainNormalFromHeights(getTerrainHeight(point.x-1,point.z),
+                            getTerrainHeight(point.x+1,point.z),getTerrainHeight(point.x,point.z-1),
+                            getTerrainHeight(point.x,point.z+1));
+                        hit=true; water=false;
+                    }
+                }
+                for(const auto& body:waterBodies) {
+                    if(!waterBodyCanAffectSurface(body.active,body.liquidType) ||
+                       previous.y<body.level || d.pos.y>=body.level) continue;
+                    const float t=(body.level-previous.y)/delta.y;
+                    const float x=previous.x+delta.x*t,z=previous.z+delta.z*t;
+                    if(t<best && waterBodyContainsHorizontal(x,z,body.originX,body.originZ,body.sizeX,body.sizeY)) {
+                        best=t; point={x,body.level,z}; normal={0,1,0}; hit=true; water=true;
+                    }
+                }
+                if(hit) {
+                    const float seed=(float)((index*2654435761u)>>8)*(1.0f/16777216.0f);
+                    ModernSnow::addContact(point,normal,contactTime,seed,water);
+                }
+            }
+        }
         // Reset drop when it falls below the box
         if (d.pos.y < precipitation.origin.y - 5.0f) {
             d.pos.y = boxY;
@@ -7952,6 +8317,49 @@ void World::updatePrecipitation(float dt, const Point3F& camPos) {
 }
 
 void World::renderPrecipitation() {
+    auto* snowScript=Engine::instance().script().ts();
+    if(snowScript && snowScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+       torchPreferenceBool(snowScript,"$pref::Torch::WeatherSurfaces",true) &&
+       torchPreferenceBool(snowScript,"$pref::Torch::ModernLightning",true) && lightningEnabled) {
+        auto& renderer=Engine::instance().renderer();
+        const auto& game=Engine::instance().game();
+        bool drawn=false;
+        if(!game.isDemoPlaying() && !game.isLiveClient()) {
+            for(const auto& bolt:effectLightnings) {
+                if(!bolt.enabled || bolt.visualAge<0.0f) continue;
+                if(!drawn) renderer.flushSpriteBatch();
+                ModernStorm::render(bolt.start,bolt.end,bolt.visualAge,bolt.strikeWidth,
+                    bolt.color,renderer.view,renderer.projection);
+                drawn=true;
+            }
+        }
+        const float age=game.gameTime()-weatherFlash.started;
+        if(!drawn && weatherFlash.started>=0.0f && age>=0.0f && age<=0.85f) {
+            const Point3F contact=weatherFlash.origin;
+            const float height=std::clamp((weatherFlash.radius-140.0f)/0.36f,120.0f,1200.0f);
+            renderer.flushSpriteBatch();
+            ModernStorm::render({contact.x+height*0.08f,contact.y+height,contact.z-height*0.06f},
+                contact,age,1.0f,weatherFlash.color,renderer.view,renderer.projection);
+        }
+    }
+    if(snowScript && snowScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+       torchPreferenceBool(snowScript,"$pref::Torch::WeatherSurfaces",true) &&
+       torchPreferenceBool(snowScript,"$pref::Torch::ModernSnow",true)) {
+        auto& renderer=Engine::instance().renderer();
+        renderer.flushSpriteBatch();
+        const float sun=torchPreferenceFloat(snowScript,"$pref::Torch::SunStrength",1.5f,0,2);
+        const float sky=torchPreferenceFloat(snowScript,"$pref::Torch::SkyStrength",1.5f,0,2);
+        const auto& game=Engine::instance().game();
+        SnowDrifts::render(interiorCollision,renderer.view,renderer.projection,renderer.cameraPos,
+            getTorchWindVelocity(),sunLightDirUsed ? sunLightDir : Point3F{0.5f,0.8f,0.6f},
+            {sunColor.r*sun,sunColor.g*sun,sunColor.b*sun},
+            {sunAmbient.r*sky,sunAmbient.g*sky,sunAmbient.b*sky},std::max(0.0f,weatherSnowCover));
+        ModernSnow::renderContacts(renderer.view,renderer.projection,renderer.cameraPos,
+            sunLightDirUsed ? sunLightDir : Point3F{0.5f,0.8f,0.6f},
+            {sunColor.r*sun,sunColor.g*sun,sunColor.b*sun},
+            {sunAmbient.r*sky,sunAmbient.g*sky,sunAmbient.b*sky},(float)game.gameTime(),
+            std::max(0.02f,precipitation.dropSize*0.5f));
+    }
     if (!precipitation.active || !precipitation.visible || precipitation.drops.empty()) return;
     if (auto* ts = Engine::instance().script().ts()) {
         const VMValue preference = ts->getGlobal("$pref::precipitationOn");
@@ -7959,6 +8367,70 @@ void World::renderPrecipitation() {
     }
     auto& r = Engine::instance().renderer();
     ColorF dropColor = precipitation.color;
+    auto* weatherScript = Engine::instance().script().ts();
+    if (weatherScript && weatherScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+        torchPreferenceBool(weatherScript,"$pref::Torch::WeatherSurfaces",true) &&
+        ((precipitation.type==0 && torchPreferenceBool(weatherScript,"$pref::Torch::ModernRain",true)) ||
+         (precipitation.type==1 && torchPreferenceBool(weatherScript,"$pref::Torch::ModernSnow",true)))) {
+        r.flushSpriteBatch();
+        WeatherExposure::update(interiorCollision,r.cameraPos);
+    }
+    if (precipitation.type == 0 && weatherScript &&
+        weatherScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+        torchPreferenceBool(weatherScript, "$pref::Torch::WeatherSurfaces", true) &&
+        torchPreferenceBool(weatherScript, "$pref::Torch::ModernRain", true)) {
+        static std::vector<ModernRain::Drop> drops;
+        drops.clear();
+        for (size_t i=0;i<precipitation.drops.size();++i) {
+            const auto& drop=precipitation.drops[i];
+            if (!drop.active) continue;
+            const float dx=drop.pos.x-r.cameraPos.x,dy=drop.pos.y-r.cameraPos.y,dz=drop.pos.z-r.cameraPos.z;
+            if(dx*dx+dy*dy+dz*dz>161.0f*161.0f) continue;
+            uint32_t hash=(uint32_t)i+0x9e3779b9u;
+            hash^=hash>>16; hash*=0x7feb352du; hash^=hash>>15;
+            hash*=0x846ca68bu; hash^=hash>>16;
+            drops.push_back({{drop.pos.x,drop.pos.y,drop.pos.z,(hash>>8)*(1.0f/16777216.0f)},drop.vel});
+        }
+        const float sx=precipitation.sizeX>0 ? precipitation.sizeX : precipitation.dropSize;
+        const float sy=precipitation.sizeY>0 ? precipitation.sizeY : precipitation.dropSize;
+        const float sun=torchPreferenceFloat(weatherScript,"$pref::Torch::SunStrength",1.5f,0,2);
+        const float sky=torchPreferenceFloat(weatherScript,"$pref::Torch::SkyStrength",1.5f,0,2);
+        const Point3F direction=sunLightDirUsed ? sunLightDir : Point3F{0.5f,0.8f,0.6f};
+        r.flushSpriteBatch();
+        if(ModernRain::render(drops,r.view,r.projection,r.cameraPos,{sx,sy},dropColor,direction,
+             {sunColor.r*sun,sunColor.g*sun,sunColor.b*sun},
+             {sunAmbient.r*sky,sunAmbient.g*sky,sunAmbient.b*sky})) return;
+    }
+    if (precipitation.type == 1 && weatherScript &&
+        weatherScript->getGlobal("$pref::Torch::ModernLighting").toBool() &&
+        torchPreferenceBool(weatherScript, "$pref::Torch::WeatherSurfaces", true) &&
+        torchPreferenceBool(weatherScript, "$pref::Torch::ModernSnow", true)) {
+        r.flushSpriteBatch();
+        static std::vector<Point4F> flakes;
+        flakes.clear();
+        for (size_t i=0; i<precipitation.drops.size(); ++i) {
+            const auto& drop=precipitation.drops[i];
+            if (!drop.active) continue;
+            const float dx=drop.pos.x-r.cameraPos.x, dy=drop.pos.y-r.cameraPos.y, dz=drop.pos.z-r.cameraPos.z;
+            if (dx*dx+dy*dy+dz*dz > 76.0f*76.0f) continue;
+            uint32_t hash=(uint32_t)i+0x9e3779b9u;
+            hash ^= hash>>16; hash *= 0x7feb352du; hash ^= hash>>15;
+            hash *= 0x846ca68bu; hash ^= hash>>16;
+            flakes.push_back({drop.pos.x,drop.pos.y,drop.pos.z,(hash>>8)*(1.0f/16777216.0f)});
+        }
+        const float sx=precipitation.sizeX > 0 ? precipitation.sizeX : precipitation.dropSize;
+        const float sy=precipitation.sizeY > 0 ? precipitation.sizeY : precipitation.dropSize;
+        const float sunStrength=torchPreferenceFloat(weatherScript, "$pref::Torch::SunStrength", 1.5f, 0, 2);
+        const float skyStrength=torchPreferenceFloat(weatherScript, "$pref::Torch::SkyStrength", 1.5f, 0, 2);
+        const Point3F direction=sunLightDirUsed ? sunLightDir : Point3F{0.5f,0.8f,0.6f};
+        const Point3F sunlight{sunColor.r*sunStrength,sunColor.g*sunStrength,sunColor.b*sunStrength};
+        const Point3F ambient{sunAmbient.r*skyStrength,sunAmbient.g*skyStrength,sunAmbient.b*skyStrength};
+        const auto& game=Engine::instance().game();
+        const float clock=ModernLighting::sceneSeconds(game.isDemoPlaying(),game.isLiveClient(),
+                                                        game.gameTime(),game.getDemoTime());
+        if (ModernSnow::render(flakes,r.view,r.projection,r.cameraPos,{sx*0.25f,sy*0.25f},
+                               dropColor,direction,sunlight,ambient,clock)) return;
+    }
     uint32_t texture = 0;
     if (!precipitation.textures.empty()) {
         const size_t frame = textureFrameIndex(precipitation.textureDurations,
@@ -8298,6 +8770,16 @@ void World::renderWater(bool modernLighting) {
             Point2F{std::cos(skyBox.rotation.angle), std::sin(skyBox.rotation.angle)});
     }
     waterShdr->setUniform("uReflectSky", (int32_t)reflectSky);
+    const bool planar = modernWaterEnabled && waterReflection.valid && !PlanarWater::capturing;
+    waterShdr->setUniform("uPlanarReflection", (int32_t)planar);
+    waterShdr->setUniform("uPlanarMap", (int32_t)13);
+    if (planar) {
+        glActiveTexture(GL_TEXTURE13);
+        glBindTexture(GL_TEXTURE_2D, waterReflection.color);
+        glActiveTexture(GL_TEXTURE0);
+        waterShdr->setUniform("uPlanarMatrix", waterReflection.viewProjection);
+        waterShdr->setUniform("uPlanarLevel", waterReflection.level);
+    }
     waterShdr->setUniform("uWaterSunDir", waterSunDir);
     waterShdr->setUniform("uWaterSolarColor", waterSolarColor);
     waterShdr->setUniform("uWaterSolarAirTransmission", skyBox.solarAirTransmission);
@@ -8534,8 +9016,9 @@ void World::renderWater(bool modernLighting) {
     glDepthMask(depthWriteWasOn);
     glBlendFuncSeparate((GLenum)blendSrcRGB, (GLenum)blendDstRGB,
                         (GLenum)blendSrcAlpha, (GLenum)blendDstAlpha);
-    glPolygonMode(GL_FRONT,(GLenum)polygonMode[0]);
-    glPolygonMode(GL_BACK,(GLenum)polygonMode[1]);
+    // Core profiles accept GL_FRONT_AND_BACK here. Separate faces generate
+    // GL_INVALID_ENUM and leave the water's polygon mode active for the scene.
+    glPolygonMode(GL_FRONT_AND_BACK, (GLenum)polygonMode[0]);
 }
 
 bool World::toggleWaterWireframe(const std::string& name) {
@@ -13422,10 +13905,38 @@ void Game::render(float dt) {
                  rp = {seatFrame->m[0][3], -seatFrame->m[2][3], seatFrame->m[1][3]};
              applyShapeBaseAudio(*g, idx, seatFrame ? rp : p, nativeDatablocks);
 
-            // Try to load a shape for this ghost class
-             if (!g->shape && !isEffectOnlyGhostClass(g->className)) {
-                g->shape = getOrLoadDemoShape(g->className, g->skinName, g->shapeName);
-            }
+            // Live target information can arrive after the ghost, and can
+            // change again on respawn. Resolve the player against the current
+            // datablock and skin rather than retaining the first shape.
+             if (player) {
+                 std::string ref = g->shapeName;
+                 if (g->hasDatablock) {
+                     const auto block = nativeDatablocks.find((uint32_t)g->datablockId);
+                     if (block != nativeDatablocks.end() && !block->second.decoded.shapeFile.empty())
+                         ref = normalizeShapePath(block->second.decoded.shapeFile);
+                 }
+                 const int id = g->hasDatablock ? g->datablockId : -1;
+                 if (!g->shape || g->renderedDatablockId != id ||
+                     g->renderedSkinName != g->skinName || g->renderedShapeRef != ref) {
+                     g->shape = getOrLoadDemoShape(g->className, g->skinName, ref);
+                     g->renderedDatablockId = id;
+                     g->renderedSkinName = g->skinName;
+                     g->renderedShapeRef = ref;
+                     g->skinApplied = false;
+                     g->animLastIndex = g->animPrevIndex = -1;
+                 }
+                 if (g->shape && !g->skinApplied && !g->skinName.empty()) {
+                     auto* playerShape = const_cast<DTSShape*>(g->shape);
+                     auto applied = s_demoSkinApplied.find(playerShape);
+                     if (applied == s_demoSkinApplied.end() || applied->second != g->skinName) {
+                         playerShape->applySkin(g->skinName);
+                         s_demoSkinApplied[playerShape] = g->skinName;
+                     }
+                     g->skinApplied = true;
+                 }
+             } else if (!g->shape && !isEffectOnlyGhostClass(g->className)) {
+                 g->shape = getOrLoadDemoShape(g->className, g->skinName, g->shapeName);
+             }
 
             if (g->shape && g->shape->loaded) {
                 MatrixF model;

@@ -720,6 +720,7 @@ private:
         float nextStrike = 0.0f;
         Point3F start{}, end{};
         float life = 0.0f;
+        float visualAge = -1.0f;
         bool enabled = true;
     };
     std::vector<EffectLightning> effectLightnings;
@@ -731,6 +732,7 @@ private:
         float radius = 180.0f;
     };
     WeatherFlash weatherFlash;
+    float weatherSnowCover = -1.0f;
     bool scriptedWeatherFlashPending = false;
 
     struct EffectLight {

@@ -77,6 +77,11 @@ static bool isKTX2Path(std::string_view path);
 bool Renderer::loadTextureAsset(FileSystem& fs, const char* path, Texture& texture,
                                 std::string* resolvedPath,
                                 std::vector<uint8_t>* selectedBytes) {
+#ifdef TORCH_DEDICATED
+    // Dedicated servers have no GL context and cannot upload textures.
+    // Avoid reading and transcoding modern companions during mission loading.
+    return false;
+#endif
     const bool useWebP = useWebPTextureAssets();
     const bool useKTX2 = useKTX2TextureAssets();
     auto decode = [&](const std::vector<uint8_t>& data, const std::string& resolved) {
@@ -476,9 +481,13 @@ void Renderer::setDynamicLights(const std::vector<DynamicPointLight>& lights) {
     }
     // Projected radius in pixels: radius / distance x height / (2 tan(fov/2)).
     const float pixelsPerUnit = (float)cfg.height * 0.5f * projection.m[1][1];
+    // Unit 13 holds the DIF probe array and the terrain ORM map. Sharing
+    // it with a sampler2D invalidates shape draws even after lights expire.
+    constexpr int32_t falloffUnit = 19;
     auto apply = [&](Shader* shader) {
         if (!shader) return;
         shader->bind();
+        shader->setUniform("uLightFalloff", falloffUnit);
         shader->setUniform("uPointLightCount", (int32_t)dynamicLights.size());
         for (int i = 0; i < MAX_DYNAMIC_LIGHTS; ++i) {
             const auto* light = i < (int)dynamicLights.size() ? &dynamicLights[i] : nullptr;
@@ -500,16 +509,11 @@ void Renderer::setDynamicLights(const std::vector<DynamicPointLight>& lights) {
     // textures its projected discs with.
     if (!lightFalloffTexture) lightFalloffTexture = loadTexture("textures/special/lightFalloffMono");
     if (lightFalloffTexture) {
-        glActiveTexture(GL_TEXTURE13);
+        glActiveTexture(GL_TEXTURE0 + falloffUnit);
         glBindTexture(GL_TEXTURE_2D, lightFalloffTexture->id);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glActiveTexture(GL_TEXTURE0);
-        for (Shader* shader : {ShaderManager::getDefaultShader(), ShaderManager::getTerrainShader()}) {
-            if (!shader) continue;
-            shader->bind();
-            shader->setUniform("uLightFalloff", (int32_t)13);
-        }
     }
 }
 
@@ -1492,6 +1496,9 @@ static bool loadBasisTextureKTX2(Texture& output, const uint8_t* data, size_t si
 
 void Texture::load(const uint8_t* data, size_t size, bool retainDecodedPixels) {
     destroy();
+#ifdef TORCH_DEDICATED
+    return;
+#endif
 #ifdef TORCH_HAVE_KTX2
     if (loadBasisTextureKTX2(*this, data, size, retainDecodedPixels)) return;
 #endif
@@ -2003,15 +2010,24 @@ bool Renderer::screenshot(const char* path, const char* metaData) {
     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
     stbi_flip_vertically_on_write(1);
 
-    if (!metaData || strlen(metaData) == 0) {
-        return stbi_write_png(path, w, h, 3, pixels.data(), w * 3) != 0;
-    }
+    auto writePng = [path](const void* data, size_t length) {
+        FILE* file = fopen(path, "wb");
+        if (!file) return false;
+        const bool written = fwrite(data, 1, length, file) == length;
+        const bool closed = fclose(file) == 0;
+        return written && closed;
+    };
 
     // Write PNG to memory, inject tEXt chunk before IEND, write to file
     int len = 0;
     stbi_uc* pngData = stbi_write_png_to_mem(pixels.data(), w * 3, w, h, 3, &len);
     unsigned char* pngBytes = (unsigned char*)pngData;
     if (!pngData) return false;
+    if (!metaData || strlen(metaData) == 0) {
+        const bool ok = writePng(pngData, (size_t)len);
+        stbi_image_free(pngData);
+        return ok;
+    }
 
     // Build tEXt chunk: keyword\0value
     std::string chunkData = "TorchMapper";
@@ -2033,7 +2049,7 @@ bool Renderer::screenshot(const char* path, const char* metaData) {
     }
     if (!iend) {
         // Fallback: just write normally
-        bool ok = stbi_write_png(path, w, h, 3, pixels.data(), w * 3) != 0;
+        bool ok = writePng(pngData, (size_t)len);
         stbi_image_free(pngData);
         return ok;
     }
@@ -2063,10 +2079,7 @@ bool Renderer::screenshot(const char* path, const char* metaData) {
     // Copy IEND and rest
     out.insert(out.end(), (uint8_t*)iend, (uint8_t*)(pngBytes + len));
 
-    FILE* f = fopen(path, "wb");
-    if (!f) { stbi_image_free(pngData); return false; }
-    fwrite(out.data(), 1, out.size(), f);
-    fclose(f);
+    const bool ok = writePng(out.data(), out.size());
     stbi_image_free(pngData);
-    return true;
+    return ok;
 }

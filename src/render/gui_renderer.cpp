@@ -11,6 +11,7 @@
 #include "game/observer_parity.h"
 #include "game/live_move.h"
 #include "render/shader.h"
+#include "render/dts_loader.h"
 #include "core/console.h"
 #include "core/engine.h"
 #include "audio/audio_system.h"
@@ -251,6 +252,11 @@ GuiControl* GuiControl::findChild(const std::string& name) {
 }
 
 // GuiPlayerView shape cache (control name -> loaded shape)
+struct PlayerViewBounds {
+    Point3F center{0, 0, 0};
+    float radius = 1.0f;
+};
+static std::unordered_map<std::string, PlayerViewBounds> s_playerViewBounds;
 static std::unordered_map<std::string, DTSShape> s_playerViewShapes;
 static std::unordered_map<std::string, DTSShape> s_playerViewWeapons;
 
@@ -453,6 +459,7 @@ GuiRenderer::~GuiRenderer() {
     for (auto& [name, shape] : s_playerViewWeapons)
         for (auto& mesh : shape.meshes) mesh.destroy();
     s_playerViewShapes.clear();
+    s_playerViewBounds.clear();
     s_playerViewWeapons.clear();
     destroyQuadBatch();
     createdControls().clear();
@@ -6662,54 +6669,52 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                                                                                previewAspect)),
                                   previewAspect, 0.1f, 100.0f);
                 r.setProjection(persp);
-                MatrixF viewM; viewM = MatrixF{}; viewM.setTranslation({0, 0.1f, -2.3f});
+                MatrixF viewM; viewM = MatrixF{}; viewM.setTranslation({0, 0, -2.3f});
                 r.setView(viewM);
 
-                // Compute model bounds for framing
-                Point3F mn{1e9f, 1e9f, 1e9f}, mx{-1e9f, -1e9f, -1e9f};
-                const auto& nodeWorld = shape.defaultTransforms;
-                std::vector<int32_t> boundMeshes;
-                if (!shape.details.empty() && !shape.details[0].meshIndices.empty())
-                    boundMeshes = shape.details[0].meshIndices;
-                else {
-                    boundMeshes.resize(shape.meshes.size());
-                    for (int32_t i = 0; i < (int32_t)boundMeshes.size(); i++) boundMeshes[i] = i;
-                }
-                for (int32_t mi : boundMeshes) {
-                    if (mi < 0 || mi >= (int32_t)shape.meshes.size()) continue;
-                    auto& m = shape.meshes[mi];
-                    MatrixF nodeXform; nodeXform.identity();
-                    if (m.nodeIndex >= 0 && m.nodeIndex < (int)nodeWorld.size())
-                        nodeXform = nodeWorld[m.nodeIndex];
-                    int step = std::max(1, (int)m.vertices.size() / 16);
-                    for (size_t vi = 0; vi < m.vertices.size(); vi += step) {
-                        Point3F wp = nodeXform.transform(m.vertices[vi].pos);
-                        if (wp.x < mn.x) mn.x = wp.x;
-                        if (wp.y < mn.y) mn.y = wp.y;
-                        if (wp.z < mn.z) mn.z = wp.z;
-                        if (wp.x > mx.x) mx.x = wp.x;
-                        if (wp.y > mx.y) mx.y = wp.y;
-                        if (wp.z > mx.z) mx.z = wp.z;
+                // Measure the rendered bind pose once. Skinned vertices are in
+                // shape space after skinning, while rigid meshes use node space.
+                auto [boundsIt, newBounds] = s_playerViewBounds.try_emplace(viewKey);
+                if (newBounds) {
+                    Point3F mn{1e30f, 1e30f, 1e30f}, mx{-1e30f, -1e30f, -1e30f};
+                    bool found = false;
+                    auto includeMesh = [&](int32_t mi) {
+                        if (mi < 0 || mi >= (int32_t)shape.meshes.size()) return;
+                        auto& mesh = shape.meshes[mi];
+                        const bool skinned = mi < (int32_t)shape.skins.size() &&
+                                             shape.skins[mi].hasSkin;
+                        if (skinned)
+                            updateSkinnedMesh(mesh, shape.skins[mi], shape.defaultTransforms,
+                                              shape.defaultTransforms);
+                        MatrixF transform; transform.identity();
+                        if (!skinned && mesh.nodeIndex >= 0 &&
+                            mesh.nodeIndex < (int)shape.defaultTransforms.size())
+                            transform = shape.defaultTransforms[mesh.nodeIndex];
+                        for (const auto& vertex : mesh.vertices) {
+                            Point3F p = transform.transform(vertex.pos);
+                            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+                            mn.x = std::min(mn.x, p.x); mx.x = std::max(mx.x, p.x);
+                            mn.y = std::min(mn.y, p.y); mx.y = std::max(mx.y, p.y);
+                            mn.z = std::min(mn.z, p.z); mx.z = std::max(mx.z, p.z);
+                            found = true;
+                        }
+                    };
+                    if (!shape.details.empty() && !shape.details[0].meshIndices.empty())
+                        for (int32_t mi : shape.details[0].meshIndices) includeMesh(mi);
+                    else
+                        for (int32_t mi = 0; mi < (int32_t)shape.meshes.size(); ++mi) includeMesh(mi);
+                    if (found) {
+                        boundsIt->second.center = {(mn.x + mx.x)*0.5f, (mn.y + mx.y)*0.5f, (mn.z + mx.z)*0.5f};
+                        float dx = mx.x-mn.x, dy = mx.y-mn.y, dz = mx.z-mn.z;
+                        boundsIt->second.radius = std::max(0.001f, 0.5f * std::sqrt(dx*dx + dy*dy + dz*dz));
                     }
                 }
-                // A standing player: the longest bounds axis is its height. It
-                // turns about its own centre line (the shape origin is at the
-                // feet's centre), not the bounds' centre, so the warrior does
-                // not swing off-centre as it spins.
-                const float ext[3] = {mx.x - mn.x, mx.y - mn.y, mx.z - mn.z};
-                int up = 0;
-                if (ext[1] > ext[up]) up = 1;
-                if (ext[2] > ext[up]) up = 2;
-                const float lo[3] = {mn.x, mn.y, mn.z};
-                Point3F centerV{0, 0, 0};
-                float* c3[3] = {&centerV.x, &centerV.y, &centerV.z};
-                *c3[up] = lo[up] + ext[up] * 0.5f;
-                Point3F center = centerV;
-                // Retail's camera shows the warrior from just below the top of
-                // the head to just above the ankles: about 88% of its height
-                // fills the view.
-                const float visibleHalf = 2.3f * std::tan(0.5f * Math::DEG2RAD(Math::horizontalFovToVertical(90.0f, previewAspect)));
-                float fitScale = (ext[up] > 1e-3f) ? (2.0f * visibleHalf) / (0.88f * ext[up]) : 1.0f;
+                const Point3F center = boundsIt->second.center;
+                // Fit a sphere inside the narrower field of view so orbiting
+                // keeps the entire player in the preview.
+                const float halfFov = std::atan(std::min(1.0f, std::tan(0.5f *
+                    Math::DEG2RAD(Math::horizontalFovToVertical(90.0f, previewAspect)))));
+                float fitScale = 2.3f * std::sin(halfFov) / boundsIt->second.radius;
                 fitScale *= ctl->modelZoom;
 
                 // Orbit transform
@@ -6725,6 +6730,14 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                                 shape.upOrientation() * sc2 * tr;
                 r.setModel(model);
 
+                static std::set<std::string> reportedPlayerViews;
+                const bool diagnoseView = std::getenv("TORCH_PLAYER_VIEW_DIAG") &&
+                                          reportedPlayerViews.insert(viewKey).second;
+                GLuint sampleQuery = 0;
+                if (diagnoseView) {
+                    glGenQueries(1, &sampleQuery);
+                    if (sampleQuery) glBeginQuery(GL_SAMPLES_PASSED, sampleQuery);
+                }
                 // Render the shape
                 auto* defShader = ShaderManager::getDefaultShader();
                 if (defShader) defShader->bind();
@@ -6740,6 +6753,15 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 }
                 else
                     shape.render(0);
+                if (sampleQuery) {
+                    glEndQuery(GL_SAMPLES_PASSED);
+                    GLuint samples = 0;
+                    glGetQueryObjectuiv(sampleQuery, GL_QUERY_RESULT, &samples);
+                    glDeleteQueries(1, &sampleQuery);
+                    Console::instance().printf(LogLevel::Info,
+                        "Player preview %s: %u visible samples",
+                        ctl->modelShape.c_str(), samples);
+                }
                 std::string weaponName = "weapon_disc.dts";
                 std::string modelLower = ctl->modelShape;
                 for (char& c : modelLower) c = (char)std::tolower((unsigned char)c);

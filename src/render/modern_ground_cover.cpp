@@ -62,9 +62,102 @@ vec2 turned(float a, vec2 p) {
 void main() {
     int index = int(aPart);
     float dist = length(aCenter.xyz - uCamPos);
-    float fade = 1.0 - smoothstep(83.0, 111.0, dist);
+    float fadeStart = 16.0, reach = 30.0;
+    if (aShape.z < 0.5) { fadeStart = 38.0; reach = 68.0; }
+    else if (aShape.z < 1.5) { fadeStart = 23.0; reach = 39.0; }
+    else if (aShape.z < 2.5) { fadeStart = 22.0; reach = 36.0; }
+    else if (aShape.z < 3.5) { fadeStart = 16.0; reach = 30.0; }
+    else if (aShape.z < 4.5) { fadeStart = 13.0; reach = 26.0; }
+    else if (aShape.z > 8.5) { fadeStart = 19.0; reach = 36.0; }
+    else if (aShape.z > 7.5) { reach = aShape.w; fadeStart = reach - 5.0; }
+    if (dist >= reach) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        vCoverPos = aCenter.xyz;
+        vCoverColor = vec3(0.0);
+        vCoverHeight = 0.0;
+        vCoverKind = aShape.z;
+        vCoverUV = vec2(0.0);
+        return;
+    }
+    float fade = 1.0 - smoothstep(fadeStart, reach, dist);
     vec3 local;
-    if (aShape.z > 3.5 && aShape.z < 4.5) {
+    if (aShape.z > 8.5) {
+        // Exposed hillside soil, short woody runs and sod on the same slope.
+        int tri=index/3, corner=index%3;
+        vec3 p;
+        float green=clamp(aRootInfo.x,0.0,1.0);
+        if(tri<4) {
+            float angle=float(tri+(corner==2?1:0))*1.5707963;
+            vec2 rim=vec2(cos(angle),sin(angle))*aShape.x;
+            p=corner==0?vec3(0.0,aShape.y*0.65,0.0):vec3(rim.x,-0.04,rim.y);
+            vCoverColor=aPaint*(corner==0?1.0:0.70+0.10*cos(angle));
+        } else if(tri<8) {
+            float t=corner==0?0.0:1.0;
+            float side=corner==1?-1.0:corner==2?1.0:0.0;
+            vec2 q=vec2((float(tri-4)*0.14-0.22)+t*aShape.x*1.7,
+                        side*aShape.x*0.09+float(tri-5)*0.09);
+            p=vec3(q.x,0.018+t*0.012,q.y);
+            vCoverColor=aPaint*vec3(0.80,0.67,0.48);
+        } else {
+            float angle=float(tri-8)*1.5707963;
+            vec2 axis=vec2(cos(angle),sin(angle)),side=vec2(-axis.y,axis.x);
+            vec2 q=axis*aShape.x*(corner==2?0.9:0.35)+side*(corner==0?-0.018:corner==1?0.018:0.0);
+            p=vec3(q.x,corner==2?aShape.y*(0.65+green*0.35):-0.025,q.y);
+            vCoverColor=aPaint*mix(vec3(0.74,0.65,0.47),vec3(0.95,1.18,0.72),green);
+        }
+        p.xz=turned(aCenter.w,p.xz);
+        p.y+=dot(aRootSlope,p.xz);
+        vCoverPos=aCenter.xyz+p*fade;
+        vCoverUV=vec2(0.0);vCoverHeight=0.0;vCoverKind=aShape.z;
+        gl_Position=uProjection*uView*vec4(vCoverPos,1.0);
+        return;
+    }
+    if (aShape.z > 4.5 && aShape.z < 7.5) {
+        int tri=index/3, corner=index%3;
+        vec3 p=vec3(0.0);
+        if (aShape.z < 5.5) {
+            // Fallen twigs, with a shorter fork attached to the main stem.
+            bool fork=tri>=6;
+            int face=tri%6, side=face/2, halfFace=face%2;
+            bool end=halfFace==0 ? corner==2 : corner!=0;
+            int rim=halfFace==0 ? (corner==1?side+1:side) : (corner==2?side+1:side);
+            float t=float(end);
+            vec2 start=fork?vec2(-0.05,0.0):vec2(-0.5,0.0);
+            vec2 finish=fork?vec2(0.22,-0.24):vec2(0.5,0.12);
+            vec2 axis=normalize(finish-start), crossAxis=vec2(-axis.y,axis.x);
+            float angle=float(rim)*2.0943951;
+            float radius=(1.0-0.65*t)*aShape.y;
+            vec2 xz=mix(start,finish,t)*aShape.x+crossAxis*cos(angle)*radius;
+            xz=turned(aCenter.w,xz);
+            p=vec3(xz.x,0.025+sin(angle)*radius+t*0.012,xz.y);
+            vCoverColor=aPaint*(0.76+0.20*max(sin(angle),0.0));
+        } else if (aShape.z < 6.5) {
+            // Two cupped fallen leaves, each with a raised midrib.
+            int leaf=tri/6, edge=tri%6;
+            float angle=aCenter.w+float(leaf)*2.25;
+            vec2 axis=vec2(cos(angle),sin(angle)), side=vec2(-axis.y,axis.x);
+            float theta=float(edge+(corner==2?1:0))*1.04719755;
+            vec2 xz=corner==0 ? vec2(0.0) :
+                axis*(cos(theta)*aShape.x*0.36)+side*(sin(theta)*aShape.x*0.17);
+            xz+=axis*aShape.x*0.22;
+            p=vec3(xz.x,corner==0?0.042:0.015+0.009*abs(sin(theta)),xz.y);
+            vCoverColor=aPaint*(corner==0?1.12:0.78+0.14*cos(theta));
+        } else {
+            // Small irregular gravel clusters.
+            int rock=tri/4, face=tri%4;
+            float angle=aCenter.w+float(rock)*2.399963;
+            vec2 center=vec2(cos(angle),sin(angle))*aShape.x*0.28;
+            float rim=float(face+(corner==2?1:0))*1.5707963+angle;
+            vec2 xz=center+(corner==0?vec2(0.0):vec2(cos(rim),sin(rim))*aShape.x*0.16);
+            p=vec3(xz.x,corner==0?aShape.y*(0.72+0.1*float(rock)):0.0,xz.y);
+            vCoverColor=aPaint*(corner==0?1.1:0.76+0.13*cos(rim));
+        }
+        p.y+=dot(aRootSlope,p.xz);
+        vCoverPos=aCenter.xyz+p*fade;
+        vCoverUV=vec2(0.0); vCoverHeight=0.0; vCoverKind=aShape.z;
+        gl_Position=uProjection*uView*vec4(vCoverPos,1.0);
+        return;
+    } else if (aShape.z > 3.5 && aShape.z < 4.5) {
         int leaf=index/6,corner=index%6;
         float angle=aCenter.w+float(leaf)*1.04719755;
         vec2 axis=vec2(cos(angle),sin(angle)),side=vec2(-sin(angle),cos(angle));
@@ -73,6 +166,7 @@ void main() {
         vec2 p=axis*(along*aShape.x)+side*(lateral*aShape.x*0.56);
         float lift=0.02+sin(along*3.14159265)*0.12*aShape.y;
         local=vec3(p.x,lift,p.y);
+        local.y+=dot(aRootSlope,local.xz);
         vCoverUV=vec2(0.0);vCoverHeight=0.0;vCoverKind=4.0;
         vCoverColor=aPaint*(0.82+0.12*cos(angle*2.0)+0.06*along);
     } else if (aShape.z > 2.5 && aShape.z < 3.5) {
@@ -111,7 +205,7 @@ void main() {
         vCoverPos=aCenter.xyz+local*fade;
         gl_Position=uProjection*uView*vec4(vCoverPos,1.0);
         return;
-    } else if (aShape.z > 1.5) {
+    } else if (aShape.z > 1.5 && aShape.z < 2.5) {
         int root = index / 3;
         int point = index % 3;
         if (root != int(aRootInfo.x + 0.5)) {
@@ -132,7 +226,7 @@ void main() {
         vCoverUV=aRootUV+vec2(side*width/(6.2831853*max(aShape.x-aRootInfo.y,0.12))*3.0,
                               trail*aRootInfo.y/4.4);
         vCoverHeight = 0.0;
-    } else if (aShape.z > 0.5) {
+    } else if (aShape.z > 0.5 && aShape.z < 1.5) {
         int side = index / 3;
         int point = index % 3;
         float angle = (float(side) + float(point == 2)) * 1.04719755 + aCenter.w;
@@ -144,6 +238,27 @@ void main() {
                               + (point == 0 ? 0.08 : 0.0));
         vCoverUV=vec2(0.0);
         vCoverHeight = 0.0;
+    } else if (aShape.z > 7.5) {
+        // Four crowns of three thin blades, matching the distant cover mesh.
+        int blade=index/3, corner=index%3, crown=blade/3;
+        float seed=aCenter.w+float(blade)*2.3999632;
+        float variation=fract(sin(seed*17.13+1.7)*43758.5453);
+        float azimuth=aCenter.w+float(crown)*2.4;
+        vec2 crownPos=vec2(cos(azimuth),sin(azimuth))*aShape.x*(0.22+0.17*variation);
+        float angle=azimuth+float(blade%3)*2.4+0.65*variation;
+        vec2 axis=vec2(cos(angle),sin(angle)), side=vec2(-axis.y,axis.x);
+        float tip=float(corner==2), scale=aShape.x/0.48;
+        float height=aShape.y*(0.58+0.55*variation);
+        float width=0.014*scale*(0.65+0.75*variation);
+        vec2 p=crownPos+axis*(tip*height*(0.22+1.04*variation))+
+            side*(corner==0?-width:corner==1?width:0.0);
+        if(corner==2) p+=uCoverWind*(0.025+0.035*sin(uCoverSeconds*1.75+aCenter.w+float(blade)));
+        local=vec3(p.x,-0.025+tip*height*(0.78+0.16*variation),p.y);
+        local.y+=dot(aRootSlope,local.xz);
+        vCoverHeight=tip;
+        vCoverColor=aPaint*mix(vec3(0.74,0.77,0.63),
+            mix(vec3(1.78,1.96,1.37),vec3(2.85,2.17,1.24),pow(variation,3.0)*0.9),tip);
+        vCoverUV=vec2(0.0);
     } else {
         int blade = index / 6;
         int corner = index % 6;
@@ -153,8 +268,10 @@ void main() {
         float angle = aCenter.w + float(blade) * 1.04719755;
         vec2 p = turned(angle, vec2(side * (top ? 0.032 : 0.16) * aShape.x,
                  (top ? 0.49 : 0.18) * aShape.x));
-        if (top) p += uCoverWind * (0.08 + 0.10 * sin(uCoverSeconds * 1.75 + aShape.w));
+        float phase = aShape.z > 7.5 ? aCenter.w : aShape.w;
+        if (top) p += uCoverWind * (0.08 + 0.10 * sin(uCoverSeconds * 1.75 + phase));
         local = vec3(p.x, h * aShape.y * (0.76 + 0.12 * float(blade)), p.y);
+        if (aShape.z > 7.5) local.y += dot(aRootSlope, local.xz);
         vCoverHeight = h;
         vCoverColor = aPaint * (0.70 + 0.14 * float(blade) + 0.27 * h);
         vCoverUV=vec2(0.0);
@@ -216,11 +333,18 @@ struct Instance {
     std::array<float,2> rootUV{};
 };
 struct Tile {
-    struct BarkBatch { GLuint vao=0,buffer=0;GLsizei count=0;uint32_t texture=0; };
+    struct BarkBatch {
+        GLuint vao=0,buffer=0;
+        GLsizei count=0;
+        uint32_t texture=0;
+        std::vector<Instance> instances, visible;
+    };
     GLuint vao = 0, buffer = 0;
     GLsizei count = 0;
+    std::vector<Instance> instances, visible;
     std::vector<BarkBatch> bark;
     uint64_t frame = 0;
+    bool nearBandsBuilt = false;
     void release() {
         if (vao) glDeleteVertexArrays(1, &vao);
         if (buffer) glDeleteBuffers(1, &buffer);
@@ -236,6 +360,26 @@ float volumeWeight(const TerrainBlock& terrain, size_t index, size_t slot) {
     const auto& weights = slot < 4 ? terrain.splatPixels0 : terrain.splatPixels1;
     const size_t at = index * 4 + slot % 4;
     return at < weights.size() ? weights[at] / 255.0f : 0.0f;
+}
+
+struct SplatSample {
+    size_t a,b,c,d;
+    float fx,fz;
+    float weight(const TerrainBlock& terrain,size_t slot) const {
+        const float top=volumeWeight(terrain,a,slot)*(1.0f-fx)+volumeWeight(terrain,b,slot)*fx;
+        const float bottom=volumeWeight(terrain,c,slot)*(1.0f-fx)+volumeWeight(terrain,d,slot)*fx;
+        return top*(1.0f-fz)+bottom*fz;
+    }
+};
+
+SplatSample sampleSplat(const TerrainBlock& terrain,float x,float z) {
+    const float gx=(x-terrain.worldOffset.x)/terrain.squareSize;
+    const float gz=(terrain.worldOffset.z-z)/terrain.squareSize;
+    const int ix=(int)std::floor(gx),iz=(int)std::floor(gz);
+    const auto wrap=[&](int n){return (n%terrain.size+terrain.size)%terrain.size;};
+    const size_t left=wrap(ix),right=wrap(ix+1),top=(size_t)wrap(iz)*terrain.size,
+                 bottom=(size_t)wrap(iz+1)*terrain.size;
+    return {top+left,top+right,bottom+left,bottom+right,gx-std::floor(gx),gz-std::floor(gz)};
 }
 
 uint64_t key(int x, int z) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(z); }
@@ -341,8 +485,15 @@ void Pass::draw(Renderer& renderer, TerrainBlock& terrain, Point3F camera,
         if (dx*dx+dz*dz>drawRadius*drawRadius) continue;
         auto [it, isNew] = state.tiles.try_emplace(key(tx,tz));
         auto& tile = it->second;
+        const bool nearBands=dx*dx+dz*dz<36.0f*36.0f;
+        if(!isNew && nearBands && !tile.nearBandsBuilt) {
+            tile.release();
+            tile=Tile{};
+            isNew=true;
+        }
         tile.frame = state.frame;
         if (isNew) {
+            tile.nearBandsBuilt=nearBands;
             uint32_t random = tileSeed(state.seed, tx, tz);
             std::vector<Instance> instances;
             std::map<uint32_t,std::vector<Instance>> barkInstances;
@@ -352,13 +503,10 @@ void Pass::draw(Renderer& renderer, TerrainBlock& terrain, Point3F camera,
                 // placements are independent of exclusions and render order.
                 const Patch seed = candidate(random,tx,tz,i,j);
                 if (!terrain.contains(seed.x,seed.z) || terrain.isEmptySquare(seed.x,seed.z)) continue;
-                const int ix=(int)std::floor((seed.x-terrain.worldOffset.x)/terrain.squareSize);
-                const int iz=(int)std::floor((terrain.worldOffset.z-seed.z)/terrain.squareSize);
-                const auto wrap=[&](int p){ return (p%terrain.size+terrain.size)%terrain.size; };
-                const size_t texel=(size_t)wrap(iz)*terrain.size+wrap(ix);
+                const auto splat=sampleSplat(terrain,seed.x,seed.z);
                 float grass=0.0f,rock=0.0f,plantHeight=0.0f;
                 for (size_t m=0;m<materials.size();++m) {
-                    const float weight=volumeWeight(terrain,texel,m);
+                    const float weight=splat.weight(terrain,m);
                     if (materials[m]==Material::Plant) {
                         const float height = m < terrain.detailGrassHeights.size() &&
                             terrain.detailGrassHeights[m] >= 0.0f ? terrain.detailGrassHeights[m] : 1.0f;
@@ -390,6 +538,186 @@ void Pass::draw(Renderer& renderer, TerrainBlock& terrain, Point3F camera,
                      stone?1.0f:0.0f,seed.color*6.2831853f},
                     {light(tint.x,hue.x,ambient.r,sunlight.r),light(tint.y,hue.y,ambient.g,sunlight.g),
                      light(tint.z,hue.z,ambient.b,sunlight.b)}, {0.0f,0.0f}});
+            }
+            // MapGenius uses a second, coarser grass band with a stable rank
+            // per clump. Its cutoff fades over five metres and reaches 88 m.
+            constexpr int coverGrid=13;
+            constexpr float coverCell=16.0f;
+            for(int cz=0;cz<2;++cz) for(int cx=0;cx<2;++cx) {
+                const int cellX=tx*2+cx, cellZ=tz*2+cz;
+                uint32_t coverRandom=tileSeed(state.seed ^ 0x43a6d219u,cellX,cellZ);
+                uint32_t rankRandom=tileSeed(state.seed ^ 0x9274f31bu,cellX,cellZ);
+                for(int j=0;j<coverGrid;++j) for(int i=0;i<coverGrid;++i) {
+                    const float x=(cellX+(i+random01(coverRandom))/coverGrid)*coverCell;
+                    const float z=(cellZ+(j+random01(coverRandom))/coverGrid)*coverCell;
+                    const float density=random01(coverRandom), jitter=random01(coverRandom);
+                    const float angle=random01(coverRandom)*6.2831853f, tint=random01(coverRandom);
+                    const float cutoff=coverCutoff(random01(rankRandom));
+                    if(!terrain.contains(x,z)||terrain.isEmptySquare(x,z))continue;
+                    const auto splat=sampleSplat(terrain,x,z);
+                    float grass=0.0f,grassHeight=0.0f;
+                    for(size_t m=0;m<materials.size();++m) if(materials[m]==Material::Plant) {
+                        const float weight=splat.weight(terrain,m);
+                        grass+=weight;
+                        grassHeight+=weight*(m<terrain.detailGrassHeights.size() &&
+                            terrain.detailGrassHeights[m]>=0.0f ? terrain.detailGrassHeights[m] : 1.0f);
+                    }
+                    const float patch=0.5f+0.25f*std::sin(x*0.39f+z*0.21f)+0.25f*std::sin(z*0.61f-x*0.13f);
+                    if(density>=grass*(0.68f+0.32f*patch))continue;
+                    const float h=terrain.sampleHeight(x,z);
+                    const float gx=(terrain.sampleHeight(x+0.8f,z)-terrain.sampleHeight(x-0.8f,z))/1.6f;
+                    const float gz=(terrain.sampleHeight(x,z+0.8f)-terrain.sampleHeight(x,z-0.8f))/1.6f;
+                    const float up=1.0f/std::sqrt(1.0f+gx*gx+gz*gz);
+                    if(density>std::max(0.0f,(up-0.47f)*3.6f)||excluded({x,h,z}))continue;
+                    const Point3F ground=terrain.sampleBounceTint(x,z);
+                    const float baked=terrain.sampleLightmapNdotL(x,z);
+                    const float sunAmount=baked>=0?baked:std::max(0.0f,sun.y);
+                    const float value=0.94f+0.36f*tint;
+                    auto light=[&](float g,float a,float s){return g*value*std::clamp(a+s*sunAmount,0.22f,1.0f);};
+                    const float scale=(0.71f+0.51f*jitter)*(0.82f+0.3f*patch);
+                    const float height=grass>0.0f?std::clamp(grassHeight/grass,0.0f,1.0f):1.0f;
+                    instances.push_back({{x,h-0.025f,z,angle},{0.48f*scale,0.40f*scale*height,8.0f,cutoff},
+                        {light(ground.x,ambient.r,sunlight.r),light(ground.y,ambient.g,sunlight.g),
+                         light(ground.z,ambient.b,sunlight.b)},{gx,gz}});
+                }
+            }
+            if(nearBands) {
+            // Broadleaf plants occupy the broken sward between meadow and
+            // mossy soil. Use the same patch and slope weighting as MapGenius.
+            constexpr int leafGrid=11;
+            constexpr float leafCell=8.0f;
+            for(int cz=0;cz<4;++cz) for(int cx=0;cx<4;++cx) {
+                const int cellX=tx*4+cx,cellZ=tz*4+cz;
+                uint32_t leafRandom=tileSeed(state.seed ^ 0x56b4e831u,cellX,cellZ);
+                for(int j=0;j<leafGrid;++j) for(int i=0;i<leafGrid;++i) {
+                    const float x=(cellX+(i+random01(leafRandom))/leafGrid)*leafCell;
+                    const float z=(cellZ+(j+random01(leafRandom))/leafGrid)*leafCell;
+                    const float density=random01(leafRandom),jitter=random01(leafRandom);
+                    const float angle=random01(leafRandom)*6.2831853f,tint=random01(leafRandom);
+                    if(!terrain.contains(x,z)||terrain.isEmptySquare(x,z))continue;
+                    const auto splat=sampleSplat(terrain,x,z);
+                    float meadow=0.0f,soil=0.0f,sand=0.0f;
+                    for(size_t m=0;m<terrain.textureNames.size() && m<6;++m) {
+                        const std::string_view paint=m<terrain.detailTerrainPaints.size()?terrain.detailTerrainPaints[m]:std::string_view{};
+                        const float w=splat.weight(terrain,m);
+                        if(paint=="darkGrass"||paint=="mixedGrass"||paint=="lightGrass"||paint=="dryGrass") meadow+=w;
+                        else if(paint=="mossyDirt") soil+=w;
+                        else if(paint=="burntSand") sand+=w;
+                        else if(paint.empty() && materials[m]==Material::Plant) meadow+=w;
+                    }
+                    if(meadow+soil<=0.0f)continue;
+                    const float h=terrain.sampleHeight(x,z);
+                    const float gx=(terrain.sampleHeight(x+0.8f,z)-terrain.sampleHeight(x-0.8f,z))/1.6f;
+                    const float gz=(terrain.sampleHeight(x,z+0.8f)-terrain.sampleHeight(x,z-0.8f))/1.6f;
+                    const float up=1.0f/std::sqrt(1.0f+gx*gx+gz*gz);
+                    const Point3F ground=terrain.sampleBounceTint(x,z);
+                    const float green=std::clamp(0.45f+(ground.y-ground.x)/
+                        (ground.x+ground.y+0.008f)*1.65f,0.0f,1.0f);
+                    const float edge=4.0f*soil*meadow;
+                    const float habitat=std::clamp(meadow*(0.08f+0.62f*green)*(1.0f-0.7f*sand)+
+                        soil*(0.025f+0.58f*green*green)+edge*0.54f,0.0f,1.0f)*
+                        (0.12f+0.88f*smoothRange(0.62f,0.92f,up));
+                    const float patch=0.5f+0.25f*std::sin(x*0.39f+z*0.21f)+
+                        0.25f*std::sin(z*0.61f-x*0.13f);
+                    const float cover=smoothRange(0.32f,0.78f,patch+0.13f*std::sin(x*1.12f-z*0.73f));
+                    if(density>=habitat*cover || density>std::max(0.0f,(up-0.47f)*3.6f) || excluded({x,h,z}))continue;
+                    const float baked=terrain.sampleLightmapNdotL(x,z);
+                    const float sunAmount=baked>=0?baked:std::max(0.0f,sun.y);
+                    const float scale=(0.53f+0.9f*jitter)*(0.82f+0.3f*patch);
+                    const float luma=0.2126f*ground.x+0.7152f*ground.y+0.0722f*ground.z;
+                    auto light=[&](float g,float pigment,float a,float s){
+                        return (0.24f*g+0.76f*luma*pigment)*(0.87f+0.44f*tint)*
+                            std::clamp(a+s*sunAmount,0.22f,1.0f);
+                    };
+                    instances.push_back({{x,h-0.025f,z,angle},{0.84f*scale,0.55f*scale,4.0f,0.0f},
+                        {light(ground.x,0.68f+0.27f*tint,ambient.r,sunlight.r),
+                         light(ground.y,2.08f,ambient.g,sunlight.g),
+                         light(ground.z,0.65f+0.29f*(1.0f-tint),ambient.b,sunlight.b)},{gx,gz}});
+                }
+            }
+            // Hillside sod and exposed soil follow the fall line. The same
+            // paint and slope weights control their density as in MapGenius.
+            constexpr int bankGrid=9;
+            constexpr float bankCell=8.0f;
+            for(int cz=0;cz<4;++cz) for(int cx=0;cx<4;++cx) {
+                const int cellX=tx*4+cx,cellZ=tz*4+cz;
+                uint32_t bankRandom=tileSeed(state.seed ^ 0x72d904abu,cellX,cellZ);
+                for(int j=0;j<bankGrid;++j) for(int i=0;i<bankGrid;++i) {
+                    const float x=(cellX+(i+random01(bankRandom))/bankGrid)*bankCell;
+                    const float z=(cellZ+(j+random01(bankRandom))/bankGrid)*bankCell;
+                    const float density=random01(bankRandom),jitter=random01(bankRandom);
+                    const float rotation=random01(bankRandom),tint=random01(bankRandom);
+                    if(!terrain.contains(x,z)||terrain.isEmptySquare(x,z))continue;
+                    const float h=terrain.sampleHeight(x,z);
+                    const float gx=(terrain.sampleHeight(x+0.8f,z)-terrain.sampleHeight(x-0.8f,z))/1.6f;
+                    const float gz=(terrain.sampleHeight(x,z+0.8f)-terrain.sampleHeight(x,z-0.8f))/1.6f;
+                    const float up=1.0f/std::sqrt(1.0f+gx*gx+gz*gz);
+                    const float slopeCover=smoothRange(0.134f,0.357f,1.0f-up)/std::max(up,0.36f);
+                    if(density>=slopeCover)continue;
+                    const auto splat=sampleSplat(terrain,x,z);
+                    float soil=0.0f,rock=0.0f;
+                    for(size_t m=0;m<terrain.textureNames.size() && m<6;++m) {
+                        const std::string_view paint=m<terrain.detailTerrainPaints.size()?terrain.detailTerrainPaints[m]:std::string_view{};
+                        const float w=splat.weight(terrain,m);
+                        if(profileMaterial(paint)==Material::Plant || (paint.empty() && materials[m]==Material::Plant))soil+=w;
+                        else if(!paint.empty() || materials[m]==Material::Stone)rock+=w;
+                    }
+                    const Point3F ground=terrain.sampleBounceTint(x,z);
+                    const float green=std::clamp(0.45f+(ground.y-ground.x)/
+                        (ground.x+ground.y+0.008f)*1.65f,0.0f,1.0f);
+                    const float bank=std::clamp(soil+0.38f*rock*smoothRange(0.48f,0.82f,green),0.0f,1.0f);
+                    const float patch=0.5f+0.25f*std::sin(x*0.39f+z*0.21f)+
+                        0.25f*std::sin(z*0.61f-x*0.13f);
+                    if(density>=bank*slopeCover*(0.22f+0.78f*smoothRange(0.22f,0.78f,patch))||excluded({x,h,z}))continue;
+                    const float baked=terrain.sampleLightmapNdotL(x,z);
+                    const float sunAmount=baked>=0?baked:std::max(0.0f,sun.y);
+                    const float scale=(0.53f+0.9f*jitter)*(0.82f+0.3f*patch);
+                    const float angle=std::atan2(-gz,-gx)+(rotation-0.5f)*0.92f;
+                    auto light=[&](float g,float a,float s){return g*(0.87f+0.44f*tint)*std::clamp(a+s*sunAmount,0.22f,1.0f);};
+                    instances.push_back({{x,h-0.025f,z,angle},{0.38f*scale,0.23f*scale,9.0f,rotation},
+                        {light(ground.x,ambient.r,sunlight.r),light(ground.y,ambient.g,sunlight.g),
+                         light(ground.z,ambient.b,sunlight.b)},{gx,gz},{green,0.0f}});
+                }
+            }
+            }
+            // A separate seed stream keeps litter independent of grass and
+            // tree placement as material profiles change.
+            uint32_t litterRandom=tileSeed(state.seed ^ 0xb5297a4du,tx,tz);
+            for(int j=0;j<samplesPerAxis;++j) for(int i=0;i<samplesPerAxis;++i) {
+                const Patch seed=candidate(litterRandom,tx,tz,i,j);
+                if(!terrain.contains(seed.x,seed.z)||terrain.isEmptySquare(seed.x,seed.z)) continue;
+                const auto splat=sampleSplat(terrain,seed.x,seed.z);
+                float green=0.0f, mineral=0.0f, soil=0.0f;
+                for(size_t m=0;m<materials.size() && m<terrain.textureNames.size();++m) {
+                    const float weight=splat.weight(terrain,m);
+                    if(materials[m]==Material::Plant) green+=weight;
+                    else if(materials[m]==Material::Stone) mineral+=weight;
+                    else if(m<terrain.detailTerrainPaints.size()) {
+                        const auto& paint=terrain.detailTerrainPaints[m];
+                        if(paint=="burntSand") soil+=weight;
+                    }
+                }
+                const float chance=std::clamp(0.32f*green+0.40f*mineral+0.26f*soil,0.0f,0.5f);
+                if(seed.pick>=chance) continue;
+                const float h=terrain.sampleHeight(seed.x,seed.z);
+                const float gx=(terrain.sampleHeight(seed.x+0.8f,seed.z)-terrain.sampleHeight(seed.x-0.8f,seed.z))/1.6f;
+                const float gz=(terrain.sampleHeight(seed.x,seed.z+0.8f)-terrain.sampleHeight(seed.x,seed.z-0.8f))/1.6f;
+                if(std::hypot(gx,gz)>0.55f || excluded({seed.x,h,seed.z})) continue;
+                const int kind=mineral+soil>green ? 7 : seed.color<0.47f ? 5 : 6;
+                const Point3F hue=kind==5 ? Point3F{0.25f,0.17f,0.085f} :
+                    kind==6 ? Point3F{0.32f,0.23f,0.10f} : Point3F{0.33f,0.31f,0.27f};
+                const Point3F tint=terrain.sampleBounceTint(seed.x,seed.z);
+                const float baked=terrain.sampleLightmapNdotL(seed.x,seed.z);
+                const float sunAmount=baked>=0 ? baked : std::max(0.0f,sun.y);
+                auto light=[&](float ground,float pigment,float a,float s) {
+                    return (0.35f*ground+0.65f*pigment)*std::clamp(a+s*sunAmount,0.22f,1.0f)*
+                           (0.80f+0.35f*seed.scale);
+                };
+                instances.push_back({{seed.x,h+0.008f,seed.z,seed.angle},
+                    {kind==5 ? 0.42f+0.42f*seed.scale : 0.24f+0.32f*seed.scale,
+                     kind==5 ? 0.018f : 0.06f+0.055f*seed.scale,(float)kind,0.0f},
+                    {light(tint.x,hue.x,ambient.r,sunlight.r),light(tint.y,hue.y,ambient.g,sunlight.g),
+                     light(tint.z,hue.z,ambient.b,sunlight.b)}, {gx,gz}});
             }
             for (const auto& root : treeRoots) {
                 const float radius = std::clamp(root.radius, 1.2f, 4.8f);
@@ -564,15 +892,17 @@ void Pass::draw(Renderer& renderer, TerrainBlock& terrain, Point3F camera,
                          shade(tint.z,hue.z,ambient.b,sunlight.b)}, {0.0f,0.0f}});
                 }
             }
-            auto uploadInstances=[&](const std::vector<Instance>& source,GLuint& vao,GLuint& buffer,GLsizei& count) {
+            auto uploadInstances=[&](const std::vector<Instance>& source,GLuint& vao,GLuint& buffer,GLsizei& count,
+                                     std::vector<Instance>& retained) {
                 if(source.empty())return;
+                retained=source;
                 glGenVertexArrays(1,&vao);glGenBuffers(1,&buffer);
                 glBindVertexArray(vao);
                 glBindBuffer(GL_ARRAY_BUFFER,state.partsBuffer);
                 glVertexAttribPointer(0,1,GL_FLOAT,GL_FALSE,sizeof(float),nullptr);
                 glEnableVertexAttribArray(0);
                 glBindBuffer(GL_ARRAY_BUFFER,buffer);
-                glBufferData(GL_ARRAY_BUFFER,source.size()*sizeof(Instance),source.data(),GL_STATIC_DRAW);
+                glBufferData(GL_ARRAY_BUFFER,source.size()*sizeof(Instance),source.data(),GL_DYNAMIC_DRAW);
                 glVertexAttribPointer(1,4,GL_FLOAT,GL_FALSE,sizeof(Instance),(void*)offsetof(Instance,center));
                 glVertexAttribPointer(2,4,GL_FLOAT,GL_FALSE,sizeof(Instance),(void*)offsetof(Instance,shape));
                 glVertexAttribPointer(3,3,GL_FLOAT,GL_FALSE,sizeof(Instance),(void*)offsetof(Instance,paint));
@@ -582,24 +912,45 @@ void Pass::draw(Renderer& renderer, TerrainBlock& terrain, Point3F camera,
                 for(GLuint a=1;a<=6;++a){glEnableVertexAttribArray(a);glVertexAttribDivisor(a,1);}
                 count=(GLsizei)source.size();
             };
-            uploadInstances(instances,tile.vao,tile.buffer,tile.count);
+            uploadInstances(instances,tile.vao,tile.buffer,tile.count,tile.instances);
             for(auto& [texture,source]:barkInstances) {
                 Tile::BarkBatch batch;batch.texture=texture;
-                uploadInstances(source,batch.vao,batch.buffer,batch.count);
+                uploadInstances(source,batch.vao,batch.buffer,batch.count,batch.instances);
                 tile.bark.push_back(batch);
             }
         }
+        auto compactVisible=[&](const std::vector<Instance>& source,std::vector<Instance>& visible,
+                                GLuint buffer,GLsizei& visibleCount) {
+            visible.clear();
+            for(const auto& instance:source) {
+                const int kind=(int)std::lround(instance.shape[2]);
+                const float dx=instance.center[0]-camera.x;
+                const float dy=instance.center[1]-camera.y;
+                const float dz=instance.center[2]-camera.z;
+                if(withinLodRange(kind,dx,dy,dz,instance.shape[3])) visible.push_back(instance);
+            }
+            visibleCount=(GLsizei)visible.size();
+            if(!visible.empty()) {
+                glBindBuffer(GL_ARRAY_BUFFER,buffer);
+                glBufferData(GL_ARRAY_BUFFER,visible.size()*sizeof(Instance),visible.data(),GL_STREAM_DRAW);
+            }
+        };
         shader.setUniform("uUseBarkTexture",(int32_t)0);
-        if (tile.count) {
+        GLsizei visibleCount=0;
+        compactVisible(tile.instances,tile.visible,tile.buffer,visibleCount);
+        if (visibleCount) {
             glBindVertexArray(tile.vao);
-            glDrawArraysInstanced(GL_TRIANGLES,0,parts,tile.count);
+            glDrawArraysInstanced(GL_TRIANGLES,0,parts,visibleCount);
         }
-        for(const auto& batch:tile.bark) {
+        for(auto& batch:tile.bark) {
+            GLsizei barkVisibleCount=0;
+            compactVisible(batch.instances,batch.visible,batch.buffer,barkVisibleCount);
+            if(!barkVisibleCount)continue;
             glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,batch.texture);
             shader.setUniform("uBarkTexture",(int32_t)0);
             shader.setUniform("uUseBarkTexture",(int32_t)1);
             glBindVertexArray(batch.vao);
-            glDrawArraysInstanced(GL_TRIANGLES,0,parts,batch.count);
+            glDrawArraysInstanced(GL_TRIANGLES,0,parts,barkVisibleCount);
         }
     }
     shader.setUniform("uUseBarkTexture",(int32_t)0);

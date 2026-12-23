@@ -985,16 +985,9 @@ void DevPanel::drawSettingsTab(const Rect& area) {
         return result;
     }();
     const auto sectionAdvance = [this](size_t rows) { return pad * 4 + rowH * (float)rows; };
-    constexpr size_t modernAssetRows =
-#ifdef TORCH_HAVE_KTX2
-        36;
-#else
-        35;
-#endif
     float total = pad * 3 + sectionAdvance(3) * 2 + sectionAdvance(5);
     for (const auto& [groupName, rows] : groups)
-        total += sectionAdvance(rows.size() +
-            (groupName == "Render modifiers" ? modernAssetRows : 0));
+        total += sectionAdvance(rows.size());
     if (in.wheel && pointerIn(area)) settingsScroll -= in.wheel * rowH * 3;
     // Resolve the wheel and thumb position before drawing or hit-testing rows.
     scrollBar(area, total, area.h, settingsScroll, "settings-scroll");
@@ -1050,8 +1043,7 @@ void DevPanel::drawSettingsTab(const Rect& area) {
     {
         auto& options = HookOptions::instance();
         for (const auto& [groupName, rows] : groups) {
-            const bool hasSky = groupName == "Render modifiers";
-            const size_t rowCount = rows.size() + (hasSky ? modernAssetRows : 0);
+            const size_t rowCount = rows.size();
             const float h = pad * 2 + rowH * (float)rowCount;
             group({area.x + pad, y, groupW, h}, groupName.data());
             float oy = y + pad;
@@ -1071,7 +1063,60 @@ void DevPanel::drawSettingsTab(const Rect& area) {
                 }
                 oy += rowH;
             }
-            if (hasSky) {
+            y += sectionAdvance(rowCount);
+        }
+    }
+    // Panel text size
+    group({area.x + pad, y, groupW, pad * 2 + rowH * 3}, "Panel text size");
+    ry = y + pad;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Automatic", uiSizeMode, 0);
+    ry += rowH;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Small", uiSizeMode, 1);
+    ry += rowH;
+    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Large", uiSizeMode, 2);
+}
+
+void DevPanel::drawMapGeniusTab(const Rect& area) {
+    static float scroll = 0.0f;
+    constexpr const char* revision = "5078235411d1e85b015407b9ac4ae8027e629e36";
+    constexpr const char* repository = "https://github.com/exogen/t2-mapper";
+    constexpr const char* commit = "https://github.com/exogen/t2-mapper/commit/5078235411d1e85b015407b9ac4ae8027e629e36";
+    constexpr size_t rows =
+#ifdef TORCH_HAVE_KTX2
+        44;
+#else
+        43;
+#endif
+    const float headerH = pad * 2 + rowH * 3;
+    const float contentH = pad * 4 + rowH * (float)rows + headerH + pad;
+    if (in.wheel && pointerIn(area)) scroll -= in.wheel * rowH * 3;
+    scrollBar(area, contentH, area.h, scroll, "mapgenius-scroll");
+    const float groupW = area.w - pad * 2 - (contentH > area.h ? 12 : 0);
+    float y = area.y + pad - scroll;
+    group({area.x + pad, y, groupW, headerH}, "Source");
+    const float x = area.x + pad * 2, w = groupW - pad * 2;
+    const Rect repositoryLink{x, y + pad, std::min(w, textWidth(ui, "MapGenius")), rowH};
+    const uint32_t linkId = idOf("mapgenius-repository-link");
+    const bool linkHovered = pointerIn(repositoryLink);
+    if (linkHovered && in.pressed) activeId = linkId;
+    if (activeId == linkId && in.released) {
+        if (linkHovered) SDL_OpenURL(repository);
+        activeId = 0;
+    }
+    text(ui, "MapGenius", x, y + pad + (rowH - ui->charHeight) * 0.5f,
+         linkHovered ? kText.r : kAccent.r, linkHovered ? kText.g : kAccent.g,
+         linkHovered ? kText.b : kAccent.b);
+    fill({x, y + pad + rowH - 2, repositoryLink.w, 1}, kAccent.r, kAccent.g, kAccent.b);
+    help(repositoryLink, "Open the MapGenius repository.");
+    const std::string shortRevision = std::string("Commit ") + std::string(revision, 12);
+    if (button({x, y + pad + rowH, std::min(w, 170.0f), rowH}, shortRevision.c_str())) SDL_OpenURL(commit);
+    help({x, y + pad + rowH, std::min(w, 170.0f), rowH}, revision);
+    if (button({x, y + pad + 2 * rowH, std::min(w, 112.0f), rowH}, "Copy commit") && hooks.copyText)
+        hooks.copyText(revision);
+    y += headerH + pad;
+    group({area.x + pad, y, groupW, pad * 2 + rowH * (float)rows}, "MapGenius rendering");
+    const float oy = y + pad;
+    auto& renderer = Engine::instance().renderer();
                 constexpr const char* pref = "$pref::skyRotationSpeed";
                 constexpr const char* editId = "sky-rotation-speed";
                 const Rect row{area.x + pad * 2, oy, groupW - pad * 2, rowH};
@@ -1291,19 +1336,60 @@ void DevPanel::drawSettingsTab(const Rect& area) {
                          kDim.r, kDim.g, kDim.b);
                     help(sliderRow, "MapGenius rock edge control. Defaults and ranges match its Graphics settings; reload the map to apply.");
                 }
-
-            }
-            y += sectionAdvance(rowCount);
-        }
-    }
-    // Panel text size
-    group({area.x + pad, y, groupW, pad * 2 + rowH * 3}, "Panel text size");
-    ry = y + pad;
-    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Automatic", uiSizeMode, 0);
-    ry += rowH;
-    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Small", uiSizeMode, 1);
-    ry += rowH;
-    radio({area.x + pad * 2, ry, groupW - pad * 2, rowH}, "Large", uiSizeMode, 2);
+                struct ExposureSlider { const char* label; const char* key; float initial, lo, hi, step; bool ev; };
+                static constexpr ExposureSlider exposureSliders[] = {
+                    {"DIF lightmap exposure", "$pref::Torch::DIFLightmapExposure", 0, -2, 2, 0.1f, true},
+                    {"DIF sun exposure", "$pref::Torch::DIFSunExposure", 0, -2, 2, 0.1f, true},
+                    {"DIF sky exposure", "$pref::Torch::DIFSkyExposure", 0, -2, 2, 0.1f, true},
+                    {"Sky gain", "$pref::Torch::SkyGain", 1, 0, 1, 0.05f, false},
+                };
+                for (size_t i = 0; i < std::size(exposureSliders); ++i) {
+                    const auto& setting = exposureSliders[i];
+                    const Rect bounds{row.x, row.y + rowH * (float)(rockRowIndex + 3 + i), row.w, rowH};
+                    const auto stored = ts ? ts->getGlobal(setting.key) : VMValue();
+                    float value = stored.toString().empty() ? setting.initial : stored.toFloat();
+                    value = std::clamp(value, setting.lo, setting.hi);
+                    const float labelW = bounds.w * 0.46f, valueW = 45.0f;
+                    text(ui, fit(ui, setting.label, labelW - 7), bounds.x, bounds.y + 4,
+                         kText.r, kText.g, kText.b);
+                    if (slider({bounds.x + labelW, bounds.y, bounds.w - labelW - valueW, rowH},
+                               setting.key, value, setting.lo, setting.hi, setting.step) && ts)
+                        ts->setGlobal(setting.key, VMValue(value));
+                    char valueText[24];
+                    if (setting.ev) snprintf(valueText, sizeof(valueText), "%+.1f EV", value);
+                    else snprintf(valueText, sizeof(valueText), "%.0f%%", value * 100.0f);
+                    text(ui, valueText, bounds.right() - valueW + 4, bounds.y + 4,
+                         kDim.r, kDim.g, kDim.b);
+                    help(bounds, "MapGenius lighting control. Changes apply with Modern lighting.");
+                }
+                modifierOption((float)(rockRowIndex + 7), "Modern snow", "$pref::Torch::ModernSnow",
+                    "Accumulate and melt snow on exposed surfaces during snowfall. Requires Weather surfaces.", true);
+                modifierOption((float)(rockRowIndex + 8), "Emissive texture list", "$pref::Torch::UseEmissiveTextureList",
+                    "Use the MapGenius emissive material list for interior probe lighting. Turn off to use the neutral probe data when available.", true);
+                auto mapViewOption = [&](float dy, const char* key, const char* title,
+                                         const int* values, const char* const* labels, size_t count) {
+                    const Rect bounds{row.x, row.y + rowH * dy, row.w, rowH};
+                    const int value = ts ? (int)ts->getGlobal(key).toFloat() : 0;
+                    size_t index = 0;
+                    while (index + 1 < count && values[index] != value) ++index;
+                    if (values[index] != value) index = 0;
+                    const std::string label = std::string(title) + ": " + labels[index];
+                    if (button(bounds, label.c_str()) && ts)
+                        ts->setGlobal(key, VMValue((int32_t)values[(index + 1) % count]));
+                    help(bounds, "Cycle the MapGenius inspection views.");
+                };
+                static constexpr int terrainViews[] = {0, 1, 2, 3, 8, 4, 5, 6, 7};
+                static constexpr const char* terrainLabels[] = {
+                    "Shaded", "Albedo", "Detail", "Normals", "Macro normals",
+                    "Height", "Roughness", "Occlusion", "Crack depth"};
+                static constexpr int difViews[] = {0, 1, 2, 3, 4, 5};
+                static constexpr const char* difLabels[] = {
+                    "Shaded", "Original lightmap", "Final lightmap", "Ambient sky",
+                    "Overhead sky", "Sky comparison"};
+                mapViewOption((float)(rockRowIndex + 9), "$pref::Torch::TerrainMapView", "Terrain view",
+                              terrainViews, terrainLabels, modern ? 9 : 3);
+                mapViewOption((float)(rockRowIndex + 10), "$pref::Torch::DIFMapView", "DIF view",
+                              difViews, difLabels, modern ? 6 : 2);
 }
 
 void DevPanel::drawConsoleTab(const Rect& area) {
@@ -1619,8 +1705,8 @@ void DevPanel::drawRight(const Rect& area) {
     const Rect tabArea{area.x, area.y, area.w, barH};
     switch (bottomTab) {
         case 0:
-            rightTab = std::clamp(rightTab, 0, 4);
-            rightTab = tabBar(tabArea, {"Session", "Settings", "Effects", "WON", "Vision"}, rightTab);
+            rightTab = std::clamp(rightTab, 0, 5);
+            rightTab = tabBar(tabArea, {"Session", "Settings", "Effects", "WON", "Vision", "MapGenius"}, rightTab);
             break;
         case 1: tabBar(tabArea, {"Objects"}, 0); break;
         case 2: tabBar(tabArea, {"Telnet"}, 0); break;
@@ -1634,7 +1720,8 @@ void DevPanel::drawRight(const Rect& area) {
             else if (rightTab == 1) drawSettingsTab(body);
             else if (rightTab == 2) drawEffectsTab(body);
             else if (rightTab == 3) drawWonTab(body);
-            else drawVisionTab(body);
+            else if (rightTab == 4) drawVisionTab(body);
+            else drawMapGeniusTab(body);
             break;
         case 1: drawObjectsTab(body); break;
         case 2: drawLinkOptions(body, 0); break;
@@ -1647,7 +1734,7 @@ void DevPanel::drawRight(const Rect& area) {
     const bool pressed = in.pressed;
     in.pressed = false;
     switch (bottomTab) {
-        case 0: tabBar(tabArea, {"Session", "Settings", "Effects", "WON", "Vision"}, rightTab); break;
+        case 0: tabBar(tabArea, {"Session", "Settings", "Effects", "WON", "Vision", "MapGenius"}, rightTab); break;
         case 1: tabBar(tabArea, {"Objects"}, 0); break;
         case 2: tabBar(tabArea, {"Telnet"}, 0); break;
         default: tabBar(tabArea, {"Debugger"}, 0); break;

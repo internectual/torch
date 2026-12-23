@@ -2,6 +2,7 @@
 #include <GL/glew.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <strings.h>
 
 DIFLightingInstance::DIFLightingInstance(double startSec) {
@@ -113,6 +114,49 @@ void DIFLightingInstance::prepare(const DTSShape& shape, double nowSec) {
         glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glGenerateMipmap(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    // Mirror the relit native texels, including padding borrowed from adjacent
+    // charts, into the stitched atlas used by this instance.
+    for (const auto& stitched : data.stitched) {
+        if (stitched.alarm != clock.alarm) continue;
+        Atlas& target = atlases[difLightingPlanKey(stitched.index, clock.alarm)];
+        if (target.bucket == bucket) continue;
+        target.bucket = bucket;
+        std::vector<uint32_t> versions;
+        for (const auto& [index, pairs] : stitched.donors) {
+            auto source = atlases.find(difLightingPlanKey(index, clock.alarm));
+            if (source == atlases.end() || !source->second.texture.loaded) continue;
+            versions.push_back((uint32_t)index);
+            versions.insert(versions.end(), source->second.versions.begin(), source->second.versions.end());
+        }
+        if (versions.empty() || versions == target.versions) continue;
+        target.versions = std::move(versions);
+        bool hasDonor = false;
+        for (const auto& [index, pairs] : stitched.donors) {
+            auto source = atlases.find(difLightingPlanKey(index, clock.alarm));
+            if (source == atlases.end() || !source->second.texture.loaded) continue;
+            if (!hasDonor) {
+                if (target.rgba.empty()) target.rgba = stitched.rgba;
+                hasDonor = true;
+            }
+            const auto& pixels = source->second.rgba;
+            for (size_t p = 0; p + 1 < pairs.size(); p += 2) {
+                const size_t src = size_t(pairs[p]) * 4, dst = size_t(pairs[p + 1]) * 4;
+                if (src + 4 <= pixels.size() && dst + 4 <= target.rgba.size())
+                    std::memcpy(target.rgba.data() + dst, pixels.data() + src, 4);
+            }
+        }
+        if (!hasDonor) continue;
+        if (!target.texture.loaded) {
+            target.texture.clampToEdge = true;
+            target.texture.loadRaw(target.rgba.data(), stitched.width, stitched.height, 4);
+            if (target.texture.loaded) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        } else {
+            glBindTexture(GL_TEXTURE_2D, target.texture.id);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, stitched.width, stitched.height,
+                            GL_RGBA, GL_UNSIGNED_BYTE, target.rgba.data());
+        }
         glBindTexture(GL_TEXTURE_2D, 0);
     }
 }

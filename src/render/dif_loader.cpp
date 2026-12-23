@@ -11,6 +11,9 @@
 #include <map>
 #include <tuple>
 #include <unordered_map>
+#include <zlib.h>
+#include <GL/glew.h>
+#include <climits>
 
 // ─── Read Helpers ────────────────────────────────────────────────
 
@@ -625,6 +628,203 @@ static bool readInterior(const uint8_t*& ptr, size_t& rem, DIFInterior& out) {
 
 // ─── Convert Interior to meshes ──────────────────────────────────
 
+// MapGenius DLB1 bundles contain independently compressed sections. The
+// highest-detail stitched lightmap (section 3) supplies padded face charts.
+// Animated donor texels are mirrored from the native lightmaps per instance.
+struct StitchedDIFLighting {
+    uint32_t width = 0, height = 0;
+    struct Origin { int x = -1, y = -1; };
+    std::vector<Origin> origins;
+    std::vector<std::vector<uint8_t>> pixels;
+    std::vector<std::map<int, std::vector<uint32_t>>> donors;
+    int firstIndex = -1;
+};
+
+static uint32_t lightingWord(const uint8_t* p) {
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+
+static bool readDIFLightingSection(const uint8_t* source, size_t size, const char* name,
+                                   uint32_t wanted, std::vector<uint8_t>& decoded, uint32_t& hash) {
+    if (!name || size > UINT32_MAX) return false;
+    const std::string path(name);
+    const size_t slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? "" : path.substr(0, slash + 1);
+    const std::string leaf = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (leaf.size() <= 4 || leaf.substr(leaf.size() - 4) != ".dif") return false;
+    std::vector<uint8_t> bundle;
+    if (!Engine::instance().fs().readFile(
+            (dir + "@" + leaf + "/" + leaf.substr(0, leaf.size() - 4) + ".lighting.bin").c_str(), bundle))
+        return false;
+    auto word = lightingWord;
+    if (bundle.size() < 16 || std::memcmp(bundle.data(), "DLB1", 4) || word(bundle.data() + 4) != size)
+        return false;
+    hash = 2166136261u;
+    for (size_t i = 0; i < size; ++i) hash = (hash ^ source[i]) * 16777619u;
+    if (word(bundle.data() + 8) != hash) return false;
+    const uint32_t count = word(bundle.data() + 12);
+    if (!count || count > 128 || 16u + size_t(count) * 8 > bundle.size()) return false;
+    size_t offset = 16 + size_t(count) * 8, compressed = 0;
+    const uint8_t* section = nullptr;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t id = word(bundle.data() + 16 + i * 8);
+        const uint32_t len = word(bundle.data() + 20 + i * 8);
+        if (!len || len > bundle.size() - offset) return false;
+        if (id == wanted) { section = bundle.data() + offset; compressed = len; }
+        offset += len;
+    }
+    if (!section || offset != bundle.size() || compressed > UINT_MAX) return false;
+    z_stream stream{};
+    stream.next_in = const_cast<Bytef*>(section);
+    stream.avail_in = (uInt)compressed;
+    if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) return false;
+    uint8_t chunk[65536];
+    int status;
+    do {
+        stream.next_out = chunk;
+        stream.avail_out = sizeof(chunk);
+        status = inflate(&stream, Z_NO_FLUSH);
+        const size_t produced = sizeof(chunk) - stream.avail_out;
+        if (decoded.size() + produced > 64u * 1024u * 1024u) { inflateEnd(&stream); return false; }
+        decoded.insert(decoded.end(), chunk, chunk + produced);
+    } while (status == Z_OK);
+    inflateEnd(&stream);
+    if (status != Z_STREAM_END || stream.avail_in != 0) return false;
+    // The irradiance and optional delta sections are raw byte planes.
+    if (wanted == 1 || wanted == 2) return !decoded.empty();
+    return decoded.size() >= 12 && lightingWord(decoded.data() + 4) == size &&
+           lightingWord(decoded.data() + 8) == hash;
+}
+
+static void loadDIFProbeTextures(const uint8_t* source, size_t size, const char* name,
+                                 const DIFInterior& interior, DIFLightingData::ProbeTextures& out) {
+    std::vector<uint8_t> grid, packed, delta;
+    uint32_t hash = 0;
+    if (!readDIFLightingSection(source, size, name, 0, grid, hash) ||
+        !readDIFLightingSection(source, size, name, 1, packed, hash) ||
+        grid.size() < 44 || std::memcmp(grid.data(), "DPG1", 4)) return;
+    const auto word = lightingWord;
+    const uint32_t x = word(grid.data()+12), y = word(grid.data()+16), z = word(grid.data()+20);
+    const uint32_t states = word(grid.data()+24), width = word(grid.data()+32), height = word(grid.data()+36);
+    float step;
+    std::memcpy(&step, grid.data()+40, 4);
+    GLint maxSize = 0, maxLayers = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
+    glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &maxLayers);
+    if (!x || !y || !z || x > 128 || y > 128 || z > 128 || (states != 1 && states != 2) ||
+        !(step > 0) || !std::isfinite(step) || !width || !height ||
+        width > (uint32_t)maxSize || height > (uint32_t)maxSize || x > (uint32_t)maxSize ||
+        7*y > (uint32_t)maxSize || z > (uint32_t)maxLayers ||
+        uint64_t(width)*height*16 != grid.size()-44) return;
+    const size_t cells = size_t(x)*y*z, stateBytes = cells*29;
+    if (packed.size() != stateBytes*states) return;
+    // Section 2 is an optional correction for the alternate emissive treatment.
+    readDIFLightingSection(source, size, name, 2, delta, hash);
+    if (delta.size() != packed.size()) delta.clear();
+    glGenTextures(1, &out.visibility);
+    glBindTexture(GL_TEXTURE_2D, out.visibility);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, width, height, 0, GL_RGBA, GL_FLOAT, grid.data()+44);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    out.step = step;
+    out.origin[0] = interior.bbox[1] + step*0.5f;
+    out.origin[1] = interior.bbox[2] + step*0.5f;
+    out.origin[2] = interior.bbox[0] + step*0.5f;
+    for (int mode = 0; mode < 2; ++mode) {
+        if (mode && delta.empty()) {
+            // Use the same textures when the bundle has no alternate correction.
+            continue;
+        }
+        auto bytes = packed;
+        if (mode) for (size_t i=0; i<bytes.size(); ++i) bytes[i] += delta[i];
+        if (states == 2) for (size_t i=0; i<stateBytes; ++i) bytes[stateBytes+i] += bytes[i];
+        for (uint32_t state=0; state<states; ++state) {
+            std::vector<uint8_t> rgba(cells*28);
+            const size_t start = state*stateBytes, plane = size_t(x)*y;
+            for (size_t cell=0; cell<cells; ++cell) {
+                const size_t dest = 4*(cell + 6*plane*(cell/plane));
+                for (size_t band=0; band<7; ++band) {
+                    const size_t d = dest + band*plane*4;
+                    for (size_t channel=0; channel<3; ++channel)
+                        rgba[d+channel] = bytes[start + (7+3*band+channel)*cells + cell];
+                    rgba[d+3] = bytes[start + (band ? 28 : 6)*cells + cell];
+                }
+            }
+            auto& texture = out.directions[mode][state];
+            glGenTextures(1, &texture);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+            glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, x, 7*y, z, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    Console::instance().printf(LogLevel::Info, "DIF: loaded MapGenius probe volume %u x %u x %u", x, y, z);
+}
+
+static bool loadStitchedDIFLighting(const uint8_t* source, size_t size, const char* name,
+                                    const DIFInterior& interior, StitchedDIFLighting& out) {
+    std::vector<uint8_t> decoded;
+    uint32_t hash = 0;
+    if (!readDIFLightingSection(source, size, name, 3, decoded, hash)) return false;
+    auto word = lightingWord;
+    if (decoded.size() < 28 || std::memcmp(decoded.data(), "DLM1", 4) ||
+        word(decoded.data() + 4) != size || word(decoded.data() + 8) != hash) return false;
+    const uint32_t width = word(decoded.data() + 12), height = word(decoded.data() + 16);
+    const uint32_t states = word(decoded.data() + 20), charts = word(decoded.data() + 24);
+    if (!width || !height || width > 4096 || height > 4096 ||
+        states != (interior.hasAlarmState ? 2u : 1u) || charts > interior.surfaces.size()) return false;
+    size_t cursor = 28;
+    StitchedDIFLighting result;
+    result.width = width; result.height = height;
+    result.origins.resize(interior.surfaces.size());
+    for (uint32_t i = 0; i < charts; ++i) {
+        if (decoded.size() - cursor < 12) return false;
+        const uint32_t face = word(decoded.data() + cursor);
+        const uint32_t x = word(decoded.data() + cursor + 4), y = word(decoded.data() + cursor + 8);
+        cursor += 12;
+        if (face >= result.origins.size() || x < 2 || y < 2 || x >= width || y >= height ||
+            result.origins[face].x >= 0) return false;
+        const auto& surface = interior.surfaces[face];
+        if (surface.mapSizeX > width - x || surface.mapSizeY > height - y) return false;
+        result.origins[face] = {(int)x, (int)y};
+    }
+    const size_t bytes = size_t(width) * height * 4;
+    for (uint32_t i = 0; i < states; ++i) {
+        if (bytes > decoded.size() - cursor) return false;
+        result.pixels.emplace_back(decoded.begin() + cursor, decoded.begin() + cursor + bytes);
+        cursor += bytes;
+        if (decoded.size() - cursor < 4) return false;
+        const uint32_t groups = word(decoded.data() + cursor);
+        cursor += 4;
+        if (groups > interior.lightmapEntries.size()) return false;
+        auto& donors = result.donors.emplace_back();
+        for (uint32_t g = 0; g < groups; ++g) {
+            if (decoded.size() - cursor < 8) return false;
+            const uint32_t atlas = word(decoded.data() + cursor), length = word(decoded.data() + cursor + 4);
+            cursor += 8;
+            if (atlas >= interior.lightmapEntries.size() || length % 2 ||
+                length > (decoded.size() - cursor) / 4 || donors.count((int)atlas)) return false;
+            auto& pairs = donors[(int)atlas];
+            pairs.reserve(length);
+            for (uint32_t p = 0; p < length; p += 2) {
+                const uint32_t src = word(decoded.data() + cursor), dst = word(decoded.data() + cursor + 4);
+                if (dst >= size_t(width) * height) return false;
+                pairs.push_back(src); pairs.push_back(dst);
+                cursor += 8;
+            }
+        }
+    }
+    if (cursor != decoded.size()) return false;
+    out = std::move(result);
+    return true;
+}
+
 static bool interiorToMeshes(DIFInterior& interior,
                               std::vector<MeshData>& outMeshes,
                               std::vector<Texture>& outTextures,
@@ -635,6 +835,7 @@ static bool interiorToMeshes(DIFInterior& interior,
                               std::vector<std::string>& outMatNames,
                               bool skipGpu = false,
                               bool enableRockSeams = false,
+                              StitchedDIFLighting* stitched = nullptr,
                               std::vector<float>* outCollVerts = nullptr,
                               std::vector<uint32_t>* outCollIndices = nullptr)
 {
@@ -683,6 +884,51 @@ static bool interiorToMeshes(DIFInterior& interior,
             outLightmaps.push_back(std::move(lmap));
         }
     }
+    int stitchedNormal = -1, stitchedAlarm = -1;
+    if (!skipGpu && stitched && !stitched->pixels.empty() &&
+        outLightmaps.size() + stitched->pixels.size() <= INT16_MAX) {
+        GLint maxTextureSize = 0;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+        if (stitched->width <= (uint32_t)maxTextureSize && stitched->height <= (uint32_t)maxTextureSize) {
+            const size_t first = outLightmaps.size();
+            for (const auto& pixels : stitched->pixels) {
+                Texture tex;
+                tex.clampToEdge = true;
+                tex.loadRaw(pixels.data(), stitched->width, stitched->height, 4);
+                if (tex.loaded) {
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    outLightmaps.push_back(std::move(tex));
+                } else {
+                    for (size_t i = first; i < outLightmaps.size(); ++i) outLightmaps[i].destroy();
+                    outLightmaps.resize(first);
+                    break;
+                }
+            }
+            if (outLightmaps.size() == first + stitched->pixels.size()) {
+                stitchedNormal = (int)first;
+                stitched->firstIndex = stitchedNormal;
+                stitchedAlarm = stitched->pixels.size() > 1 ? (int)first + 1 : stitchedNormal;
+                Console::instance().printf(LogLevel::Info, "DIF: loaded MapGenius stitched lightmaps (%u x %u)",
+                                           stitched->width, stitched->height);
+            }
+        }
+    }
+    auto canStitch = [&](size_t si) {
+        if (stitchedNormal < 0 || si >= stitched->origins.size() || stitched->origins[si].x < 0 ||
+            si >= interior.normalLMapIndices.size()) return false;
+        const int normal = interior.normalLMapIndices[si];
+        if (normal == 0xff || normal >= stitchedNormal || !outLightmaps[normal].loaded) return false;
+        if (interior.hasAlarmState) {
+            if (si >= interior.alarmLMapIndices.size()) return false;
+            const int alarm = interior.alarmLMapIndices[si];
+            if (alarm == 0xff || alarm >= stitchedNormal || !outLightmaps[alarm].loaded ||
+                outLightmaps[alarm].width != outLightmaps[normal].width ||
+                outLightmaps[alarm].height != outLightmaps[normal].height) return false;
+        }
+        const auto& surface = interior.surfaces[si];
+        return surface.mapOffsetX + surface.mapSizeX <= outLightmaps[normal].width &&
+               surface.mapOffsetY + surface.mapSizeY <= outLightmaps[normal].height;
+    };
 
     // Group surfaces by texture slot, normal and alarm lightmaps, zone and
     // outside visibility.
@@ -699,11 +945,12 @@ static bool interiorToMeshes(DIFInterior& interior,
         int texIdx;   // texture slot -> materialIndex (texture binding)
         int lmIdx;    // lightmap index -> lightmap binding
         int alarmLmIdx; // alarm lightmap index -> lightmap binding in alarm mode
+        int originalLmIdx, originalAlarmLmIdx;
         int zone;
         bool outsideVisible;
         bool operator<(const GroupKey& o) const {
-            return std::tie(texIdx, lmIdx, alarmLmIdx, zone, outsideVisible) <
-                   std::tie(o.texIdx, o.lmIdx, o.alarmLmIdx, o.zone, o.outsideVisible);
+            return std::tie(texIdx, lmIdx, alarmLmIdx, originalLmIdx, originalAlarmLmIdx, zone, outsideVisible) <
+                   std::tie(o.texIdx, o.lmIdx, o.alarmLmIdx, o.originalLmIdx, o.originalAlarmLmIdx, o.zone, o.outsideVisible);
         }
     };
     auto lightmapAt = [&](const std::vector<uint8_t>& indices, size_t si) {
@@ -725,9 +972,13 @@ static bool interiorToMeshes(DIFInterior& interior,
             dbgSurfNoTex++;
             continue;
         }
-        const int lmIdx = lightmapAt(interior.normalLMapIndices, si);
-        const int alarmLmIdx = interior.hasAlarmState ? lightmapAt(interior.alarmLMapIndices, si) : lmIdx;
-        const GroupKey key{texIdx, lmIdx, alarmLmIdx, surfaceZones[si], (surf.surfaceFlags & (1u << 4)) != 0};
+        const bool useStitch = canStitch(si);
+        const int lmIdx = useStitch ? stitchedNormal : lightmapAt(interior.normalLMapIndices, si);
+        const int alarmLmIdx = useStitch ? stitchedAlarm :
+            (interior.hasAlarmState ? lightmapAt(interior.alarmLMapIndices, si) : lmIdx);
+        const int original = lightmapAt(interior.normalLMapIndices, si);
+        const int originalAlarm = interior.hasAlarmState ? lightmapAt(interior.alarmLMapIndices, si) : original;
+        const GroupKey key{texIdx, lmIdx, alarmLmIdx, original, originalAlarm, surfaceZones[si], (surf.surfaceFlags & (1u << 4)) != 0};
         auto it = keyToGroup.find(key);
         if (it == keyToGroup.end()) {
             it = keyToGroup.emplace(key, (int)groupKeys.size()).first;
@@ -928,6 +1179,8 @@ static bool interiorToMeshes(DIFInterior& interior,
         mesh.materialIndex = texIdx;   // texture binding
         mesh.materialIdx = (int32_t)group; // lightmap binding (looks up materialLightmapIndex)
         mesh.interiorZone = zone;
+        mesh.originalDIFLightmap = groupKeys[group].originalLmIdx;
+        mesh.originalDIFAlarmLightmap = groupKeys[group].originalAlarmLmIdx;
         mesh.interiorOutsideVisible = outsideVisible;
         const size_t material = interior.surfaces[surfIdxs.front()].textureIndex;
         if (material < interior.matNames.size()) {
@@ -973,6 +1226,7 @@ static bool interiorToMeshes(DIFInterior& interior,
 
         for (int si : surfIdxs) {
             auto& surf = interior.surfaces[si];
+            const bool useStitch = canStitch((size_t)si);
             Point3F normal = getPlaneNormal(surf.planeIndex);
 
             // Decode lightmap texgen for this surface
@@ -995,6 +1249,13 @@ static bool interiorToMeshes(DIFInterior& interior,
                         pos.x * lmGX[0] + pos.y * lmGX[1] + pos.z * lmGX[2] + lmGX[3],
                         pos.x * lmGY[0] + pos.y * lmGY[1] + pos.z * lmGY[2] + lmGY[3]
                     };
+                    const Point2F originalUV = uv2;
+                    if (useStitch) {
+                        const auto& native = outLightmaps[interior.normalLMapIndices[si]];
+                        const auto& origin = stitched->origins[si];
+                        uv2.x = (uv2.x * native.width - surf.mapOffsetX + origin.x) / stitched->width;
+                        uv2.y = (uv2.y * native.height - surf.mapOffsetY + origin.y) / stitched->height;
+                    }
 
                     VertKey vk = {pos.x, pos.y, pos.z, normal.x, normal.y, normal.z, uv.x, uv.y, uv2.x, uv2.y,
                                   enableRockSeams ? si : -1};
@@ -1010,6 +1271,9 @@ static bool interiorToMeshes(DIFInterior& interior,
                         vert.normal = normal;
                         vert.uv = uv;
                         vert.uv2 = uv2;
+                        // DIFs do not use the tree leaf attribute. Retain the
+                        // embedded atlas coordinates alongside stitched UVs.
+                        vert.leafDetail = {originalUV.x, originalUV.y, 0, -1};
                         vert.color = {1, 1, 1, 1};
                         if (enableRockSeams) {
                             const size_t corner=(size_t)j;
@@ -1321,6 +1585,9 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
     }
 
 
+    StitchedDIFLighting stitched;
+    const bool useStitched = !skipGpu && Renderer::useModernMaterialMaps() &&
+        loadStitchedDIFLighting(data, size, name, interiors[0], stitched);
     if (!interiorToMeshes(interiors[0],
                           result.meshes,
                           result.textures,
@@ -1331,6 +1598,7 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
                           result.materialNames,
                           skipGpu,
                           enableRockSeams,
+                          useStitched ? &stitched : nullptr,
                           &result.hullCollisionVerts,
                           &result.hullCollisionIndices))
     {
@@ -1446,6 +1714,28 @@ DIFLoadResult loadDIF(const uint8_t* data, size_t size, const char* name, bool s
     }
 
     buildInteriorLighting(interiors[0], result, name, skipGpu);
+    if (!skipGpu && Renderer::useModernMaterialMaps())
+        loadDIFProbeTextures(data, size, name, interiors[0], result.lighting.probes);
+    if (useStitched && stitched.firstIndex >= 0) {
+        for (size_t state = 0; state < stitched.donors.size(); ++state) {
+            if (stitched.donors[state].empty()) continue;
+            auto& donors = stitched.donors[state];
+            for (auto it = donors.begin(); it != donors.end();) {
+                const auto base = result.lighting.basePixels.find(it->first);
+                bool valid = base != result.lighting.basePixels.end();
+                if (valid) for (size_t p = 0; p < it->second.size(); p += 2)
+                    if (it->second[p] >= base->second.rgba.size() / 4) { valid = false; break; }
+                if (!valid) it = donors.erase(it); else ++it;
+            }
+            if (donors.empty()) continue;
+            auto& atlas = result.lighting.stitched.emplace_back();
+            atlas.index = stitched.firstIndex + (int)state;
+            atlas.alarm = state != 0;
+            atlas.width = (int)stitched.width; atlas.height = (int)stitched.height;
+            atlas.rgba = std::move(stitched.pixels[state]);
+            atlas.donors = std::move(stitched.donors[state]);
+        }
+    }
 
     DTSShape::DetailLevel dl;
     dl.size = interiors[0].minPixels > 0 ? interiors[0].minPixels : 1000.0f;

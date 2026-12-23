@@ -155,6 +155,7 @@ private:
     void drawObjectsTab(const Rect& area);
     void drawSessionTab(const Rect& area);
     void drawSettingsTab(const Rect& area);
+    void drawMapGeniusTab(const Rect& area);
     void drawEffectsTab(const Rect& area);
     void applyHookOption(const std::string& key, const std::string& value);
     // WON emulator, targeted release, service status and the CD key tools.

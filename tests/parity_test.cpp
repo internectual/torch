@@ -28,10 +28,94 @@
 #include "game/particle_parity.h"
 #include "game/wind.h"
 #include "render/dts_animation.h"
+#include "render/glb_loader.h"
 
 #include <cassert>
 #include <cstring>
 #include <limits>
+#include <cstdlib>
+#include <zip.h>
+
+// Exercise the actual GLB reader without a graphics context. Tree meshes are
+// uploaded lazily when drawn, and a shared source mesh can have many instances.
+static void testTreeSceneTransforms() {
+    std::string json = R"({"asset":{"version":"2.0"},"buffers":[{"byteLength":62}],
+      "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6},{"buffer":0,"byteOffset":44,"byteLength":18}],
+      "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                   {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},
+                   {"bufferView":2,"componentType":5122,"count":3,"type":"VEC3","normalized":true}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":2},"indices":1}]}],
+      "nodes":[{"mesh":0,"extras":{"treePart":"wood_a"},"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,5,2,3,1]},
+               {"mesh":0,"extras":{"treePart":"wood_b"},"translation":[-4,0,0]},
+               {"translation":[1,0,0],"children":[0,2]}],
+      "scenes":[{"name":"Detail1","nodes":[1]},{"name":"Detail75","nodes":[2,1]},
+                {"name":"Tree runtime data","nodes":[0]}]})";
+    while (json.size() % 4) json += ' ';
+    std::vector<uint8_t> bytes;
+    auto u32 = [&](uint32_t x) {
+        for (int i = 0; i < 4; ++i) bytes.push_back((uint8_t)(x >> (8 * i)));
+    };
+    u32(0x46546c67); u32(2); u32((uint32_t)(12 + 8 + json.size() + 8 + 64));
+    u32((uint32_t)json.size()); u32(0x4e4f534a);
+    bytes.insert(bytes.end(), json.begin(), json.end());
+    u32(64); u32(0x004e4942);
+    const float positions[] = {0,0,0, 1,0,0, 0,1,0};
+    const uint16_t indices[] = {0,1,2};
+    const auto* p = reinterpret_cast<const uint8_t*>(positions);
+    bytes.insert(bytes.end(), p, p + sizeof(positions));
+    p = reinterpret_cast<const uint8_t*>(indices);
+    bytes.insert(bytes.end(), p, p + sizeof(indices));
+    bytes.push_back(0); bytes.push_back(0);
+    const int16_t normals[] = {32767,0,0, 32767,0,0, 32767,0,0};
+    p = reinterpret_cast<const uint8_t*>(normals);
+    bytes.insert(bytes.end(), p, p + sizeof(normals));
+    bytes.push_back(0); bytes.push_back(0);
+    auto glb = loadGLB(bytes.data(), bytes.size());
+    assert(glb.treeDetails.size() == 2 && glb.treeDetails[0].size == 75);
+    assert(glb.treeDetails[0].meshIndices.size() == 2 && glb.meshes.size() == 3);
+    const auto& a = glb.meshes[glb.treeDetails[0].meshIndices[0]].vertices[0].pos;
+    const auto& b = glb.meshes[glb.treeDetails[0].meshIndices[1]].vertices[0].pos;
+    assert(a.x == 6 && a.y == 2 && a.z == 3);
+    assert(b.x == -4 && b.y == 0 && b.z == 0);
+    assert(glb.meshes[0].vertices[0].normal.x > 0.999f);
+    assert(!glb.meshes[0].uploaded);
+}
+
+// Exercise the converted tree GLBs from the same archive Torch installs.
+static void testReferenceTreeScenes() {
+    const char* archivePath = std::getenv("MAPGENIUS_TEST_VL2");
+    if (!archivePath) return;
+    int error = 0;
+    zip_t* archive = zip_open(archivePath, ZIP_RDONLY, &error);
+    assert(archive);
+    size_t count = 0;
+    const zip_int64_t entries = zip_get_num_entries(archive, 0);
+    for (zip_uint64_t i = 0; i < (zip_uint64_t)entries; ++i) {
+        const char* rawName = zip_get_name(archive, i, 0);
+        if (!rawName) continue;
+        std::string name(rawName);
+        if (!name.ends_with(".tree.json")) continue;
+        name.replace(name.size() - 10, 10, ".glb");
+        zip_stat_t stat;
+        assert(zip_stat(archive, name.c_str(), 0, &stat) == 0 && stat.size < 64 * 1024 * 1024);
+        zip_file_t* file = zip_fopen(archive, name.c_str(), 0);
+        assert(file);
+        std::vector<uint8_t> bytes((size_t)stat.size);
+        assert(zip_fread(file, bytes.data(), bytes.size()) == (zip_int64_t)bytes.size());
+        zip_fclose(file);
+        auto glb = loadGLB(bytes.data(), bytes.size());
+        assert(!glb.treeDetails.empty() && !glb.meshes.empty());
+        for (const auto& detail : glb.treeDetails) {
+            assert(detail.size > 0 && !detail.meshIndices.empty());
+            for (int32_t index : detail.meshIndices)
+                assert(index >= 0 && (size_t)index < glb.meshes.size() &&
+                       !glb.meshes[(size_t)index].vertices.empty());
+        }
+        ++count;
+    }
+    zip_close(archive);
+    assert(count > 0);
+}
 
 static void f32(V12BitWriter& w, float value) {
     uint32_t bits = 0;
@@ -2205,6 +2289,8 @@ static void testConsoleAssignmentWhitespaceParity() {
 }
 
 int main() {
+    testTreeSceneTransforms();
+    testReferenceTreeScenes();
     testDataBlocks(); testProjectileImpact(); testTerrainRaycastNormalParity(); testProjectileDatablockReferences(); testProjectileVisualDefaults(); testTerrainHoles(); testTerrainRepeatsAcrossMissionBoundary();
     testTerrainSplitInterpolation();
     testSparseVehicleStateMerge(); testSparseAppearanceStateMerge();

@@ -238,6 +238,12 @@ set(TORCH_ENGINE_SOURCES
     src/render/terrain.cpp
     src/render/terrain_holes.cpp
     src/render/modern_ground_cover.cpp
+    src/render/modern_snow.cpp
+    src/render/modern_rain.cpp
+    src/render/modern_storm.cpp
+    src/render/local_reflection.cpp
+    src/render/weather_exposure.cpp
+    src/render/snow_drifts.cpp
     src/render/world_post.cpp
     src/render/font.cpp
     src/render/sky.cpp
@@ -817,6 +823,13 @@ target_link_libraries(torch_upnp_hosting_test PRIVATE Threads::Threads)
 set_tests_properties(torch_upnp_hosting PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
 find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME torch_mapgenius_settings
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mapgenius_settings_test.py)
+    find_program(GLSLANG_VALIDATOR glslangValidator)
+    if(GLSLANG_VALIDATOR)
+        add_test(NAME torch_mapgenius_shaders
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mapgenius_shaders_test.py ${GLSLANG_VALIDATOR})
+    endif()
     add_test(NAME torch_upnp_server
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/upnp_server_test.py $<TARGET_FILE:torch_server>)
     set_tests_properties(torch_upnp_server PROPERTIES TIMEOUT 30)

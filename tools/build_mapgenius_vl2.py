@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Bundle MapGenius's generated rendering assets as a Torch-readable VL2.
 
-The source directory is MapGenius's extracted docs/base tree. The optional
-installer replaces the archive member atomically after validating the result.
+The source directory is MapGenius's extracted docs/base tree. The output is a standalone VL2. Source ZIP archives are read-only.
 """
 
 from __future__ import annotations
@@ -12,7 +11,6 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
-import shutil
 import tempfile
 import zipfile
 
@@ -22,7 +20,7 @@ TEXTURE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga"}
 
 def asset_kind(path: PurePosixPath) -> str | None:
     name = path.as_posix().lower()
-    for suffix in (".render.json", ".ktx2", ".webp", ".glb"):
+    for suffix in (".render.json", ".tree.json", ".lighting.bin", ".ktx2", ".webp", ".glb"):
         if name.endswith(suffix):
             return suffix
     if any(part.startswith("@") and "." in part for part in path.parts[:-1]):
@@ -156,40 +154,10 @@ def write_vl2(base: Path, output: Path, additional_roots: list[Path] | None = No
     return len(winners)
 
 
-def install_in_data_zip(vl2: Path, data_zip: Path, prefix: str) -> str:
-    clean_prefix = prefix.replace("\\", "/").strip("/")
-    member = f"{clean_prefix + '/' if clean_prefix else ''}base/MapGenius.vl2"
-    data_zip = data_zip.resolve()
-    fd, temporary_name = tempfile.mkstemp(prefix=".MapGenius-", suffix=".zip", dir=data_zip.parent)
-    os.close(fd)
-    temporary = Path(temporary_name)
-    try:
-        with zipfile.ZipFile(data_zip, "r") as original, zipfile.ZipFile(
-            temporary, "w", allowZip64=True
-        ) as rebuilt:
-            for info in original.infolist():
-                if info.filename == member:
-                    continue
-                rebuilt.writestr(info, original.read(info.filename))
-            rebuilt.write(vl2, member, compress_type=zipfile.ZIP_STORED)
-        with zipfile.ZipFile(temporary, "r") as check:
-            if member not in check.namelist():
-                raise RuntimeError(f"ZIP is missing {member}")
-            bad = check.testzip()
-            if bad:
-                raise RuntimeError(f"data ZIP validation failed at {bad}")
-        os.replace(temporary, data_zip)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return member
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mapgenius_base", type=Path, help="MapGenius docs/base directory")
     parser.add_argument("output", type=Path, help="Output path for MapGenius.vl2")
-    parser.add_argument("--install-data-zip", type=Path, help="Atomically add the VL2 under base/ in this data ZIP")
-    parser.add_argument("--data-prefix", default="", help="Path inside the data ZIP before base/ (for example t2-linux)")
     parser.add_argument("--additional-assets", type=Path, action="append", default=[],
                         help="Additional extracted asset overlay; repeat to add multiple directories")
     args = parser.parse_args()
@@ -198,11 +166,15 @@ def main() -> None:
     if not base.is_dir():
         parser.error(f"MapGenius asset directory does not exist: {base}")
     output = args.output.resolve()
-    count = write_vl2(base, output, [path.resolve() for path in args.additional_assets])
+    if output.suffix.lower() != ".vl2":
+        parser.error("output must be a .vl2 file; data ZIPs are read-only")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve an installed overlay if conversion or validation fails.
+    with tempfile.TemporaryDirectory(prefix=".mapgenius-", dir=output.parent) as temporary_dir:
+        staged = Path(temporary_dir) / "MapGenius.vl2"
+        count = write_vl2(base, staged, [path.resolve() for path in args.additional_assets])
+        os.replace(staged, output)
     print(f"Wrote {count:,} assets to {output} ({output.stat().st_size:,} bytes)")
-    if args.install_data_zip:
-        member = install_in_data_zip(output, args.install_data_zip, args.data_prefix)
-        print(f"Installed {member} in {args.install_data_zip}")
 
 
 if __name__ == "__main__":
