@@ -17,8 +17,11 @@ wrapper. For the wrapper, add the package's `bin` directory to PATH, or set
 `WONEMU_BIN` to the executable. `WONEMU_LIB_PATH` can override the library
 location.
 
-The current pinned wonemu source uses POSIX APIs and its native Windows build
-is not yet supported. Windows packages and full two-platform releases remain
-blocked until that dependency and Torch's platform code are ported. Updating
-the submodule to a commit containing the port is required before tagging a
-full release.
+On the CI release branch, wonemu commit `510b0dbe` builds on both platforms.
+Torch's Windows build still needs its own platform port. The Windows
+diagnostic workflow reports missing POSIX headers and APIs across the
+credential store, networking, filesystem and process handling code. Full
+two-platform Torch releases remain gated on both builds succeeding.
+
+The local working tree may still have a different submodule revision or
+uncommitted changes. Check `git submodule status` before building.
