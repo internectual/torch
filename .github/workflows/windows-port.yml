@@ -2,6 +2,7 @@ name: Windows port validation
 on:
   push:
     branches: [ci/torch-windows-port]
+    paths-ignore: [.github/workflows/publish-torch-port.yml, docs/build-releases.md]
   workflow_dispatch:
 permissions:
   contents: read

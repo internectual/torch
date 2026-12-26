@@ -17,8 +17,14 @@ wrapper. For the wrapper, add the package's `bin` directory to PATH, or set
 `WONEMU_BIN` to the executable. `WONEMU_LIB_PATH` can override the library
 location.
 
-The current pinned wonemu source uses POSIX APIs and its native Windows build
-is not yet supported. Windows packages and full two-platform releases remain
-blocked until that dependency and Torch's platform code are ported. Updating
-the submodule to a commit containing the port is required before tagging a
-full release.
+The Windows port uses MinGW UCRT64. GitHub Actions runs the platform
+helper smoke test, builds the client, server and wonemu helper, and packages
+the required MinGW DLLs. The Windows port validation workflow also checks
+that the installed server starts far enough to display its help.
+
+The release workflow publishes both platform packages for tags beginning
+with `v` after both builds succeed. The port validation workflow provides
+Windows artifacts for branch builds.
+
+The local working tree may still have a different submodule revision or
+uncommitted changes. Check `git submodule status` before building.
