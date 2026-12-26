@@ -1,3 +1,4 @@
+#include "platform/windows_compat.h"
 #include "vision/vision_host.h"
 
 #include <arpa/inet.h>
@@ -190,7 +191,7 @@ struct Host::Impl {
     void wake() {
         if (wakeWrite >= 0) {
             char b = 1;
-            (void)!write(wakeWrite, &b, 1);
+            (void)!torch_wake_write(wakeWrite, &b, 1);
         }
     }
 
@@ -427,16 +428,16 @@ struct Host::Impl {
             std::unique_lock<std::mutex> lock(mutex);
             if (fds[1].revents & POLLIN) {
                 char buf[64];
-                while (read(wakeRead, buf, sizeof buf) > 0) {}
+                while (torch_wake_read(wakeRead, buf, sizeof buf) > 0) {}
             }
             if (fds[0].revents & POLLIN) {
                 for (;;) {
-                    int fd = accept(listenFd, nullptr, nullptr);
+                    int fd = torch_accept(listenFd, nullptr, nullptr);
                     if (fd < 0) break;
-                    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+                    torch_socket_fcntl(fd, F_SETFL, torch_socket_fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
                     int one = 1;
-                    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-                    if (conns.size() >= 128) { close(fd); continue; }
+                    torch_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                    if (conns.size() >= 128) { torch_close_socket(fd); continue; }
                     Conn c;
                     c.fd = fd;
                     conns.push_back(std::move(c));
@@ -454,7 +455,7 @@ struct Host::Impl {
                 if ((p.revents & POLLIN) && !c.closeAfterWrite) {
                     char buf[4096];
                     for (;;) {
-                        ssize_t r = recv(c.fd, buf, sizeof buf, 0);
+                        ssize_t r = torch_recv(c.fd, buf, sizeof buf, 0);
                         if (r > 0 && c.ws) {
                             c.wsIn.append(buf, (size_t)r);
                             parseWs(c);
@@ -480,7 +481,7 @@ struct Host::Impl {
                 }
                 Conn& d = conns[i];
                 if (!d.out.empty()) {
-                    ssize_t w = send(d.fd, d.out.data(), d.out.size(), MSG_NOSIGNAL);
+                    ssize_t w = torch_send(d.fd, d.out.data(), d.out.size(), MSG_NOSIGNAL);
                     if (w > 0) {
                         d.out.erase(0, (size_t)w);
                         d.lastWrite = std::chrono::steady_clock::now();
@@ -504,7 +505,7 @@ struct Host::Impl {
                     }
                 }
                 if (c.closeAfterWrite && c.out.empty()) {
-                    close(c.fd);
+                    torch_close_socket(c.fd);
                     conns.erase(conns.begin() + (long)i);
                 } else {
                     ++i;
@@ -518,7 +519,7 @@ struct Host::Impl {
             }
         }
         std::lock_guard<std::mutex> lock(mutex);
-        for (Conn& c : conns) close(c.fd);
+        for (Conn& c : conns) torch_close_socket(c.fd);
         conns.clear();
     }
 };
@@ -530,31 +531,31 @@ bool Host::start(const Options& options, std::string* error) {
     if (impl->up) return true;
     auto fail = [&](const char* what) {
         if (error) *error = std::string(what) + ": " + strerror(errno);
-        if (impl->listenFd >= 0) close(impl->listenFd);
+        if (impl->listenFd >= 0) torch_close_socket(impl->listenFd);
         impl->listenFd = -1;
         return false;
     };
     impl->options = options;
-    impl->listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    impl->listenFd = torch_socket(AF_INET, SOCK_STREAM, 0);
     if (impl->listenFd < 0) return fail("socket");
     int one = 1;
-    setsockopt(impl->listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    torch_setsockopt(impl->listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(options.port);
     addr.sin_addr.s_addr = htonl(options.loopbackOnly ? INADDR_LOOPBACK : INADDR_ANY);
     if (bind(impl->listenFd, (sockaddr*)&addr, sizeof addr) < 0) return fail("bind");
     if (listen(impl->listenFd, 16) < 0) return fail("listen");
-    fcntl(impl->listenFd, F_SETFL, fcntl(impl->listenFd, F_GETFL, 0) | O_NONBLOCK);
+    torch_socket_fcntl(impl->listenFd, F_SETFL, torch_socket_fcntl(impl->listenFd, F_GETFL, 0) | O_NONBLOCK);
     socklen_t len = sizeof addr;
     getsockname(impl->listenFd, (sockaddr*)&addr, &len);
     impl->boundPort = ntohs(addr.sin_port);
     int pipefd[2];
-    if (pipe(pipefd) < 0) return fail("pipe");
+    if (torch_wake_pair(pipefd) < 0) return fail("pipe");
     impl->wakeRead = pipefd[0];
     impl->wakeWrite = pipefd[1];
-    fcntl(impl->wakeRead, F_SETFL, O_NONBLOCK);
-    fcntl(impl->wakeWrite, F_SETFL, O_NONBLOCK);
+    torch_socket_fcntl(impl->wakeRead, F_SETFL, O_NONBLOCK);
+    torch_socket_fcntl(impl->wakeWrite, F_SETFL, O_NONBLOCK);
     impl->stopFlag = false;
     impl->up = true;
     impl->thread = std::thread([this] { impl->run(); });
@@ -566,9 +567,9 @@ void Host::stop() {
     impl->stopFlag = true;
     impl->wake();
     if (impl->thread.joinable()) impl->thread.join();
-    close(impl->listenFd);
-    close(impl->wakeRead);
-    close(impl->wakeWrite);
+    torch_close_socket(impl->listenFd);
+    torch_close_socket(impl->wakeRead);
+    torch_close_socket(impl->wakeWrite);
     impl->listenFd = impl->wakeRead = impl->wakeWrite = -1;
 }
 

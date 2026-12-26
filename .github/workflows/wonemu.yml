@@ -2,7 +2,7 @@ name: Standalone wonemu
 
 on:
   push:
-    branches: [ci/release-builds]
+    branches: [master]
     tags: ['wonemu-v*']
     paths:
       - '.github/workflows/wonemu.yml'

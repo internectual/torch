@@ -3,6 +3,7 @@
 // (handleGamePingRequest / handleGameInfoRequest) and platformLinux/linuxNet.cc
 // (openPort, stringToAddress, addressToString), as the retail protocol 0x33
 // engine runs them.
+#include "platform/windows_compat.h"
 #include "sim/net_interface.h"
 #include "sim/game_connection.h"
 #include "sim/sim_state.h"
@@ -171,14 +172,14 @@ bool stringToAddress(std::string text, Address& out) {
         address.ip = htonl(INADDR_BROADCAST);
     } else {
         in_addr parsed{};
-        if (inet_aton(host.c_str(), &parsed)) {
+        if (inet_pton(AF_INET, host.c_str(), &parsed) == 1) {
             address.ip = parsed.s_addr;
         } else {
             addrinfo hints{};
             hints.ai_family = AF_INET;
             hints.ai_socktype = SOCK_DGRAM;
             addrinfo* result = nullptr;
-            if (host.empty() || getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return false;
+            if (host.empty() || torch_getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return false;
             address.ip = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr.s_addr;
             freeaddrinfo(result);
         }
@@ -218,7 +219,7 @@ void updateUpnpHosting(double now) {
 }
 
 int openUdpSocket(int port) {
-    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const int fd = torch_socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     sockaddr_in local{};
     local.sin_family = AF_INET;
@@ -226,12 +227,12 @@ int openUdpSocket(int port) {
     local.sin_port = htons((uint16_t)port);
     int size = 32768, on = 1;
     bool ok = bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof local) == 0;
-    ok = ok && setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size) == 0 &&
-         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0;
-    ok = ok && setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on) == 0;
-    ok = ok && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0;
+    ok = ok && torch_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size) == 0 &&
+         torch_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0;
+    ok = ok && torch_setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on) == 0;
+    ok = ok && torch_socket_fcntl(fd, F_SETFL, torch_socket_fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0;
     if (!ok) {
-        close(fd);
+        torch_close_socket(fd);
         return -1;
     }
     return fd;
@@ -240,7 +241,7 @@ int openUdpSocket(int port) {
 void sendPacket(int fd, const Address& to, const std::vector<uint8_t>& packet) {
     if (fd < 0 || packet.empty()) return;
     const sockaddr_in sa = toSockaddr(to);
-    ::sendto(fd, packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr*>(&sa), sizeof sa);
+    torch_sendto(fd, packet.data(), packet.size(), 0, reinterpret_cast<const sockaddr*>(&sa), sizeof sa);
 }
 
 void sendFromPort(const Address& to, const std::vector<uint8_t>& packet) { sendPacket(gPortSocket, to, packet); }
@@ -984,7 +985,7 @@ void receiveAll(int& fd, bool portSocket) {
     while (fd >= 0) {
         sockaddr_in from{};
         socklen_t length = sizeof from;
-        const ssize_t bytes = recvfrom(fd, buffer, sizeof buffer, 0, reinterpret_cast<sockaddr*>(&from), &length);
+        const ssize_t bytes = torch_recvfrom(fd, buffer, sizeof buffer, 0, reinterpret_cast<sockaddr*>(&from), &length);
         if (bytes < 0) break;
         if (from.sin_family != AF_INET || bytes <= 0) continue;
         processPacket(fromSockaddr(from), buffer, (size_t)bytes, portSocket);
@@ -1106,8 +1107,8 @@ void sweepRemovedConnections() {
 void netInterfaceShutdown() {
     stopUpnpHosting();
     gHostingBinding = {};
-    if (gPortSocket >= 0) close(gPortSocket);
-    if (gClientSocket >= 0) close(gClientSocket);
+    if (gPortSocket >= 0) torch_close_socket(gPortSocket);
+    if (gClientSocket >= 0) torch_close_socket(gClientSocket);
     gPortSocket = gClientSocket = -1;
 }
 
@@ -1167,7 +1168,7 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
         stopUpnpHosting();
         gHostingBinding = {};
         if (gPortSocket >= 0) {
-            close(gPortSocket);
+            torch_close_socket(gPortSocket);
             gPortSocket = -1;
         }
         gPortSocket = openUdpSocket(port);

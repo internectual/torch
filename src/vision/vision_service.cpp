@@ -1,4 +1,5 @@
 #include "vision/vision_service.h"
+#include "platform/paths.h"
 
 #include "core/console.h"
 #include "core/engine.h"
@@ -83,11 +84,8 @@ bool hasIndex(const std::filesystem::path& dir) {
 }
 
 std::string exeDir() {
-    char buf[4096];
-    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
-    if (n <= 0) return ".";
-    buf[n] = 0;
-    return std::filesystem::path(buf).parent_path().string();
+    const auto executable = torch_executable_path();
+    return executable.empty() ? "." : std::filesystem::path(executable).parent_path().string();
 }
 
 // A ghost's team: the roster's, else the ghost's own, else its sensor group.

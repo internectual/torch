@@ -2,7 +2,7 @@ name: Build and release
 
 on:
   push:
-    branches: [ci/release-builds]
+    branches: [master]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -93,10 +93,16 @@ jobs:
             mingw-w64-ucrt-x86_64-gsm
             mingw-w64-ucrt-x86_64-python
 
+      - name: Test Windows platform helpers
+        run: |
+          g++ -std=c++20 -I src -I src/platform/windows tests/platform_portability_test.cpp -lws2_32 -o platform-smoke.exe
+          ./platform-smoke.exe
+
       - name: Build and package Windows
         run: |
           cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
           cmake --build build-release --parallel 2
+          build-release/torch_server.exe --help
           cmake --install build-release --prefix "$PWD/stage"
           python scripts/bundle_windows_dlls.py stage/bin
           cmake -E chdir stage cmake -E tar cf ../torch-windows-x86_64.zip --format=zip .
@@ -127,26 +133,3 @@ jobs:
           gh release create "$RELEASE_TAG" packages/torch-linux-x86_64.tar.gz \
             packages/torch-windows-x86_64.zip --verify-tag --generate-notes
 
-  linux-preview:
-    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/ci/release-builds' && needs.linux.result == 'success' && needs.windows.result == 'failure'
-    needs: [linux, windows]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: torch-linux-x86_64
-          path: packages
-      - name: Publish Linux preview
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          if gh release view v0.1.0-linux-preview.1 >/dev/null 2>&1; then
-            echo "Linux preview already exists."
-            exit 0
-          fi
-          gh release create v0.1.0-linux-preview.1 packages/torch-linux-x86_64.tar.gz \
-            --target "$GITHUB_SHA" --prerelease --title "Torch 0.1.0 Linux preview" \
-            --notes "Linux preview from the CI branch. Windows compilation remains blocked by POSIX dependencies in wonemu."

@@ -1,3 +1,4 @@
+#include "platform/windows_compat.h"
 #include "net/network.h"
 #include "net/observer_demo_recording.h"
 #include "net/observer_score_hud.h"
@@ -241,7 +242,7 @@ struct Connection::Impl {
 
     void sendRaw(const std::vector<uint8_t>& packet) {
         if (sock < 0 || packet.empty()) return;
-        sendto(sock, packet.data(), packet.size(), 0,
+        torch_sendto(sock, packet.data(), packet.size(), 0,
                (sockaddr*)&addr, sizeof(addr));
         ++sentPacketCount;
         sentByteCount += packet.size();
@@ -254,7 +255,7 @@ struct Connection::Impl {
 Connection::Connection() : impl(new Impl) {}
 Connection::~Connection() {
     disconnect();
-    if (impl->sock >= 0) close(impl->sock);
+    if (impl->sock >= 0) torch_close_socket(impl->sock);
     delete impl;
 }
 
@@ -307,21 +308,21 @@ void Connection::sendVoiceEvent(uint8_t sequence, uint8_t codec, uint8_t stream,
 
 bool Connection::connect(const char* host, uint16_t port) {
     if (impl->sock >= 0) {
-        close(impl->sock);
+        torch_close_socket(impl->sock);
         impl->sock = -1;
     }
     impl->disconnectPacket.clear();
     impl->serverConnectSequence = 0;
     connState = Disconnected;
-    impl->sock = socket(AF_INET, SOCK_DGRAM, 0);
+    impl->sock = torch_socket(AF_INET, SOCK_DGRAM, 0);
     if (impl->sock < 0) {
         Console::instance().printf(LogLevel::Error, "Cannot create socket");
         return false;
     }
 
     // Non-blocking
-    int flags = fcntl(impl->sock, F_GETFL, 0);
-    fcntl(impl->sock, F_SETFL, flags | O_NONBLOCK);
+    int flags = torch_socket_fcntl(impl->sock, F_GETFL, 0);
+    torch_socket_fcntl(impl->sock, F_SETFL, flags | O_NONBLOCK);
 
     // Resolve an IPv4 hostname without the obsolete process-global resolver.
     addrinfo hints{};
@@ -329,9 +330,9 @@ bool Connection::connect(const char* host, uint16_t port) {
     hints.ai_socktype = SOCK_DGRAM;
     addrinfo* resolved = nullptr;
     const std::string service = std::to_string(port);
-    if (getaddrinfo(host, service.c_str(), &hints, &resolved) != 0 || !resolved) {
+    if (torch_getaddrinfo(host, service.c_str(), &hints, &resolved) != 0 || !resolved) {
         Console::instance().printf(LogLevel::Error, "Cannot resolve: %s", host);
-        close(impl->sock);
+        torch_close_socket(impl->sock);
         impl->sock = -1;
         return false;
     }
@@ -562,7 +563,7 @@ void Connection::disconnect() {
         ++impl->disconnectAttempts;
         impl->nextDisconnectSend = Engine::instance().timer().now() + 0.5;
     } else {
-        close(impl->sock);
+        torch_close_socket(impl->sock);
         impl->sock = -1;
     }
     connState = Disconnected;
@@ -592,7 +593,7 @@ void Connection::update() {
             impl->nextDisconnectSend = now + 0.5;
         } else if (impl->disconnectAttempts >= 3 && now >= impl->nextDisconnectSend) {
             impl->disconnectPacket.clear();
-            close(impl->sock);
+            torch_close_socket(impl->sock);
             impl->sock = -1;
         }
         return;
@@ -616,7 +617,7 @@ void Connection::update() {
             if (packet.size() > V12::MaxPacketDataSize) continue;
             memcpy(buf, packet.data(), packet.size());
         } else if (impl->sock >= 0) {
-            n = recvfrom(impl->sock, buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
+            n = torch_recvfrom(impl->sock, buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
             if (n <= 0) break;
         } else {
             break;
@@ -679,7 +680,7 @@ void Connection::update() {
             }
             if (type == 38) {
                 impl->disconnectPacket.clear();
-                close(impl->sock);
+                torch_close_socket(impl->sock);
                 impl->sock = -1;
                 impl->serverConnectSequence = 0;
                 impl->connectRequest.clear();
@@ -1319,12 +1320,12 @@ struct NetworkManager::Impl {
 
     int ensureBroadcastSock() {
         if (broadcastSock >= 0) return broadcastSock;
-        broadcastSock = socket(AF_INET, SOCK_DGRAM, 0);
+        broadcastSock = torch_socket(AF_INET, SOCK_DGRAM, 0);
         if (broadcastSock < 0) return -1;
         int broadcastEnable = 1;
-        setsockopt(broadcastSock, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, sizeof(broadcastEnable));
-        int flags = fcntl(broadcastSock, F_GETFL, 0);
-        fcntl(broadcastSock, F_SETFL, flags | O_NONBLOCK);
+        torch_setsockopt(broadcastSock, SOL_SOCKET, SO_BROADCAST, &broadcastEnable, sizeof(broadcastEnable));
+        int flags = torch_socket_fcntl(broadcastSock, F_GETFL, 0);
+        torch_socket_fcntl(broadcastSock, F_SETFL, flags | O_NONBLOCK);
         return broadcastSock;
     }
 };
@@ -1342,7 +1343,7 @@ bool NetworkManager::init() {
 
 void NetworkManager::shutdown() {
     if (impl->broadcastSock >= 0) {
-        close(impl->broadcastSock);
+        torch_close_socket(impl->broadcastSock);
         impl->broadcastSock = -1;
     }
     impl->querying = false;
@@ -1416,7 +1417,7 @@ void NetworkManager::update() {
     socklen_t fromLen = sizeof(from);
 
     while (true) {
-        int n = recvfrom(impl->broadcastSock, buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
+        int n = torch_recvfrom(impl->broadcastSock, buf, sizeof(buf), 0, (sockaddr*)&from, &fromLen);
         if (n <= 0) break;
 
         if (n >= 1 && buf[0] == 16 && impl->querying) {
@@ -1446,7 +1447,7 @@ void NetworkManager::update() {
                 if (!impl->nativeInfoRequested[key]) {
                     const auto request = V12::buildGameQuery(
                         V12::OobGameInfoRequest, 0, 0);
-                    sendto(impl->broadcastSock, request.data(), request.size(), 0,
+                    torch_sendto(impl->broadcastSock, request.data(), request.size(), 0,
                            (sockaddr*)&from, sizeof(from));
                     impl->nativeInfoRequested[key] = true;
                 }
@@ -1482,7 +1483,7 @@ void NetworkManager::update() {
             now - impl->queryLastSent >= 0.75) {
             const auto queryPacket = V12::buildGameQuery(V12::OobGamePingRequest, 0, 0);
             for (const auto& target : impl->queryTargets) {
-                sendto(impl->broadcastSock, queryPacket.data(), queryPacket.size(), 0,
+                torch_sendto(impl->broadcastSock, queryPacket.data(), queryPacket.size(), 0,
                        (const sockaddr*)&target, sizeof(target));
                 impl->querySentTimes[NetAddress{target.sin_addr.s_addr,
                     ntohs(target.sin_port)}.toString()] = now;
@@ -1554,11 +1555,11 @@ void NetworkManager::queryLanServers() {
     impl->querying = true;
     impl->queryStartTime = Engine::instance().timer().now();
     impl->querySentAt = impl->queryStartTime;
-    sendto(sock, queryPacket.data(), queryPacket.size(), 0,
+    torch_sendto(sock, queryPacket.data(), queryPacket.size(), 0,
            (sockaddr*)&broadcastAddr, sizeof(broadcastAddr));
 
     broadcastAddr.sin_port = htons(T2Protocol::DEFAULT_PORT);
-    sendto(sock, queryPacket.data(), queryPacket.size(), 0,
+    torch_sendto(sock, queryPacket.data(), queryPacket.size(), 0,
            (sockaddr*)&broadcastAddr, sizeof(broadcastAddr));
     impl->querySentTimes[NetAddress{INADDR_BROADCAST, T2Protocol::LAN_QUERY_PORT}.toString()] =
         impl->querySentAt;
@@ -1655,11 +1656,11 @@ void NetworkManager::queryMasterResults(const std::string& body, bool matchBuild
         hints.ai_socktype = SOCK_DGRAM;
         addrinfo* resultAddr = nullptr;
         const std::string service = std::to_string(port);
-        if (getaddrinfo(host.c_str(), service.c_str(), &hints, &resultAddr) != 0 || !resultAddr)
+        if (torch_getaddrinfo(host.c_str(), service.c_str(), &hints, &resultAddr) != 0 || !resultAddr)
             continue;
         auto* target = reinterpret_cast<sockaddr_in*>(resultAddr->ai_addr);
         impl->queryTargets.push_back(*target);
-        sendto(impl->broadcastSock, queryPacket.data(), queryPacket.size(), 0,
+        torch_sendto(impl->broadcastSock, queryPacket.data(), queryPacket.size(), 0,
                reinterpret_cast<sockaddr*>(target), sizeof(sockaddr_in));
         impl->querySentTimes[NetAddress{target->sin_addr.s_addr, port}.toString()] =
             impl->querySentAt;
@@ -1703,7 +1704,7 @@ void NetworkManager::querySingleServer(const char* address) {
     hints.ai_socktype = SOCK_DGRAM;
     addrinfo* resolved = nullptr;
     const std::string service = std::to_string(port);
-    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved) != 0 || !resolved)
+    if (torch_getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved) != 0 || !resolved)
         return;
     const auto packet = V12::buildGameQuery(V12::OobGamePingRequest, 0, 0);
     impl->queryTargets.clear();
@@ -1712,7 +1713,7 @@ void NetworkManager::querySingleServer(const char* address) {
     impl->queryStartTime = Engine::instance().timer().now();
     impl->querySentAt = impl->queryStartTime;
     impl->queryTargets.push_back(*reinterpret_cast<sockaddr_in*>(resolved->ai_addr));
-    sendto(impl->broadcastSock, packet.data(), packet.size(), 0,
+    torch_sendto(impl->broadcastSock, packet.data(), packet.size(), 0,
            resolved->ai_addr, sizeof(sockaddr_in));
     auto* target = reinterpret_cast<sockaddr_in*>(resolved->ai_addr);
     const std::string singleKey = NetAddress{target->sin_addr.s_addr, port}.toString();

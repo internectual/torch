@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include "platform/windows_compat.h"
 #include <zlib.h>
 
 namespace V12 {
@@ -317,7 +318,7 @@ public:
         fs::create_directories(fs::path(destination).parent_path(), error);
         if (error) return {};
         std::string temp = destination + ".tmp.XXXXXX";
-        const int fd = mkstemp(temp.data());
+        const int fd = torch_mkstemp(temp.data());
         if (fd < 0) return {};
         FILE* out = fdopen(fd, "wb");
         bool ok = false;

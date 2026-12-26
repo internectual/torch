@@ -1,3 +1,4 @@
+#include "platform/windows_compat.h"
 #include "script/remote_debug.h"
 #include "script/remote_link.h"
 #include "script/torquescript.h"
@@ -53,24 +54,24 @@ std::string bindAddress() {
 }
 
 int openListener(int port, const std::string& bindAddress) {
-    const int s = socket(AF_INET, SOCK_STREAM, 0);
+    const int s = torch_socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return kInvalid;
     int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    torch_setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     if (inet_pton(AF_INET, bindAddress.c_str(), &addr.sin_addr) != 1) {
         Console::instance().printf(LogLevel::Warn, "Invalid remote console bind address: %s", bindAddress.c_str());
-        close(s);
+        torch_close_socket(s);
         return kInvalid;
     }
     addr.sin_port = htons((uint16_t)port);
     if (bind(s, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(s, 4) != 0) {
         Console::instance().printf(LogLevel::Warn, "Unable to listen on port %d: %s", port, strerror(errno));
-        close(s);
+        torch_close_socket(s);
         return kInvalid;
     }
-    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    torch_socket_fcntl(s, F_SETFL, torch_socket_fcntl(s, F_GETFL, 0) | O_NONBLOCK);
     return s;
 }
 
@@ -79,9 +80,9 @@ int acceptClient(int listener, std::string& address) {
     if (listener == kInvalid) return kInvalid;
     sockaddr_in addr{};
     socklen_t len = sizeof(addr);
-    const int s = accept(listener, (sockaddr*)&addr, &len);
+    const int s = torch_accept(listener, (sockaddr*)&addr, &len);
     if (s < 0) return kInvalid;
-    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    torch_socket_fcntl(s, F_SETFL, torch_socket_fcntl(s, F_GETFL, 0) | O_NONBLOCK);
     const uint8_t* ip = (const uint8_t*)&addr.sin_addr.s_addr;
     char text[32];
     snprintf(text, sizeof(text), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
@@ -98,7 +99,7 @@ std::unordered_map<int, std::string>& pendingOutput() {
 void closeClient(int s) {
     if (s == kInvalid) return;
     pendingOutput().erase(s);
-    close(s);
+    torch_close_socket(s);
 }
 bool flushOutput(int s) {
     if (s == kInvalid) return false;
@@ -106,7 +107,7 @@ bool flushOutput(int s) {
     auto it = queues.find(s);
     if (it == queues.end()) return true;
     auto& pending = it->second;
-    const ssize_t n = send(s, pending.data(), pending.size(), MSG_NOSIGNAL);
+    const ssize_t n = torch_send(s, pending.data(), pending.size(), MSG_NOSIGNAL);
     if (n > 0) {
         pending.erase(0, static_cast<size_t>(n));
         if (pending.empty()) queues.erase(it);
@@ -132,7 +133,7 @@ void sendText(int s, const std::string& text) { sendBytes(s, text.data(), text.s
 
 // recv: >0 bytes, 0 would block, -1 closed or failed.
 int receive(int s, char* buffer, size_t size) {
-    const ssize_t n = recv(s, buffer, size, 0);
+    const ssize_t n = torch_recv(s, buffer, size, 0);
     if (n > 0) return (int)n;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
     return -1;
@@ -167,7 +168,7 @@ struct TelnetConsole {
         const std::string host = localOnly ? "127.0.0.1" : bindAddress();
         if (listener != kInvalid && port == newPort && address == host &&
             consolePass == console && listenPass == listen) return;
-        if (listener != kInvalid) close(listener);
+        if (listener != kInvalid) torch_close_socket(listener);
         listener = kInvalid;
         for (const auto& client : clients) if (client.socket != kInvalid) shutdown(client.socket, SHUT_RDWR);
         port = newPort;
@@ -324,7 +325,7 @@ struct Debugger {
     void setParameters(int newPort, const std::string& pass, bool localOnly) {
         const std::string host = localOnly ? "127.0.0.1" : bindAddress();
         if (listener != kInvalid && port == newPort && address == host && password == pass) return;
-        if (listener != kInvalid) close(listener);
+        if (listener != kInvalid) torch_close_socket(listener);
         listener = kInvalid;
         disconnect();
         port = newPort;
@@ -348,7 +349,7 @@ struct Debugger {
             state = PasswordTry;
             socket = incoming;
         } else if (incoming != kInvalid) {
-            close(incoming);
+            torch_close_socket(incoming);
         }
         if (socket == kInvalid) return;
         checkRecv();

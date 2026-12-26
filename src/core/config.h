@@ -22,7 +22,13 @@ inline std::string torchTempDir() {
     if (const char* v = std::getenv("TORCH_TMPDIR")) return v;
     if (const char* v = std::getenv("TMPDIR")) return v;
     if (const char* v = std::getenv("XDG_RUNTIME_DIR")) return v;
+#ifdef _WIN32
+    if (const char* v = std::getenv("TEMP")) return v;
+    if (const char* v = std::getenv("TMP")) return v;
+    return ".";
+#else
     return "/tmp";
+#endif
 }
 
 // Data directory resolution: checks TORCH_T2DATA, falls back to "base"

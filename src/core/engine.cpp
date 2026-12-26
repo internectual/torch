@@ -3,6 +3,8 @@
 #include "core/hook_options.h"
 #include "postfx/postfx_runtime.h"
 #include "core/engine.h"
+#include "platform/paths.h"
+#include "platform/process.h"
 #include "vision/vision_service.h"
 #include "vision/vision_canvas.h"
 #include "vision/gl_stream.h"
@@ -39,7 +41,6 @@
 #include <cmath>
 #include <cerrno>
 #include <vector>
-#include <glob.h>
 #include <chrono>
 #include <thread>
 #include <filesystem>
@@ -481,7 +482,7 @@ bool Engine::init(int argc, char* argv[]) {
     struct stat executable{};
     std::tm modified{};
     char timestamp[64]{};
-    if (::stat("/proc/self/exe", &executable) == 0 &&
+    if (::stat(torch_executable_path().c_str(), &executable) == 0 &&
         localtime_r(&executable.st_mtime, &modified) &&
         std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S %Z", &modified))
         Console::instance().printf(LogLevel::Info, "Torch v" TORCH_VERSION_STRING " (executable modified %s)", timestamp);
@@ -503,6 +504,14 @@ bool Engine::init(int argc, char* argv[]) {
     // Signal handlers for crash cleanup
     {
         static int* lockFdPtr = &lockFd;
+#ifdef _WIN32
+        auto handler = [](int sig) {
+            if (lockFdPtr && *lockFdPtr >= 0) { close(*lockFdPtr); unlink(s_lockPath); *lockFdPtr = -1; }
+            _exit(128 + sig);
+        };
+        signal(SIGINT, handler);
+        signal(SIGTERM, handler);
+#else
         struct sigaction sa{};
         sa.sa_handler = [](int sig) {
             if (lockFdPtr && *lockFdPtr >= 0) { close(*lockFdPtr); unlink(s_lockPath); *lockFdPtr = -1; }
@@ -512,6 +521,7 @@ bool Engine::init(int argc, char* argv[]) {
         sa.sa_flags = SA_RESTART;
         sigaction(SIGINT, &sa, nullptr);
         sigaction(SIGTERM, &sa, nullptr);
+#endif
     }
 
     // Load config from torch.cfg
@@ -524,10 +534,8 @@ bool Engine::init(int argc, char* argv[]) {
     std::string configPath = "torch.cfg";
     g_configPath = configPath;
     if (argc > 0) {
-        std::string exePath = argv[0];
-        auto sl = exePath.rfind('/');
-        if (sl != std::string::npos)
-            exeDir = exePath.substr(0, sl);
+        const auto executable = torch_executable_path();
+        if (!executable.empty()) exeDir = std::filesystem::path(executable).parent_path().string();
     }
     {
         std::ifstream cfg("torch.cfg");
@@ -627,6 +635,9 @@ bool Engine::init(int argc, char* argv[]) {
     auto expandHome = [](std::string& p) {
         if (!p.empty() && p[0] == '~') {
             const char* home = getenv("HOME");
+#ifdef _WIN32
+            if (!home || !*home) home = getenv("USERPROFILE");
+#endif
             if (home) p = std::string(home) + p.substr(1);
         }
     };
@@ -762,6 +773,9 @@ bool Engine::init(int argc, char* argv[]) {
     }
     if (outputDir.empty()) {
         const char* home = getenv("HOME");
+#ifdef _WIN32
+        if (!home || !*home) home = getenv("USERPROFILE");
+#endif
         outputDir = home ? std::string(home) + "/.torch" :
             (zipDataPath.empty() ? dataDir : std::string("."));
     }
@@ -2633,8 +2647,10 @@ bool Engine::init(int argc, char* argv[]) {
 // no window, renderer or audio; the scheduler, the net interface, the
 // server's process list and its connections, and console input on stdin.
 void Engine::runDedicated() {
+#ifndef _WIN32
     const int stdinFlags = fcntl(STDIN_FILENO, F_GETFL, 0);
     if (stdinFlags >= 0) fcntl(STDIN_FILENO, F_SETFL, stdinFlags | O_NONBLOCK);
+#endif
     std::string line;
     double lastFrame = Timer::now();
     while (running && !quitRequested) {
@@ -2649,7 +2665,11 @@ void Engine::runDedicated() {
         RenderModifiers::instance().tick(now, true);
         netInterfaceProcess(now);
         RemoteDebug::process();
+#ifdef _WIN32
+        for (int c; (c = torch_read_stdin()) != EOF;) {
+#else
         for (int c; (c = getchar()) != EOF;) {
+#endif
             if (c != '\n') { line += (char)c; continue; }
             if (scr->ts()) scr->ts()->execute(line, "stdin");
             line.clear();
@@ -2658,7 +2678,9 @@ void Engine::runDedicated() {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         FrameTelemetry::get().frameEnd(Timer::now(), 0.0);
     }
+#ifndef _WIN32
     if (stdinFlags >= 0) fcntl(STDIN_FILENO, F_SETFL, stdinFlags);
+#endif
     running = false;
 }
 #endif

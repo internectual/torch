@@ -33,7 +33,11 @@ private:
 
     UpnpGameBinding binding_;
     int lifetime_ = -1, output_ = -1;
+    #ifdef _WIN32
+    intptr_t worker_ = -1;
+#else
     pid_t worker_ = -1;
+#endif
     double retry_ = 0;
     bool discardLine_ = false;
     std::string pending_, address_;
