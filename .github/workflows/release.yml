@@ -1,0 +1,128 @@
+name: Build and release
+
+on:
+  push:
+    branches: [ci/release-builds]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libglew-dev libopenal-dev \
+            libglu1-mesa-dev libgl1-mesa-dev libvorbis-dev libmpg123-dev \
+            libcurl4-openssl-dev libgsm1-dev zlib1g-dev libzip-dev libsqlite3-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libasound2-dev
+
+      - name: Build SDL3
+        uses: actions/checkout@v4
+        with:
+          repository: libsdl-org/SDL
+          ref: release-3.4.22
+          path: .deps/SDL
+          persist-credentials: false
+
+      - name: Install SDL3
+        run: |
+          cmake -S .deps/SDL -B "$RUNNER_TEMP/sdl-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl" \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_WAYLAND=OFF
+          cmake --build "$RUNNER_TEMP/sdl-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/sdl-build"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/sdl/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/sdl/lib" >> "$GITHUB_ENV"
+
+      - name: Build and package Linux
+        run: |
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib'
+          cmake --build build-release --parallel 2
+          build-release/torch_server --help
+          cmake --install build-release --prefix "$PWD/stage"
+          mkdir -p stage/lib
+          cp -a "$RUNNER_TEMP"/sdl/lib/libSDL3.so* stage/lib/
+          tar -czf torch-linux-x86_64.tar.gz -C stage .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torch-linux-x86_64
+          path: torch-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-glew
+            mingw-w64-ucrt-x86_64-openal
+            mingw-w64-ucrt-x86_64-mpg123
+            mingw-w64-ucrt-x86_64-libvorbis
+            mingw-w64-ucrt-x86_64-libzip
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-gsm
+            mingw-w64-ucrt-x86_64-python
+
+      - name: Build and package Windows
+        run: |
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build-release --parallel 2
+          cmake --install build-release --prefix "$PWD/stage"
+          python scripts/bundle_windows_dlls.py stage/bin
+          cmake -E chdir stage cmake -E tar cf ../torch-windows-x86_64.zip --format=zip .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torch-windows-x86_64
+          path: torch-windows-x86_64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" packages/torch-linux-x86_64.tar.gz \
+            packages/torch-windows-x86_64.zip --verify-tag --generate-notes
