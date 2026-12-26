@@ -1,0 +1,34 @@
+name: Publish updated Torch Linux preview
+on:
+  push:
+    branches: [ci/publish-wonemu]
+    paths: ['.github/workflows/publish-torch-preview.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify Linux build and source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/actions/runs/51903861373" --jq .head_sha)" = 5224d1ce3aba837e3f4fef8bb004c861bb2ba8c4
+          test "$(gh api "repos/$GH_REPO/actions/runs/51903861373/jobs" --jq '.jobs[] | select(.name == "linux") | .conclusion')" = success
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: '51903861373'
+          github-token: ${{ github.token }}
+          name: torch-linux-x86_64
+          path: packages
+      - name: Publish Linux preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create v0.1.0-linux-preview.2 packages/torch-linux-x86_64.tar.gz \
+            --target 5224d1ce3aba837e3f4fef8bb004c861bb2ba8c4 --prerelease \
+            --title "Torch 0.1.0 Linux preview 2" \
+            --notes "Linux build with wonemu 510b0dbe. Torch Windows build remains blocked by POSIX APIs."
