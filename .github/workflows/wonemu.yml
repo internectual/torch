@@ -1,0 +1,109 @@
+name: Standalone wonemu
+
+on:
+  push:
+    branches: [ci/release-builds]
+    tags: ['wonemu-v*']
+    paths:
+      - '.github/workflows/wonemu.yml'
+      - 'scripts/bundle_windows_dlls.py'
+      - 'third_party/wonemu'
+  pull_request:
+    paths:
+      - '.github/workflows/wonemu.yml'
+      - 'scripts/bundle_windows_dlls.py'
+      - 'third_party/wonemu'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libcurl4-openssl-dev libsqlite3-dev
+      - name: Build standalone wonemu
+        run: |
+          cmake -S third_party/wonemu -B build-wonemu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DWONEMU_BUILD_TESTS=OFF
+          cmake --build build-wonemu --parallel 2
+          build-wonemu/wonemu --help
+          mkdir -p stage/bin stage/build stage/python
+          cp build-wonemu/wonemu stage/bin/
+          cp build-wonemu/libwon.so stage/build/
+          cp third_party/wonemu/python/wonemu.py stage/python/
+          cp third_party/wonemu/{README.md,LICENSE} stage/
+          tar -czf wonemu-linux-x86_64.tar.gz -C stage .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wonemu-linux-x86_64
+          path: wonemu-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-python
+      - name: Build standalone wonemu
+        run: |
+          cmake -S third_party/wonemu -B build-wonemu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DWONEMU_BUILD_TESTS=OFF
+          cmake --build build-wonemu --parallel 2
+          build-wonemu/wonemu.exe --help
+          mkdir -p stage/bin stage/build stage/python
+          cp build-wonemu/wonemu.exe stage/bin/
+          cp build-wonemu/*won*.dll stage/build/won.dll
+          cp third_party/wonemu/python/wonemu.py stage/python/
+          cp third_party/wonemu/{README.md,LICENSE} stage/
+          python scripts/bundle_windows_dlls.py stage/bin
+          python scripts/bundle_windows_dlls.py stage/build
+          cmake -E chdir stage cmake -E tar cf ../wonemu-windows-x86_64.zip --format=zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wonemu-windows-x86_64
+          path: wonemu-windows-x86_64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/wonemu-v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish wonemu release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" packages/wonemu-linux-x86_64.tar.gz \
+            packages/wonemu-windows-x86_64.zip --verify-tag --generate-notes
