@@ -44,7 +44,7 @@ pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libavutil 
 find_package(OpenGL REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(CURL REQUIRED)
-find_path(GSM_INCLUDE_DIR NAMES gsm/gsm.h REQUIRED)
+find_path(GSM_INCLUDE_DIR NAMES gsm/gsm.h gsm.h REQUIRED)
 find_library(GSM_LIBRARY NAMES gsm REQUIRED)
 set(TORCH_PLATFORM_LIBRARIES ${CMAKE_DL_LIBS})
 if(UNIX)
