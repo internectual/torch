@@ -126,3 +126,27 @@ jobs:
         run: |
           gh release create "$RELEASE_TAG" packages/torch-linux-x86_64.tar.gz \
             packages/torch-windows-x86_64.zip --verify-tag --generate-notes
+
+  linux-preview:
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/ci/release-builds' && needs.linux.result == 'success' && needs.windows.result == 'failure'
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: torch-linux-x86_64
+          path: packages
+      - name: Publish Linux preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view v0.1.0-linux-preview.1 >/dev/null 2>&1; then
+            echo "Linux preview already exists."
+            exit 0
+          fi
+          gh release create v0.1.0-linux-preview.1 packages/torch-linux-x86_64.tar.gz \
+            --target "$GITHUB_SHA" --prerelease --title "Torch 0.1.0 Linux preview" \
+            --notes "Linux preview from the CI branch. Windows compilation remains blocked by POSIX dependencies in wonemu."
