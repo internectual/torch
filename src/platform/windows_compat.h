@@ -221,6 +221,7 @@ inline int poll(pollfd* fds, unsigned long count, int timeout) {
 }
 #else
 #include <cerrno>
+#include <cstdlib>
 #include <ctime>
 #include <fcntl.h>
 #include <netdb.h>

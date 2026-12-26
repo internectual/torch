@@ -389,6 +389,15 @@ set(CPACK_GENERATOR "TGZ")
 include(CPack)
 
 if(BUILD_TESTING)
+    torch_add_unit_test(torch_platform_test torch_platform tests/platform_portability_test.cpp)
+    if(WIN32)
+        target_include_directories(torch_platform_test PRIVATE src/platform/windows)
+        target_compile_definitions(torch_platform_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(torch_platform_test PRIVATE ws2_32)
+    endif()
+endif()
+
+if(BUILD_TESTING)
 add_test(NAME torch_wonemu_cli
          COMMAND ${CMAKE_SOURCE_DIR}/tests/wonemu_cli_test.sh $<TARGET_FILE:torch_wonemu>)
 
