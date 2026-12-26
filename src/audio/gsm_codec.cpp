@@ -1,6 +1,10 @@
 #include "audio/gsm_codec.h"
 
+#if __has_include(<gsm/gsm.h>)
 #include <gsm/gsm.h>
+#else
+#include <gsm.h>
+#endif
 
 #include <algorithm>
 
