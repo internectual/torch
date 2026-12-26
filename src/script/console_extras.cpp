@@ -4,6 +4,8 @@
 // follows the retail callback (decompiled from tribes2.dynamic); comments name
 // the behavior where it is not obvious.
 #include "script/console_extras.h"
+#include "platform/paths.h"
+#include "platform/process.h"
 #include "script/torquescript.h"
 #include "script/script_engine.h"
 #include "core/console.h"
@@ -502,15 +504,22 @@ void registerConsoleExtras(TorqueScript& ts) {
     // launchDedicatedServer(missionType, map, bots, [pure]): a dedicated
     // server in a terminal window, as retail starts tribes2d.
     ts.registerNative("launchDedicatedServer", [](const Args& a) -> VMValue {
-        char self[4096] = {};
-        const ssize_t n = ::readlink("/proc/self/exe", self, sizeof(self) - 1);
-        if (n <= 0) return VMValue(0);
-        const std::string server = (std::filesystem::path(std::string(self, (size_t)n)).parent_path() /
-                                    "torch_server").string();
+        const auto self = torch_executable_path();
+        if (self.empty()) return VMValue(0);
+        const std::string server = (std::filesystem::path(self).parent_path() /
+#ifdef _WIN32
+                                    "torch_server.exe"
+#else
+                                    "torch_server"
+#endif
+                                   ).string();
         const std::string type = arg(a, 0), map = arg(a, 1);
         Console::instance().printf(LogLevel::Info,
             "** launching dedicated server - command line = \"%s -mission %s %s\" **",
             server.c_str(), map.c_str(), type.c_str());
+#ifdef _WIN32
+        return VMValue(torch_spawn({server, "-mission", map, type}, false) == 0 ? 1 : 0);
+#else
         const pid_t pid = fork();
         if (pid != 0) return VMValue(pid != -1 ? 1 : 0);
         setsid();
@@ -519,6 +528,7 @@ void registerConsoleExtras(TorqueScript& ts) {
                    map.c_str(), type.c_str(), (char*)nullptr);
         execl(server.c_str(), server.c_str(), "-mission", map.c_str(), type.c_str(), (char*)nullptr);
         _exit(255);
+#endif
     });
     ts.registerNative("pushServerAddress", [](const Args& a) -> VMValue {
         if (!Engine::instance().net) return VMValue("");

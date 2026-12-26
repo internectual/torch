@@ -1,3 +1,4 @@
+#include "platform/windows_compat.h"
 #include "script/remote_link.h"
 
 #include <algorithm>
@@ -63,7 +64,7 @@ struct Link {
     explicit Link(Interface kind) : protocol(kind) {}
 
     void closeSocket() {
-        if (fd >= 0) close(fd);
+        if (fd >= 0) torch_close_socket(fd);
         fd = -1;
     }
 
@@ -131,9 +132,9 @@ struct Link {
         closeSocket();
         for (; nextAddress < addresses.size();) {
             const Address& address = addresses[nextAddress++];
-            fd = socket(address.family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            fd = torch_socket(address.family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             if (fd < 0) continue;
-            const int result = connect(fd, reinterpret_cast<const sockaddr*>(&address.addr), address.length);
+            const int result = torch_connect(fd, reinterpret_cast<const sockaddr*>(&address.addr), address.length);
             if (result == 0) { connected(); return; }
             if (errno == EINPROGRESS) { state = State::Connecting; return; }
             closeSocket();
@@ -235,14 +236,14 @@ struct Link {
             if (poll(&p, 1, 0) <= 0) return;
             int error = 0;
             socklen_t size = sizeof(error);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error != 0) {
+            if (torch_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error != 0) {
                 tryNext();
                 if (state == State::Connecting) return;
             } else connected();
         }
         if (fd < 0) return;
         if (!outgoing.empty()) {
-            const ssize_t n = send(fd, outgoing.data(), outgoing.size(), MSG_NOSIGNAL);
+            const ssize_t n = torch_send(fd, outgoing.data(), outgoing.size(), MSG_NOSIGNAL);
             if (n > 0) outgoing.erase(0, static_cast<size_t>(n));
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 stop("Connection closed");
@@ -251,7 +252,7 @@ struct Link {
         }
         for (int remaining = 16; remaining > 0 && fd >= 0; --remaining) {
             char bytes[4096];
-            const ssize_t n = recv(fd, bytes, sizeof(bytes), 0);
+            const ssize_t n = torch_recv(fd, bytes, sizeof(bytes), 0);
             if (n > 0) consume(bytes, static_cast<size_t>(n));
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 if (!incoming.empty() && state == State::Ready) addLine(incoming);

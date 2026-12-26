@@ -9,7 +9,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include "platform/paths.h"
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <unistd.h>
 
 namespace MemPatch {
@@ -30,6 +33,7 @@ std::string lower(std::string s) {
     return s;
 }
 
+#ifndef _WIN32
 // The protection of the mapping that wholly contains [address, address+length),
 // from /proc/self/maps. Returns false when the range isn't one readable mapping.
 bool mappingProtection(uintptr_t address, size_t length, int& protection) {
@@ -96,6 +100,15 @@ int write(uintptr_t address, const std::vector<uint8_t>& bytes, const char*& fai
     }
     return 1;
 }
+
+#else
+// Windows builds refuse raw memory writes until the platform implementation
+// has been independently validated.
+int write(uintptr_t, const std::vector<uint8_t>&, const char*& failure) {
+    failure = "memory patching is unavailable on Windows";
+    return 0;
+}
+#endif
 
 void report(const char* reason, const std::string& digest) {
     if (digest.empty())
@@ -175,7 +188,7 @@ const std::string& executableHash() {
     // The running image, not argv[0]: symlinks and the working directory can't
     // pick a different file. The executable can't change under the process.
     static const std::string digest = [] {
-        std::ifstream exe("/proc/self/exe", std::ios::binary);
+        std::ifstream exe(torch_executable_path(), std::ios::binary);
         if (!exe) return std::string();
         won::Bytes data((std::istreambuf_iterator<char>(exe)), std::istreambuf_iterator<char>());
         if (exe.bad()) return std::string();

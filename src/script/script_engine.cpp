@@ -1,3 +1,5 @@
+#include "platform/windows_compat.h"
+#include "platform/process.h"
 #include "script/script_engine.h"
 #include "script/retail_commands.h"
 #include "script/remote_debug.h"
@@ -158,11 +160,11 @@ enum class TcpConnectAttempt { Failed, Connecting, Connected };
 TcpConnectAttempt beginNextTcpConnection(ScriptTcpObjectState& state) {
     while (state.nextAddress<state.resolvedAddresses.size()) {
         const TcpResolvedAddress& address=state.resolvedAddresses[state.nextAddress++];
-        const int fd=::socket(address.family,address.type,address.protocol);
+        const int fd=torch_socket(address.family,address.type,address.protocol);
         if (fd<0) continue;
-        const int oldFlags=fcntl(fd,F_GETFL,0);
-        if (oldFlags<0||fcntl(fd,F_SETFL,oldFlags|O_NONBLOCK)<0) { ::close(fd); continue; }
-        const int result=::connect(fd,(const sockaddr*)&address.address,address.length);
+        const int oldFlags=torch_socket_fcntl(fd,F_GETFL,0);
+        if (oldFlags<0||torch_socket_fcntl(fd,F_SETFL,oldFlags|O_NONBLOCK)<0) { torch_close_socket(fd); continue; }
+        const int result=torch_connect(fd,(const sockaddr*)&address.address,address.length);
         if (result==0) {
             state.socket=fd; state.connected=true; state.connecting=false;
             return TcpConnectAttempt::Connected;
@@ -171,13 +173,13 @@ TcpConnectAttempt beginNextTcpConnection(ScriptTcpObjectState& state) {
             state.socket=fd; state.connected=false; state.connecting=true;
             return TcpConnectAttempt::Connecting;
         }
-        ::close(fd);
+        torch_close_socket(fd);
     }
     return TcpConnectAttempt::Failed;
 }
 bool flushNativeTcp(ScriptTcpObjectState& state) {
     while (!state.outgoing.empty()&&state.socket>=0) {
-        const ssize_t sent=::send(state.socket,state.outgoing.data(),state.outgoing.size(),MSG_NOSIGNAL);
+        const ssize_t sent=torch_send(state.socket,state.outgoing.data(),state.outgoing.size(),MSG_NOSIGNAL);
         if (sent>0) state.outgoing.erase(0,(size_t)sent);
         else if (sent<0&&errno==EINTR) continue;
         else if (sent<0&&(errno==EAGAIN||errno==EWOULDBLOCK)) return true;
@@ -2097,8 +2099,8 @@ bool ScriptEngine::deleteScriptObject(const std::string& name) {
     const std::string tcpKey=lowerName(object->name.empty()?std::to_string(object->id):object->name);
     auto tcp=s_tcpObjectStates.find(tcpKey);
     if (tcp!=s_tcpObjectStates.end()) {
-        if (tcp->second.socket>=0) ::close(tcp->second.socket);
-        if (tcp->second.listener>=0) ::close(tcp->second.listener);
+        if (tcp->second.socket>=0) torch_close_socket(tcp->second.socket);
+        if (tcp->second.listener>=0) torch_close_socket(tcp->second.listener);
         s_tcpObjectStates.erase(tcp);
     }
     s_httpObjectRequests.erase(tcpKey);
@@ -2417,12 +2419,9 @@ bool ScriptEngine::init() {
         // Remove leading "./" if present
         if (path.size() >= 2 && path[0] == '.' && path[1] == '/')
             path = path.substr(2);
-        char* resolved = realpath(path.c_str(), nullptr);
-        if (resolved) {
-            std::string result(resolved);
-            free(resolved);
-            return VMValue(result);
-        }
+        std::error_code resolveError;
+        const auto resolved = std::filesystem::canonical(path, resolveError);
+        if (!resolveError) return VMValue(resolved.string());
         // Fallback: prepend working directory
         char* cwd = getcwd(nullptr, 0);
         if (cwd) {
@@ -5058,6 +5057,11 @@ bool ScriptEngine::init() {
                 return VMValue(0);
             }
         }
+#ifdef _WIN32
+        const int spawnResult = 0;
+        const int waitResult = 0;
+        const int status = torch_spawn({cmd, compilerScript, tmpPath, dsoPath, target}, true);
+#else
         std::vector<char*> compilerArgv;
         compilerArgv.push_back(const_cast<char*>(cmd.c_str()));
         compilerArgv.push_back(const_cast<char*>(compilerScript.c_str()));
@@ -5070,6 +5074,7 @@ bool ScriptEngine::init() {
                                              compilerArgv.data(), environ);
         int status = 0;
         const int waitResult = spawnResult == 0 ? waitpid(pid, &status, 0) : -1;
+#endif
         unlink(tmpPath.c_str());
         if (spawnResult != 0 || waitResult < 0 || !WIFEXITED(status) ||
             WEXITSTATUS(status) != 0 || !std::filesystem::exists(dsoPath))
@@ -7485,8 +7490,8 @@ bool ScriptEngine::init() {
         }
         auto old=s_tcpObjectStates.find(key);
         if (old!=s_tcpObjectStates.end()) {
-            if (old->second.socket>=0) ::close(old->second.socket);
-            if (old->second.listener>=0) ::close(old->second.listener);
+            if (old->second.socket>=0) torch_close_socket(old->second.socket);
+            if (old->second.listener>=0) torch_close_socket(old->second.listener);
             s_tcpObjectStates.erase(old);
         }
         ScriptTcpObjectState state;
@@ -7516,20 +7521,20 @@ bool ScriptEngine::init() {
         if (port<1||port>65535) return VMValue("");
         auto old=s_tcpObjectStates.find(key);
         if (old!=s_tcpObjectStates.end()) {
-            if (old->second.socket>=0) ::close(old->second.socket);
-            if (old->second.listener>=0) ::close(old->second.listener);
+            if (old->second.socket>=0) torch_close_socket(old->second.socket);
+            if (old->second.listener>=0) torch_close_socket(old->second.listener);
             s_tcpObjectStates.erase(old);
         }
-        const int fd=::socket(AF_INET,SOCK_STREAM,0);
+        const int fd=torch_socket(AF_INET,SOCK_STREAM,0);
         if (fd<0) return VMValue("");
-        int reuse=1; setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+        int reuse=1; torch_setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
         sockaddr_in address{}; address.sin_family=AF_INET; address.sin_addr.s_addr=htonl(INADDR_ANY);
         address.sin_port=htons((uint16_t)port);
         if (::bind(fd,(sockaddr*)&address,sizeof(address))<0||::listen(fd,8)<0) {
-            ::close(fd); dispatchTcpCallback(object,"onListenFailed"); return VMValue("");
+            torch_close_socket(fd); dispatchTcpCallback(object,"onListenFailed"); return VMValue("");
         }
-        const int flags=fcntl(fd,F_GETFL,0);
-        if (flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) { ::close(fd); return VMValue(""); }
+        const int flags=torch_socket_fcntl(fd,F_GETFL,0);
+        if (flags<0||torch_socket_fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) { torch_close_socket(fd); return VMValue(""); }
         ScriptTcpObjectState state; state.listener=fd;
         s_tcpObjectStates[key]=std::move(state);
         return VMValue("");
@@ -7545,7 +7550,7 @@ bool ScriptEngine::init() {
         if (it->second.connecting) return VMValue("");
         if (!flushNativeTcp(it->second)) {
             const std::string object=args[0].toString();
-            ::close(it->second.socket);
+            torch_close_socket(it->second.socket);
             const bool listening=it->second.listener>=0;
             it->second.socket=-1; it->second.connected=false; it->second.outgoing.clear();
             if (!listening) s_tcpObjectStates.erase(it);
@@ -7559,8 +7564,8 @@ bool ScriptEngine::init() {
         auto it=s_tcpObjectStates.find(key);
         if (it!=s_tcpObjectStates.end()) {
             const bool wasConnected=it->second.connected;
-            if (it->second.socket>=0) ::close(it->second.socket);
-            if (it->second.listener>=0) ::close(it->second.listener);
+            if (it->second.socket>=0) torch_close_socket(it->second.socket);
+            if (it->second.listener>=0) torch_close_socket(it->second.listener);
             s_tcpObjectStates.erase(it);
             if (wasConnected) dispatchTcpCallback(object,"onDisconnect");
         }
@@ -14292,8 +14297,8 @@ void ScriptEngine::shutdown() {
     s_fileObjectStates.clear();
     for (auto& [key,state]:s_tcpObjectStates) {
         (void)key;
-        if (state.socket>=0) ::close(state.socket);
-        if (state.listener>=0) ::close(state.listener);
+        if (state.socket>=0) torch_close_socket(state.socket);
+        if (state.listener>=0) torch_close_socket(state.listener);
     }
     s_tcpObjectStates.clear();
     delete tsInstance;
@@ -14394,7 +14399,7 @@ void ScriptEngine::processNetworkObjects() {
             }
             if (attempt==TcpConnectAttempt::Connected) {
                 if (!flushNativeTcp(it->second)) {
-                    ::close(it->second.socket);
+                    torch_close_socket(it->second.socket);
                     s_tcpObjectStates.erase(it);
                     if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
                     continue;
@@ -14408,8 +14413,8 @@ void ScriptEngine::processNetworkObjects() {
             pollfd connecting{it->second.socket,(short)(POLLOUT|POLLERR|POLLHUP),0};
             if (::poll(&connecting,1,0)<=0) continue;
             int socketError=0; socklen_t errorSize=sizeof(socketError);
-            if (getsockopt(it->second.socket,SOL_SOCKET,SO_ERROR,&socketError,&errorSize)<0||socketError!=0) {
-                ::close(it->second.socket);
+            if (torch_getsockopt(it->second.socket,SOL_SOCKET,SO_ERROR,&socketError,&errorSize)<0||socketError!=0) {
+                torch_close_socket(it->second.socket);
                 it->second.socket=-1;
                 it->second.connecting=false;
                 const TcpConnectAttempt retry=beginNextTcpConnection(it->second);
@@ -14420,7 +14425,7 @@ void ScriptEngine::processNetworkObjects() {
                 }
                 if (retry==TcpConnectAttempt::Connecting) continue;
                 if (!flushNativeTcp(it->second)) {
-                    ::close(it->second.socket);
+                    torch_close_socket(it->second.socket);
                     s_tcpObjectStates.erase(it);
                     if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
                     continue;
@@ -14430,7 +14435,7 @@ void ScriptEngine::processNetworkObjects() {
                 it->second.connecting=false;
                 it->second.connected=true;
                 if (!flushNativeTcp(it->second)) {
-                    ::close(it->second.socket);
+                    torch_close_socket(it->second.socket);
                     s_tcpObjectStates.erase(it);
                     if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnectFailed");
                     continue;
@@ -14444,9 +14449,9 @@ void ScriptEngine::processNetworkObjects() {
             pollfd listener{it->second.listener,POLLIN,0};
             if (::poll(&listener,1,0)>0&&(listener.revents&POLLIN)) {
                 sockaddr_storage address{}; socklen_t length=sizeof(address);
-                const int accepted=::accept(it->second.listener,(sockaddr*)&address,&length);
+                const int accepted=torch_accept(it->second.listener,(sockaddr*)&address,&length);
                 if (accepted>=0) {
-                    const int flags=fcntl(accepted,F_GETFL,0); fcntl(accepted,F_SETFL,flags|O_NONBLOCK);
+                    const int flags=torch_socket_fcntl(accepted,F_GETFL,0); torch_socket_fcntl(accepted,F_SETFL,flags|O_NONBLOCK);
                     it->second.socket=accepted; it->second.connected=true; it->second.pending.clear();
                     if (ScriptObject* object=findObject(key.c_str())) call(object->name,"onConnect");
                 }
@@ -14465,7 +14470,7 @@ void ScriptEngine::processNetworkObjects() {
         } else
         while (true) {
             char buffer[4096];
-            const ssize_t amount=::recv(it->second.socket,buffer,sizeof(buffer),0);
+            const ssize_t amount=torch_recv(it->second.socket,buffer,sizeof(buffer),0);
             if (amount>0) {
                 it->second.pending.append(buffer,(size_t)amount);
                 if (it->second.pending.size()>1024u*1024u) { disconnected=true; break; }
@@ -14490,7 +14495,7 @@ void ScriptEngine::processNetworkObjects() {
         if (it==s_tcpObjectStates.end()) continue;
         if (disconnected||(socket.revents&(POLLHUP|POLLERR|POLLNVAL))) {
             const std::string objectName=findObject(key.c_str())?findObject(key.c_str())->name:key;
-            if (it->second.socket>=0) ::close(it->second.socket);
+            if (it->second.socket>=0) torch_close_socket(it->second.socket);
             it->second.socket=-1; it->second.connected=false; it->second.pending.clear(); it->second.outgoing.clear();
             if (it->second.listener<0) s_tcpObjectStates.erase(it);
             call(objectName,"onDisconnect");

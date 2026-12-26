@@ -51,7 +51,17 @@ if(UNIX)
     list(APPEND TORCH_PLATFORM_LIBRARIES m)
 endif()
 
+function(torch_configure_platform target)
+    if(WIN32)
+        target_include_directories(${target} PRIVATE src/platform/windows)
+        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_compile_options(${target} PRIVATE "SHELL:-include ${CMAKE_SOURCE_DIR}/src/platform/windows_compat.h")
+        target_link_libraries(${target} PRIVATE ws2_32 advapi32)
+    endif()
+endfunction()
+
 function(torch_link_engine_dependencies target)
+    torch_configure_platform(${target})
     target_link_libraries(${target} PRIVATE
         torch_won
         torch_reshadefx
@@ -174,6 +184,14 @@ set(TORCH_FILESYSTEM_TEST_SOURCES
     src/fs/vl2_archive.cpp
 )
 
+if(WIN32)
+    set(TORCH_UPNP_SOURCE src/net/upnp_hosting_windows.cpp)
+    set(TORCH_CREDENTIAL_SOURCE src/won/credential_store_windows.cpp)
+else()
+    set(TORCH_UPNP_SOURCE src/net/upnp_hosting.cpp)
+    set(TORCH_CREDENTIAL_SOURCE src/won/credential_store.cpp)
+endif()
+
 set(TORCH_ENGINE_SOURCES
     src/vision/vision_host.cpp
     src/vision/vision_feed.cpp
@@ -228,7 +246,7 @@ set(TORCH_ENGINE_SOURCES
     src/sim/force_field.cpp
     src/sim/projectile_aim.cpp
     src/sim/net_interface.cpp
-    src/net/upnp_hosting.cpp
+    ${TORCH_UPNP_SOURCE}
     src/sim/game_connection.cpp
     src/sim/path_manager.cpp
     src/sim/net_object.cpp
@@ -338,10 +356,14 @@ set(WONEMU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/wonemu)
 
 add_library(torch_won STATIC
-    src/won/credential_store.cpp
+    ${TORCH_CREDENTIAL_SOURCE}
     src/won/won_runtime.cpp
     src/won/won_natives.cpp)
 target_include_directories(torch_won PUBLIC src)
+if(WIN32)
+    target_compile_definitions(torch_won PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(torch_won PRIVATE advapi32)
+endif()
 target_link_libraries(torch_won PUBLIC won)
 
 add_executable(torch_wonemu third_party/wonemu/src/wonemu_main.cpp)
@@ -869,4 +891,9 @@ if(BUILD_TESTING)
         POSTFX_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/postfx")
 
     torch_add_unit_test(torch_postfx_preset_test torch_postfx_preset tests/postfx_preset_test.cpp)
+endif()
+
+
+if(MINGW)
+    target_compile_options(torch_reshadefx PRIVATE -fno-char8_t)
 endif()

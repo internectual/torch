@@ -1,0 +1,52 @@
+name: Windows port validation
+on:
+  push:
+    branches: [ci/torch-windows-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-glew
+            mingw-w64-ucrt-x86_64-openal
+            mingw-w64-ucrt-x86_64-mpg123
+            mingw-w64-ucrt-x86_64-libvorbis
+            mingw-w64-ucrt-x86_64-libzip
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-gsm
+            mingw-w64-ucrt-x86_64-python
+      - name: Build with complete diagnostics
+        run: |
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          ninja -C build-release -j 2 -k 0
+      - name: Package
+        run: |
+          build-release/torch_server.exe --help
+          cmake --install build-release --prefix "$PWD/stage"
+          python scripts/bundle_windows_dlls.py stage/bin
+          cmake -E chdir stage cmake -E tar cf ../torch-windows-x86_64.zip --format=zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torch-windows-x86_64
+          path: torch-windows-x86_64.zip
+          if-no-files-found: error

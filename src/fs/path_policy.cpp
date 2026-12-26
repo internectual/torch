@@ -43,7 +43,7 @@ bool safeOutputPath(const char* root, const char* logicalName, std::string& resu
     const std::filesystem::path rootPath = std::filesystem::weakly_canonical(root, error);
     if (error) return false;
     const std::filesystem::path candidate = rootPath / logicalName;
-    if (!staysWithinRoot(rootPath.c_str(), candidate.c_str())) return false;
+    if (!staysWithinRoot(rootPath.string().c_str(), candidate.string().c_str())) return false;
     result = candidate.string();
     return true;
 }
