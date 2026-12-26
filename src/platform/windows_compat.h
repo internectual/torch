@@ -9,6 +9,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// Legacy Windows macros collide with ordinary C++ identifiers.
+#undef near
+#undef far
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -73,6 +76,21 @@ inline int setenv(const char* name, const char* value, int overwrite) {
     if (!overwrite && std::getenv(name)) return 0;
     return _putenv_s(name, value);
 }
+inline int torch_mkstemp(char* name) {
+    const size_t length = std::strlen(name);
+    if (length < 6 || std::strcmp(name + length - 6, "XXXXXX")) { errno = EINVAL; return -1; }
+    static volatile LONG sequence = 0;
+    static constexpr char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        unsigned long long value = GetTickCount64() ^ (static_cast<unsigned long long>(GetCurrentProcessId()) << 24) ^
+                                   static_cast<unsigned long>(InterlockedIncrement(&sequence));
+        for (size_t i = 0; i < 6; ++i) { name[length - 1 - i] = alphabet[value % 62]; value /= 62; }
+        const int fd = _open(name, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+        if (fd >= 0 || errno != EEXIST) return fd;
+    }
+    errno = EEXIST;
+    return -1;
+}
 inline std::string torchExecutablePath() {
     std::vector<char> buffer(1024);
     for (;;) {
@@ -102,6 +120,10 @@ inline bool torchWinsockReady() {
     };
     static Startup startup;
     return startup.ready;
+}
+inline int torch_getaddrinfo(const char* host, const char* service, const addrinfo* hints, addrinfo** result) {
+    if (!torchWinsockReady()) return EAI_FAIL;
+    return ::getaddrinfo(host, service, hints, result);
 }
 inline int torchSocketHandle(SOCKET s) {
     if (s == INVALID_SOCKET) { errno = torchSocketError(); return -1; }
@@ -205,6 +227,10 @@ inline int poll(pollfd* fds, unsigned long count, int timeout) {
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+inline int torch_mkstemp(char* name) { return ::mkstemp(name); }
+inline int torch_getaddrinfo(const char* host, const char* service, const addrinfo* hints, addrinfo** result) {
+    return ::getaddrinfo(host, service, hints, result);
+}
 inline int torch_wake_pair(int fds[2]) { return ::pipe(fds); }
 inline ssize_t torch_wake_read(int fd, void* data, size_t n) { return ::read(fd, data, n); }
 inline ssize_t torch_wake_write(int fd, const void* data, size_t n) { return ::write(fd, data, n); }

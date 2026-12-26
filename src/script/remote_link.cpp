@@ -36,7 +36,7 @@ std::vector<Address> resolve(const std::string& host, int port) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_NUMERICSERV;
     const std::string service = std::to_string(port);
-    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) return {};
+    if (torch_getaddrinfo(host.c_str(), service.c_str(), &hints, &result) != 0) return {};
     std::vector<Address> addresses;
     for (auto* p = result; p; p = p->ai_next) {
         if (p->ai_addrlen > sizeof(sockaddr_storage)) continue;

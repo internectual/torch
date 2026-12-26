@@ -172,14 +172,14 @@ bool stringToAddress(std::string text, Address& out) {
         address.ip = htonl(INADDR_BROADCAST);
     } else {
         in_addr parsed{};
-        if (inet_aton(host.c_str(), &parsed)) {
+        if (inet_pton(AF_INET, host.c_str(), &parsed) == 1) {
             address.ip = parsed.s_addr;
         } else {
             addrinfo hints{};
             hints.ai_family = AF_INET;
             hints.ai_socktype = SOCK_DGRAM;
             addrinfo* result = nullptr;
-            if (host.empty() || getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return false;
+            if (host.empty() || torch_getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return false;
             address.ip = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr.s_addr;
             freeaddrinfo(result);
         }

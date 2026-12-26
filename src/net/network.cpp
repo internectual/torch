@@ -330,7 +330,7 @@ bool Connection::connect(const char* host, uint16_t port) {
     hints.ai_socktype = SOCK_DGRAM;
     addrinfo* resolved = nullptr;
     const std::string service = std::to_string(port);
-    if (getaddrinfo(host, service.c_str(), &hints, &resolved) != 0 || !resolved) {
+    if (torch_getaddrinfo(host, service.c_str(), &hints, &resolved) != 0 || !resolved) {
         Console::instance().printf(LogLevel::Error, "Cannot resolve: %s", host);
         torch_close_socket(impl->sock);
         impl->sock = -1;
@@ -1656,7 +1656,7 @@ void NetworkManager::queryMasterResults(const std::string& body, bool matchBuild
         hints.ai_socktype = SOCK_DGRAM;
         addrinfo* resultAddr = nullptr;
         const std::string service = std::to_string(port);
-        if (getaddrinfo(host.c_str(), service.c_str(), &hints, &resultAddr) != 0 || !resultAddr)
+        if (torch_getaddrinfo(host.c_str(), service.c_str(), &hints, &resultAddr) != 0 || !resultAddr)
             continue;
         auto* target = reinterpret_cast<sockaddr_in*>(resultAddr->ai_addr);
         impl->queryTargets.push_back(*target);
@@ -1704,7 +1704,7 @@ void NetworkManager::querySingleServer(const char* address) {
     hints.ai_socktype = SOCK_DGRAM;
     addrinfo* resolved = nullptr;
     const std::string service = std::to_string(port);
-    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved) != 0 || !resolved)
+    if (torch_getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved) != 0 || !resolved)
         return;
     const auto packet = V12::buildGameQuery(V12::OobGamePingRequest, 0, 0);
     impl->queryTargets.clear();

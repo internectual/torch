@@ -382,7 +382,7 @@ int64_t FileSystem::fileModifyTime(const char* path) const {
         std::string resolved;
         if (!resolveExtractedPath(root, path, resolved)) continue;
         const auto file = fs::path(resolved);
-        if (!TorchPath::staysWithinRoot(root.c_str(), file.c_str()) || !fs::is_regular_file(file)) continue;
+        if (!TorchPath::staysWithinRoot(root.c_str(), file.string().c_str()) || !fs::is_regular_file(file)) continue;
         std::error_code error;
         const auto stamp = fs::last_write_time(file, error);
         if (error) continue;

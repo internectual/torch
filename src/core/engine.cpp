@@ -534,10 +534,8 @@ bool Engine::init(int argc, char* argv[]) {
     std::string configPath = "torch.cfg";
     g_configPath = configPath;
     if (argc > 0) {
-        std::string exePath = argv[0];
-        auto sl = exePath.rfind('/');
-        if (sl != std::string::npos)
-            exeDir = exePath.substr(0, sl);
+        const auto executable = torch_executable_path();
+        if (!executable.empty()) exeDir = std::filesystem::path(executable).parent_path().string();
     }
     {
         std::ifstream cfg("torch.cfg");
@@ -637,6 +635,9 @@ bool Engine::init(int argc, char* argv[]) {
     auto expandHome = [](std::string& p) {
         if (!p.empty() && p[0] == '~') {
             const char* home = getenv("HOME");
+#ifdef _WIN32
+            if (!home || !*home) home = getenv("USERPROFILE");
+#endif
             if (home) p = std::string(home) + p.substr(1);
         }
     };
@@ -772,6 +773,9 @@ bool Engine::init(int argc, char* argv[]) {
     }
     if (outputDir.empty()) {
         const char* home = getenv("HOME");
+#ifdef _WIN32
+        if (!home || !*home) home = getenv("USERPROFILE");
+#endif
         outputDir = home ? std::string(home) + "/.torch" :
             (zipDataPath.empty() ? dataDir : std::string("."));
     }

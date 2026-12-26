@@ -3402,7 +3402,7 @@ bool ScriptEngine::init() {
                 auto slash = fullPath.rfind('/');
                 if (slash != std::string::npos) {
                     std::string dir = fullPath.substr(0, slash);
-                    struct stat st; if (stat(dir.c_str(), &st) != 0) mkdir(dir.c_str(), 0755);
+                    std::error_code directoryError; std::filesystem::create_directory(dir, directoryError);
                 }
                 FILE* f = fopen(fullPath.c_str(), "w");
                 if (f) { fwrite(dit->second.str.data(), 1, dit->second.str.size(), f); fclose(f); }
@@ -7499,7 +7499,7 @@ bool ScriptEngine::init() {
             TcpResolveResult resolved;
             addrinfo hints{}; hints.ai_family=AF_UNSPEC; hints.ai_socktype=SOCK_STREAM;
             addrinfo* result=nullptr;
-            resolved.error=getaddrinfo(host.c_str(),service.c_str(),&hints,&result);
+            resolved.error=torch_getaddrinfo(host.c_str(),service.c_str(),&hints,&result);
             for (addrinfo* entry=result;entry;entry=entry->ai_next) {
                 if (entry->ai_addrlen>sizeof(sockaddr_storage)) continue;
                 TcpResolvedAddress address;
@@ -13349,7 +13349,7 @@ bool ScriptEngine::init() {
         auto slash = fullPath.rfind('/');
         if (slash != std::string::npos) {
             std::string dir = fullPath.substr(0, slash);
-            struct stat st; if (stat(dir.c_str(), &st) != 0) mkdir(dir.c_str(), 0755);
+            std::error_code directoryError; std::filesystem::create_directory(dir, directoryError);
         }
         FILE* f = fopen(fullPath.c_str(), append ? "a" : "w");
         if (!f) return 0;
