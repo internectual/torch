@@ -29,7 +29,12 @@ pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 pkg_check_modules(GLEW REQUIRED IMPORTED_TARGET glew)
 pkg_check_modules(OpenAL REQUIRED IMPORTED_TARGET openal)
 pkg_check_modules(MPG123 REQUIRED IMPORTED_TARGET libmpg123)
-pkg_check_modules(GLU REQUIRED IMPORTED_TARGET glu)
+if(WIN32)
+    set(TORCH_GLU_TARGET glu32)
+else()
+    pkg_check_modules(GLU REQUIRED IMPORTED_TARGET glu)
+    set(TORCH_GLU_TARGET PkgConfig::GLU)
+endif()
 pkg_check_modules(LIBZIP REQUIRED IMPORTED_TARGET libzip)
 pkg_check_modules(WEBP QUIET IMPORTED_TARGET libwebp)
 find_path(KTX_INCLUDE_DIR NAMES ktx.h)
@@ -41,6 +46,10 @@ find_package(ZLIB REQUIRED)
 find_package(CURL REQUIRED)
 find_path(GSM_INCLUDE_DIR NAMES gsm/gsm.h REQUIRED)
 find_library(GSM_LIBRARY NAMES gsm REQUIRED)
+set(TORCH_PLATFORM_LIBRARIES ${CMAKE_DL_LIBS})
+if(UNIX)
+    list(APPEND TORCH_PLATFORM_LIBRARIES m)
+endif()
 
 function(torch_link_engine_dependencies target)
     target_link_libraries(${target} PRIVATE
@@ -51,13 +60,12 @@ function(torch_link_engine_dependencies target)
         PkgConfig::SDL3
         PkgConfig::GLEW
         PkgConfig::OpenAL
-        PkgConfig::GLU
+        ${TORCH_GLU_TARGET}
         CURL::libcurl
         vorbisfile vorbis PkgConfig::MPG123
         PkgConfig::LIBZIP
         ${GSM_LIBRARY}
-        m
-        dl
+        ${TORCH_PLATFORM_LIBRARIES}
     )
     if(FFMPEG_FOUND)
         target_compile_definitions(${target} PRIVATE TORCH_HAVE_FFMPEG=1)
