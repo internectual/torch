@@ -11,9 +11,9 @@ toolchain_bin = Path(sys.executable).resolve().parent
 system_dir = Path(os.environ["SystemRoot"]) / "System32"
 libraries = {p.name.lower(): p for p in toolchain_bin.glob("*.dll")}
 system_libraries = {p.name.lower() for p in system_dir.glob("*.dll")}
-pending = list(destination.glob("*.exe"))
+pending = list(destination.glob("*.exe")) + list(destination.glob("*.dll"))
 if not pending:
-    raise SystemExit("No installed executables found")
+    raise SystemExit("No installed executables or DLLs found")
 seen = set()
 while pending:
     binary = pending.pop()
