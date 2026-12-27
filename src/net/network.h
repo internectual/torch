@@ -54,7 +54,7 @@ public:
     Connection();
     ~Connection();
 
-    bool connect(const char* host, uint16_t port);
+    bool connect(const char* host, uint16_t port, std::string expectedMeshPeer = {});
     void resetProtocolEpoch();
     void disconnect();
     void update();
@@ -230,6 +230,8 @@ public:
         // 0x02 password, 0x04 Linux, 0x08 tournament mode, 0x10 no smurfs, 0x20 team damage, 0x80 high visibility.
         std::string infoText;      // the server's $Host::Info
         std::string statusString;  // its team and player roster (getServerStatusString), as sent
+        std::string meshPeerId;    // authenticated owner of a P2P-advertised server, if known
+        bool meshOwnerAmbiguous = false;
         // Where the server's info stands, as the browser's info window shows it.
         enum class Query : uint8_t { New, Querying, Responded, Updating, TimedOut };
         Query query = Query::New;
@@ -247,6 +249,15 @@ public:
     // matchBuild: hide servers on another build, the browser's "Current Version" filter
     // (query flag 0x80); LAN and HTTP lists always match since only this build can be joined.
     void queryMasterResults(const std::string& body, bool matchBuild = true);
+    void setMeshServerOwners(std::map<std::string, std::string> owners) { meshOwners_ = std::move(owners); }
+    std::string meshOwnerForAddress(const std::string& address) const {
+        const auto it = meshOwners_.find(address);
+        return it == meshOwners_.end() ? std::string() : it->second;
+    }
+    bool meshOwnerIsAmbiguous(const std::string& address) const {
+        const auto it = meshOwners_.find(address);
+        return it != meshOwners_.end() && it->second.empty();
+    }
     void querySingleServer(const char* address);
     // A LAN, master or single-server query is in progress.
     bool isQuerying() const;
@@ -261,5 +272,6 @@ private:
     struct Impl;
     Impl* impl;
     std::vector<ServerInfo> servers;
+    std::map<std::string, std::string> meshOwners_;
     std::function<void()> serverListCb;
 };

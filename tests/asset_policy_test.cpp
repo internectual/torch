@@ -63,6 +63,10 @@ int main() {
     assert(!isOriginalRuntimePath("shapes/borg19.tree.json"));
 
     assert(!isOriginalRuntimePath("shapes/bioderm_light.glb"));
+    assert(isOriginalRuntimePath("@weapon_disc.dts/weapon_disc.glb"));
+    assert(isOriginalRuntimePath("shapes/@oldwoodbranch2c.dts/oldwoodbranch2c.glb"));
+    assert(!isOriginalRuntimePath("@weapon_disc.dts/unrelated.glb"));
+    assert(!isOriginalRuntimePath("converted/@weapon_disc.dts/weapon_disc.glb"));
     assert(!isOriginalRuntimePath("generated/font.ttf"));
     assert(!isOriginalRuntimePath("cache/converted.mesh"));
 

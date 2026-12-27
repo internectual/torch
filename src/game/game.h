@@ -952,7 +952,7 @@ public:
     // demoParser->getGhostResets() the demo world was built at.
     int demoWorldGhostResets = -1;
     // Watch a retail server as an anonymous observer.
-    void connectToServer(const char* host, uint16_t port);
+    void connectToServer(const char* host, uint16_t port, std::string expectedMeshPeer = {});
     bool playDemo(const char* path);
     void stopDemoPlayback();
     // The local client of the in-process retail server (localConnect): the

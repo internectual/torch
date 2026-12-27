@@ -1,4 +1,5 @@
 #include "core/frame_telemetry.h"
+#include "won/game_mesh_auth.h"
 #include "sim/game_connection.h"
 #include "core/engine.h"
 #include "render/renderer.h"
@@ -848,7 +849,7 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
         for (bool& trigger : move.trigger) trigger = stream.readFlag();
         if ((int)i < skip) continue;
         move.id = start + i;
-        moves.push_back(move);
+        if (!meshAdmissionPending) moves.push_back(move);
         ++lastMoveAck;
     }
     // The client's fov, a degree at a time; forced back if it is not valid.
@@ -866,10 +867,19 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
     auto* ts = ScriptEngine::instance().ts();
     if (!ts) return;
     for (const auto& event : events) {
+        if (meshAdmissionPending) {
+            if (meshProof.empty() && event.guaranteed && event.classId == RemoteCommand &&
+                !event.rawArguments.empty()) {
+                auto args = RemoteCommand::scriptArguments(event.rawArguments, event.taggedArguments);
+                if (!args.empty() && args[0] == won::game_mesh::Proof)
+                    meshProof = std::move(args);
+            }
+            continue;
+        }
         if (event.hasVoiceStream && event.voiceCodec == 3 && event.voiceFrames.size() <= 6) {
             if (voiceEncodingLevel == event.voiceCodec) {
                 for (GameConnection* listener : gVoiceConnections) {
-                    if (!listener || !listener->isServer || listener == this) continue;
+                    if (!listener || !listener->isServer || listener == this || listener->meshAdmissionPending) continue;
                     const bool active = listener->listeningTo[voiceId];
                     if (event.voiceSequence == 0 && !active && listener->canListen(*this))
                         listener->startListening(voiceId);

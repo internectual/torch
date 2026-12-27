@@ -4,6 +4,8 @@
 #include "render/renderer.h"
 #include "core/engine.h"
 #include "core/console.h"
+#include "won/won_natives.h"
+#include "won/won_runtime.h"
 #include "game/hud_parity.h"
 #include "game/observer_parity.h"
 #include "game/menu_parity.h"
@@ -442,6 +444,44 @@ void Menu::update(float dt) {
                 auto netServers = Engine::instance().network().getServerList();
                 if (selServer >= 0 && selServer < (int)netServers.size()) {
                     auto& addr = netServers[selServer].addr;
+                    const std::string meshPeerId = netServers[selServer].meshPeerId;
+                    if (netServers[selServer].meshOwnerAmbiguous || !meshPeerId.empty()) {
+                        const auto owners = won::WonRuntime::instance().meshServerOwners();
+                        const auto current = owners.find(addr.toString());
+                        if (meshPeerId.empty() || current == owners.end() || current->second != meshPeerId) {
+                            Console::instance().printf(LogLevel::Warn,
+                                "Mesh server owner changed, expired, or is ambiguous. Refresh the server list.");
+                            return;
+                        }
+                    }
+                    const std::string meshAuthMode = Console::instance().getStringVariable(
+                        "meshAuthMode", "server_join");
+                    const auto& wonRuntime = won::WonRuntime::instance();
+                    const auto login = wonRuntime.lastLogin();
+                    const bool meshLogin = wonRuntime.settings().meshAuth && login.ok &&
+                                           login.name.size() == 16 && login.name.rfind("mesh", 0) == 0 &&
+                                           login.name.find_first_not_of("0123456789abcdef", 4) == std::string::npos;
+                    // A Mesh account proves its key on the game connection.
+                    // Don't demand a separate TribesNext certificate it may not have.
+                    if (meshAuthMode == "server_join" && !meshPeerId.empty() && !meshLogin) {
+                        Console::instance().printf(LogLevel::Info,
+                            "Authenticating TribesNext identity with mesh peer %s...", meshPeerId.c_str());
+                        const std::string authResult = won::authenticateMeshPeer(meshPeerId);
+                        if (authResult.rfind("ERR:", 0) == 0) {
+                            Console::instance().printf(LogLevel::Warn,
+                                "Mesh authentication failed: %s", authResult.c_str());
+                            return;
+                        }
+                        Console::instance().setVariable("meshAuthIdentity", authResult.c_str());
+                        Console::instance().setVariable("meshAuthPeerId", meshPeerId.c_str());
+                        Console::instance().printf(LogLevel::Info,
+                            "TribesNext mesh preflight passed; connecting to selected server");
+                    } else if (meshAuthMode == "menu_login" && !meshPeerId.empty() &&
+                               Console::instance().getStringVariable("meshAuthPeerId", "") != meshPeerId) {
+                        Console::instance().printf(LogLevel::Warn,
+                            "Authenticate with this peer first using mesh_authenticate_peer(%s)", meshPeerId.c_str());
+                        return;
+                    }
                     std::string addrStr = addr.toString();
                     // Format is "ip:port" or "host:port"
                     auto colon = addrStr.find(':');
@@ -449,7 +489,7 @@ void Menu::update(float dt) {
                         std::string host = addrStr.substr(0, colon);
                         uint16_t port = (uint16_t)atoi(addrStr.c_str() + colon + 1);
                         Console::instance().printf(LogLevel::Info, "Connecting to %s:%d", host.c_str(), port);
-                        Engine::instance().game().connectToServer(host.c_str(), port);
+                        Engine::instance().game().connectToServer(host.c_str(), port, meshPeerId);
                         setActive(false);
                     }
                 }

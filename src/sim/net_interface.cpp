@@ -18,6 +18,11 @@
 #include "core/timer.h"
 #include "won/tribesnext_native.h"
 #include "won/won_runtime.h"
+#include "won/game_mesh_auth.h"
+#include "won/hash.h"
+#include "core/engine.h"
+#include "net/network.h"
+#include "sim/net_string_table.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -30,6 +35,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdlib>
 #include <memory>
 #include <random>
 #include <string>
@@ -293,6 +299,9 @@ struct NetLink {
     uint32_t firstPacketTime = 0, lastPacketTime = 0;
     bool hadHeaderFailure = false;
     uint32_t lastBusyPacketTime = 0;  // the last packet big enough to carry events (not a keepalive)
+    std::string meshServerPeer, meshNonce;
+    std::chrono::steady_clock::time_point meshDeadline;
+    std::vector<VMValue> deferredConnectArgs;
 };
 std::vector<NetLink> gLinks;
 // The client's last ServerConnection, kept past its deletion: the game's
@@ -362,7 +371,7 @@ void deleteConnection(ScriptObject* object) {
             const NetLink copy = *link;
             retireLink(copy);
         }
-        if (connection->isServer)
+        if (connection->isServer && !connection->meshAdmissionPending)
             if (TorqueScript* ts = script()) ts->callObjectMethod(key, "onDrop", {VMValue(reason)});
     }
     if (engine.findObject(key.c_str()) == object) engine.deleteScriptObject(key);
@@ -381,6 +390,7 @@ struct ConnectRequest {
     Address serverAddress;
     bool authenticated = false;
     std::string password;
+    std::string meshExpectedPeer;
     std::vector<std::string> argv;
 } gConnectRequest;
 
@@ -590,6 +600,66 @@ void sendConnectAccept(const NetLink& link) {
                                                        CurrentProtocolVersion, id));
 }
 
+// Limit both pending links and local sidecar calls before allocating a game object.
+bool allowMeshChallenge() {
+    static auto next = std::chrono::steady_clock::time_point{};
+    static unsigned credits = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next) {
+        next = now + std::chrono::seconds(1);
+        credits = 4;
+    }
+    if (!credits || std::count_if(gLinks.begin(), gLinks.end(), [](const NetLink& entry) {
+            return entry.connection->meshAdmissionPending;
+        }) >= 16) return false;
+    --credits;
+    return true;
+}
+
+void admitMeshLinks(double frameTime) {
+    // Admission callbacks can delete or add links; never run those while
+    // iterating the link table or while decoding a connection's packet.
+    std::vector<std::shared_ptr<EngineObject>> pending;
+    for (const auto& link : gLinks)
+        if (link.connection->meshAdmissionPending) pending.push_back(link.engine);
+    for (const auto& keep : pending) {
+        auto* c = static_cast<GameConnection*>(keep.get());
+        auto* link = findLink(c);
+        auto* object = link ? linkObject(*link) : nullptr;
+        if (!object) continue;
+        const bool expired = std::chrono::steady_clock::now() >= link->meshDeadline;
+        if (!expired && c->meshProof.empty()) {
+            c->checkPacketSend(frameTime);
+            continue;
+        }
+        const auto proof = std::move(c->meshProof);
+        const std::string nonce = std::move(link->meshNonce);
+        const bool verified = !expired && !nonce.empty() && won::game_mesh::validProof(proof) &&
+            won::WonRuntime::instance().meshIdentityVerify(proof[1], proof[2],
+                won::game_mesh::transcript(link->meshServerPeer, nonce, proof[1]), proof[3]) == "1";
+        if (!verified || std::chrono::steady_clock::now() >= link->meshDeadline) {
+            object->internals["__disconnectReason"] = VMValue(expired ?
+                "Mesh identity challenge expired" : "Mesh identity proof rejected");
+            deleteConnection(object);
+            continue;
+        }
+        auto argv = std::move(link->deferredConnectArgs);
+        const auto key = link->key;
+        auto& engine = ScriptEngine::instance();
+        object->fields["meshpeerid"] = VMValue(proof[1]);
+        // Canonical, unpadded Ed25519 public-key encoding was verified by the
+        // sidecar. Hash that encoding consistently for script-facing metadata.
+        object->fields["meshkeyfingerprint"] =
+            VMValue(won::hexEncode(won::sha256(won::toBytes(proof[2]))));
+        object->fields["meshdisplayname"] =
+            VMValue("Mesh-" + proof[1].substr(proof[1].size() > 12 ? proof[1].size() - 12 : 0));
+        c->meshAdmissionPending = false;
+        if (auto* group = engine.findObject("ClientGroup")) engine.addToSet(group, object);
+        c->sendRemoteCommand({NetStrings::literal(won::game_mesh::Admitted)});
+        if (auto* ts = script()) ts->callObjectMethod(key, "onConnect", argv);
+    }
+}
+
 void handleConnectRequest(const Address& address, V12BitStream& stream) {
     if (!SimState::server().allowConnections) return;
     const std::string addressString = addressToString(address);
@@ -645,6 +715,20 @@ void handleConnectRequest(const Address& address, V12BitStream& stream) {
         for (uint32_t a = 0; a < argc; ++a) argv.push_back(stream.readHuffmanString());
     }
 
+    if (stream.failed()) rejectString = "CR_INVALID_CONNECT_PACKET";
+    std::string meshServer, meshKey, meshNonce;
+    const char* meshOption = std::getenv("TORCH_SERVER_MESH_AUTH");
+    const auto& wonSettings = won::WonRuntime::instance().settings();
+    const bool requireMesh = (wonSettings.mode == won::WonSettings::Mode::Local && wonSettings.meshGameAuth) ||
+                             (meshOption && std::string_view(meshOption) == "1");
+    if (requireMesh && rejectString.empty()) {
+        auto& runtime = won::WonRuntime::instance();
+        if (!allowMeshChallenge() ||
+            !won::game_mesh::splitIdentity(runtime.meshIdentityPublic(), meshServer, meshKey) ||
+            !won::game_mesh::nonceField(meshNonce = runtime.meshIdentityNonce()))
+            rejectString = "Mesh identity unavailable or busy";
+    }
+
     if (!rejectString.empty()) {
         sendFromPort(address, V12::buildConnectReject(serverConnectSequence, clientConnectSequence, rejectString));
         return;
@@ -671,13 +755,24 @@ void handleConnectRequest(const Address& address, V12BitStream& stream) {
     link.serverConnectSequence = serverConnectSequence;
     link.serverConnection = false;
     link.lastPingSendTime = virtualMilliseconds();
-    gLinks.push_back(link);
-    sendConnectAccept(link);
-
-    // GameClientAdded: into ClientGroup, then onConnect(args...).
-    if (ScriptObject* group = engine.findObject("ClientGroup")) engine.addToSet(group, object);
     std::vector<VMValue> connectArgs;
     for (const auto& arg : argv) connectArgs.emplace_back(arg);
+    if (requireMesh) {
+        connection->meshAdmissionPending = true;
+        link.meshServerPeer = std::move(meshServer);
+        link.meshNonce = std::move(meshNonce);
+        link.meshDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        link.deferredConnectArgs = std::move(connectArgs);
+        connection->sendRemoteCommand({NetStrings::literal(won::game_mesh::Challenge),
+                                       link.meshServerPeer, link.meshNonce});
+        gLinks.push_back(link);
+        sendConnectAccept(link);
+        return;
+    }
+    gLinks.push_back(link);
+    sendConnectAccept(link);
+    // GameClientAdded: into ClientGroup, then onConnect(args...).
+    if (ScriptObject* group = engine.findObject("ClientGroup")) engine.addToSet(group, object);
     if (TorqueScript* ts = script()) ts->callObjectMethod(link.key, "onConnect", connectArgs);
 }
 
@@ -705,6 +800,7 @@ void handleConnectAccept(const Address& address, V12BitStream& stream) {
     connection->releaseVoiceId();
     connection->local = false;
     connection->address = addressToString(address);
+    connection->meshExpectedPeer = std::move(gConnectRequest.meshExpectedPeer);
     connection->setConnectSequence(clientConnectSequence ^ serverConnectSequence);
     connection->deliver = [address](const std::vector<uint8_t>& packet) {
         if (getenv("TORCH_NET_TRACE")) {
@@ -1118,6 +1214,7 @@ void netInterfaceProcess(double now) {
     sweepRemovedConnections();
     receiveAll(gPortSocket, true);
     receiveAll(gClientSocket, false);
+    admitMeshLinks(now);
     checkPacketErrors();
     checkTimeouts();
     sendMasterHeartbeat();
@@ -1186,9 +1283,25 @@ void registerNetInterfaceNatives(TorqueScript& ts) {
     // cConnect(addr, password, args...).
     ts.registerNative("connect", [](const Args& args) -> VMValue {
         if (args.empty()) return VMValue("");
+        gConnectRequest.state = ConnectRequest::NotConnecting;
+        gConnectRequest.meshExpectedPeer.clear();
+        if (!stringToAddress(args[0].toString(), gConnectRequest.serverAddress)) return VMValue("");
+        if (const auto* network = Engine::instance().net) {
+            const auto address = addressToString(gConnectRequest.serverAddress).substr(3);
+            const auto selected = network->meshOwnerForAddress(address);
+            if (network->meshOwnerIsAmbiguous(address) || !selected.empty()) {
+                const auto owners = won::WonRuntime::instance().meshServerOwners();
+                const auto current = owners.find(address);
+                if (selected.empty() || current == owners.end() || current->second != selected) {
+                    execute("onConnectRequestRejected", {VMValue(
+                        "Mesh server owner changed, expired, or is ambiguous. Refresh the server list.")});
+                    return VMValue("");
+                }
+                gConnectRequest.meshExpectedPeer = selected;
+            }
+        }
         gConnectRequest.state = ConnectRequest::Challenging;
         gConnectRequest.clientConnectSequence = virtualMilliseconds();
-        if (!stringToAddress(args[0].toString(), gConnectRequest.serverAddress)) return VMValue("");
         gConnectRequest.protocolVersion = CurrentProtocolVersion;
         gConnectRequest.password = args.size() > 1 ? args[1].toString().substr(0, MaxPasswordLength) : std::string();
         gConnectRequest.argv.clear();

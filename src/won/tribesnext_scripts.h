@@ -25,6 +25,20 @@ function t2launch_tnTryUnlock(%fingerprint) {
 function t2launch_tnReject(%message) {
  error(%message); schedule(1000, 0, "disconnect");
 }
+function t2launch_meshAuthenticatePeer(%peerId) {
+ %exchange = mesh_auth_start(%peerId, "tribesnext");
+ if (getSubStr(%exchange, 0, 4) $= "ERR:") return %exchange;
+ %clientNonce = getField(%exchange, 0); %challengeId = getField(%exchange, 1);
+ %serverPeerId = getField(%exchange, 2); %serverNonce = getField(%exchange, 3); %ciphertext = getField(%exchange, 4);
+ if (%serverPeerId !$= %peerId || %challengeId $= "" || %ciphertext $= "") return "ERR:invalid_mesh_challenge";
+ %proof = mesh_auth_respond(%serverPeerId, %clientNonce, %serverNonce, %ciphertext, "tribesnext");
+ if (getSubStr(%proof, 0, 4) $= "ERR:") return %proof;
+ %identity = mesh_auth_finish(%challengeId, %proof);
+ if (getSubStr(%identity, 0, 4) $= "ERR:") return %identity;
+ $T2Launch::MeshAuthUsername = getField(%identity, 0); $T2Launch::MeshAuthGuid = getField(%identity, 1);
+ $T2Launch::MeshAuthFingerprint = getField(%identity, 2); $T2Launch::MeshAuthPeer = %peerId;
+ return %identity;
+}
 function clientCmdt2csri_pokeClient(%version) {
  hook_tn_trace("poke");
  if (!$T2Launch::TNReady) { t2launch_tnReject("T2CSRI: use your TribesNext account password in the login screen to unlock the stored key"); return; }

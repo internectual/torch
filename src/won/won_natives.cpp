@@ -14,6 +14,7 @@
 #include "won/hash.h"
 
 #include <chrono>
+#include <cctype>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -35,6 +36,38 @@ struct PendingLogin {
     std::string user;
 };
 PendingLogin g_pendingLogin;
+
+bool meshAuthContextMatches(const AccountCertificate& identity, const std::string& serverPeerId,
+                            const std::string& clientNonce, const std::string& serverNonce,
+                            const std::string& response) {
+    if (serverPeerId.empty() || serverPeerId.size() > 256 ||
+        serverPeerId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos ||
+        clientNonce.size() != 64 || serverNonce.size() != 64 || response.empty() || response.size() > 2048)
+        return false;
+    try {
+        const BigInt client = BigInt::fromHex(clientNonce), server = BigInt::fromHex(serverNonce);
+        if (client.isZero() || server.isZero()) return false;
+        std::string clientLower = clientNonce, serverLower = serverNonce;
+        for (char& c : clientLower) c = (char)std::tolower((unsigned char)c);
+        for (char& c : serverLower) c = (char)std::tolower((unsigned char)c);
+        const std::string fingerprint = hexEncode(sha256(toBytes(identity.wireText)));
+        std::string transcript("wonemu-mesh-auth-v1\0", sizeof("wonemu-mesh-auth-v1\0") - 1);
+        transcript += serverPeerId;
+        transcript.push_back('\0');
+        transcript += clientLower;
+        transcript.push_back('\0');
+        transcript += serverLower;
+        transcript.push_back('\0');
+        transcript += fingerprint;
+        const BigInt range = identity.modulus - BigInt(3);
+        if (range <= BigInt(0)) return false;
+        const BigInt expected = BigInt::fromBytesBE(sha256(toBytes(transcript))) % range + BigInt(2);
+        const BigInt actual = BigInt::fromHex(response);
+        return actual < identity.modulus && actual == expected;
+    } catch (const WonError&) {
+        return false;
+    }
+}
 
 void finishPendingLogin(const std::string& result) {
     if (!g_pendingLogin.set) return;
@@ -58,6 +91,42 @@ t2launch_tnServerBoot();
 )";
 
 }  // namespace
+
+std::string authenticateMeshPeer(const std::string& peerId) {
+    if (peerId.empty() || peerId.size() > 256 ||
+        peerId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string::npos)
+        return "ERR:invalid_peer_id";
+    AccountCredentials credentials;
+    {
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        if (!g_tnCredentials || !verifyCertificate(g_tnCredentials->certificate.wireText))
+            return "ERR:locked_or_invalid_identity";
+        credentials = *g_tnCredentials;
+    }
+    std::string clientNonce;
+    try { clientNonce = hexEncode(randomBytes(32)); }
+    catch (const WonError&) { return "ERR:secure_random_unavailable"; }
+    WonRuntime& runtime = WonRuntime::instance();
+    const std::string challenge = runtime.meshAuthExchangeBegin(
+        peerId, credentials.certificate.wireText, clientNonce);
+    if (challenge.rfind("ERR:", 0) == 0) return challenge;
+    std::vector<std::string> fields;
+    size_t start = 0;
+    while (start <= challenge.size()) {
+        const size_t end = challenge.find('\t', start);
+        fields.push_back(challenge.substr(start, end == std::string::npos ? end : end - start));
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    if (fields.size() != 4 || fields[1] != peerId || fields[2].size() != 64 || fields[3].empty())
+        return "ERR:invalid_mesh_challenge";
+    std::string proof;
+    try { proof = decryptChallengeHex(credentials, fields[3]); }
+    catch (const WonError&) { return "ERR:challenge_invalid"; }
+    if (!meshAuthContextMatches(credentials.certificate, peerId, clientNonce, fields[2], proof))
+        return "ERR:challenge_context_mismatch";
+    return runtime.meshAuthExchangeComplete(fields[0], proof);
+}
 
 void registerWonNatives(TorqueScript& ts) {
     auto arg = [](const std::vector<VMValue>& a, size_t i) { return i < a.size() ? a[i].toString() : std::string(); };
@@ -264,6 +333,90 @@ void registerWonNatives(TorqueScript& ts) {
     ts.registerNative("hook_tn_decrypt", [arg](const auto& a) -> VMValue {
         std::lock_guard<std::mutex> lock(g_tnMutex);
         return VMValue(g_tnCredentials ? decryptChallengeHex(*g_tnCredentials, arg(a, 0)) : std::string());
+    });
+    // Mesh authentication uses the installed TribesNext key without exposing
+    // it. The caller must supply the peer ID reported by the authenticated
+    // libp2p connection, plus the server's fresh nonce and encrypted challenge.
+    ts.registerNative("mesh_auth_begin", [arg](const auto& a) -> VMValue {
+        if (arg(a, 0) != "tribesnext") return VMValue(std::string("ERR:unsupported_account_kind"));
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        if (!g_tnCredentials) return VMValue(std::string("ERR:locked"));
+        if (!verifyCertificate(g_tnCredentials->certificate.wireText))
+            return VMValue(std::string("ERR:invalid_identity"));
+        try {
+            return VMValue(hexEncode(randomBytes(32)));
+        } catch (const WonError&) {
+            return VMValue(std::string("ERR:secure_random_unavailable"));
+        }
+    });
+    ts.registerNative("mesh_auth_respond", [arg](const auto& a) -> VMValue {
+        const std::string serverPeerId = arg(a, 0), clientNonce = arg(a, 1), serverNonce = arg(a, 2);
+        const std::string ciphertext = arg(a, 3), accountKind = arg(a, 4);
+        if (accountKind != "tribesnext") return VMValue(std::string("ERR:unsupported_account_kind"));
+        if (serverPeerId.empty() || serverPeerId.size() > 256 || ciphertext.empty() || ciphertext.size() > kMaxRsaHexChars)
+            return VMValue(std::string("ERR:invalid_input"));
+        std::lock_guard<std::mutex> lock(g_tnMutex);
+        if (!g_tnCredentials) return VMValue(std::string("ERR:locked"));
+        if (!verifyCertificate(g_tnCredentials->certificate.wireText))
+            return VMValue(std::string("ERR:invalid_identity"));
+        try {
+            const std::string proof = decryptChallengeHex(*g_tnCredentials, ciphertext);
+            if (!meshAuthContextMatches(g_tnCredentials->certificate, serverPeerId,
+                                        clientNonce, serverNonce, proof))
+                return VMValue(std::string("ERR:challenge_context_mismatch"));
+            return VMValue(proof);
+        } catch (const WonError&) {
+            return VMValue(std::string("ERR:challenge_invalid"));
+        }
+    });
+    ts.registerNative("mesh_auth_start", [arg](const auto& a) -> VMValue {
+        if (arg(a, 1) != "tribesnext") return VMValue(std::string("ERR:unsupported_account_kind"));
+        const std::string peerId = arg(a, 0);
+        if (peerId.empty() || peerId.size() > 256) return VMValue(std::string("ERR:invalid_peer_id"));
+        std::string certificate;
+        {
+            std::lock_guard<std::mutex> lock(g_tnMutex);
+            if (!g_tnCredentials || !verifyCertificate(g_tnCredentials->certificate.wireText))
+                return VMValue(std::string("ERR:locked_or_invalid_identity"));
+            certificate = g_tnCredentials->certificate.wireText;
+        }
+        std::string nonce;
+        try { nonce = hexEncode(randomBytes(32)); }
+        catch (const WonError&) { return VMValue(std::string("ERR:secure_random_unavailable")); }
+        const std::string exchange = WonRuntime::instance().meshAuthExchangeBegin(peerId, certificate, nonce);
+        if (exchange.rfind("ERR", 0) == 0) return VMValue(exchange);
+        return VMValue(nonce + "\t" + exchange);
+    });
+    ts.registerNative("mesh_auth_finish", [arg](const auto& a) -> VMValue {
+        const std::string challengeId = arg(a, 0), proof = arg(a, 1);
+        if (challengeId.empty() || proof.empty() || proof.size() > 4096)
+            return VMValue(std::string("ERR:invalid_input"));
+        return VMValue(WonRuntime::instance().meshAuthExchangeComplete(challengeId, proof));
+    });
+    ts.registerNative("mesh_server_list", [](const auto&) -> VMValue {
+        return VMValue(WonRuntime::instance().meshServerList());
+    });
+    ts.registerNative("mesh_identity_public", [](const auto&) -> VMValue {
+        return VMValue(WonRuntime::instance().meshIdentityPublic());
+    });
+    ts.registerNative("mesh_identity_sign", [](const auto& a) -> VMValue {
+        const std::string transcript = a.empty() ? std::string() : a[0].toString();
+        return VMValue(WonRuntime::instance().meshIdentitySign(transcript));
+    });
+    ts.registerNative("mesh_identity_nonce", [](const auto&) -> VMValue {
+        return VMValue(WonRuntime::instance().meshIdentityNonce());
+    });
+    ts.registerNative("mesh_identity_verify", [](const auto& a) -> VMValue {
+        auto arg = [&](size_t i) { return i < a.size() ? a[i].toString() : std::string(); };
+        return VMValue(WonRuntime::instance().meshIdentityVerify(arg(0), arg(1), arg(2), arg(3)));
+    });
+    ts.registerNative("mesh_authenticate_peer", [](const auto& a) -> VMValue {
+        const std::string result = authenticateMeshPeer(a.empty() ? std::string() : a[0].toString());
+        if (result.rfind("ERR:", 0) == 0) return VMValue(result);
+        const std::string peerId = a.empty() ? std::string() : a[0].toString();
+        Console::instance().setVariable("meshAuthIdentity", result.c_str());
+        Console::instance().setVariable("meshAuthPeerId", peerId.c_str());
+        return VMValue(result);
     });
     ts.registerNative("t2launch_tnInstallServer", [&ts](const auto&) -> VMValue {
         ts.execute(kTribesNextServerCoreScript, "tribesnext_server_core");

@@ -4,6 +4,10 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <thread>
 
 using namespace won;
@@ -110,6 +114,58 @@ int main() {
 
     w.shutdown();
     CHECK(!w.enabled());
+#ifndef _WIN32
+    if (const char* sidecar = std::getenv("WONEMU_TEST_MESH_SIDECAR")) {
+        char root[] = "/tmp/torch-mesh-backend.XXXXXX";
+        CHECK(mkdtemp(root));
+        struct Cleanup {
+            std::filesystem::path root;
+            ~Cleanup() { std::error_code e; std::filesystem::remove_all(root, e); }
+        } cleanup{root};
+        WonSettings mesh;
+        mesh.mode = WonSettings::Mode::Local;
+        mesh.basePort = 0;
+        mesh.stateDir = root;
+        mesh.meshSettings = mesh.meshAuth = mesh.meshMaster = mesh.meshCommunity = true;
+        mesh.meshSidecar = sidecar;
+        mesh.tribesnext = false;
+        CHECK(w.configure(mesh, &err));
+        const std::string ticketPath = w.meshLoginTicketPath();
+        CHECK(!ticketPath.empty());
+        std::ifstream in(ticketPath);
+        const Json ticket = Json::parse(std::string(std::istreambuf_iterator<char>(in), {}));
+        const auto user = ticket.find("username")->asString();
+        w.startLogin(user, ticket.find("password")->asString());
+        CHECK(field(waitResult(w), 0) == "OK");
+        CHECK(field(w.authInfo(), 0) == user);
+        w.startLogin(user, "BADMESHLOGIN0000");
+        CHECK(field(waitResult(w), 0) == "Error");
+        mesh.meshAuth = mesh.meshMaster = mesh.meshCommunity = false;
+        CHECK(w.configure(mesh, &err));
+        CHECK(w.meshLoginTicketPath().empty() && !std::filesystem::exists(ticketPath));
+
+        // A mixed profile can turn on Mesh master or Community without
+        // taking over Native account creation/sign-in or issuing a ticket.
+        mesh.accountCreation = true;
+        mesh.passwordIterations = 1000;
+        mesh.cdKeyPolicy = CdKeyPolicy::Off;
+        mesh.meshMaster = true;
+        CHECK(w.configure(mesh, &err));
+        CHECK(w.meshLoginTicketPath().empty() && !std::filesystem::exists(ticketPath));
+        w.startCreateAccount("MixedNative", "MixedNative", "fixture", "");
+        CHECK(field(waitResult(w), 0) == "OK");
+        mesh.meshMaster = false;
+        mesh.meshCommunity = true;
+        CHECK(w.configure(mesh, &err));
+        CHECK(w.meshLoginTicketPath().empty() && !std::filesystem::exists(ticketPath));
+        w.startLogin("MixedNative", "fixture");
+        CHECK(field(waitResult(w), 0) == "OK");
+        CHECK(!w.ircServerList().empty());
+        const auto mixedChat = w.loginIrc("");
+        CHECK(!mixedChat.empty() && mixedChat.rfind("ERROR", 0) != 0);
+        w.shutdown();
+    }
+#endif
     puts("won runtime ok");
     return 0;
 }

@@ -3,7 +3,9 @@
 #include "won/won_dbproxy.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
+#include <unistd.h>
 #include <iterator>
 
 namespace won {
@@ -51,10 +53,63 @@ bool WonRuntime::configure(const WonSettings& settings, std::string* error) {
         cfg.autoEnroll = settings_.autoEnroll;
         cfg.refreshTribesnext = settings_.refreshTribesnext;
         cfg.accountCreation = settings_.accountCreation;
+        auto envMesh = [](const char* name, const char* legacy) -> std::string {
+            const char* v = std::getenv(name);
+            if (!v || !*v) v = std::getenv(legacy);
+            return v ? v : "";
+        };
+        std::string sidecar = settings_.meshSidecar.empty()
+                                  ? envMesh("TORCH_WON_MESH_SIDECAR", "T2LAUNCH_WON_MESH_SIDECAR")
+                                  : settings_.meshSidecar;
+        if (settings_.meshSettings) {
+            const bool enabled = settings_.meshAuth || settings_.meshMaster || settings_.meshCommunity || settings_.meshGameAuth;
+            if (!enabled) sidecar.clear();
+            else if (sidecar.empty())
+                sidecar = !settings_.meshDefaultSidecar.empty() &&
+                           access(settings_.meshDefaultSidecar.c_str(), X_OK) == 0
+                               ? settings_.meshDefaultSidecar : "won-mesh";
+        } else if (!sidecar.empty()) {
+            settings_.meshMaster = settings_.meshCommunity = true;
+        }
+        if (!sidecar.empty() && sidecar[0] == '~' && sidecar.size() > 1 && sidecar[1] == '/') {
+            if (const char* home = std::getenv("HOME")) sidecar = std::string(home) + sidecar.substr(1);
+        }
+        cfg.meshSidecar = sidecar;
+        std::string peers = settings_.meshBootstrap.empty()
+                                ? envMesh("TORCH_WON_MESH_BOOTSTRAP", "T2LAUNCH_WON_MESH_BOOTSTRAP")
+                                : settings_.meshBootstrap;
+        if (!cfg.meshSidecar.empty()) {
+            size_t start = 0;
+            while (start < peers.size()) {
+                const size_t end = peers.find(',', start);
+                std::string address = peers.substr(start, end == std::string::npos ? end : end - start);
+                const auto first = address.find_first_not_of(" \t\r\n");
+                const auto last = address.find_last_not_of(" \t\r\n");
+                if (first != std::string::npos) cfg.meshBootstrapPeers.push_back(address.substr(first, last - first + 1));
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+        }
         if (settings_.tribesnext) cfg.tribesnextStoreDirs = settings_.storeDirs;
         std::unique_ptr<Emulator> emu;
         try {
             if (!settings_.backends.empty()) cfg.backends = parseBackends(settings_.backends, settings_.tribesnextMasterUrl);
+            if (settings_.meshSettings) {
+                if (cfg.backends.empty()) {
+                    cfg.backends = backendsFromMasterSources(
+                        parseMasterSources(cfg.masterSources, cfg.tribesnextMasterUrl), cfg.tribesnextMasterUrl);
+                    if (cfg.tribesnextStoreDirs.empty()) cfg.backends.erase(cfg.backends.begin());
+                }
+                std::erase_if(cfg.backends, [](const Backend& b) { return b.kind == "mesh"; });
+                if (!cfg.meshSidecar.empty()) {
+                    Backend mesh;
+                    mesh.kind = "mesh";
+                    mesh.auth = {settings_.meshAuth, "", true};
+                    mesh.master = {settings_.meshMaster, "", true};
+                    mesh.irc = {settings_.meshCommunity, "", true};
+                    cfg.backends.insert(cfg.backends.begin(), mesh);
+                }
+            }
             emu = std::make_unique<Emulator>(cfg);
         } catch (const WonError& e) {
             if (error) *error = e.what();
@@ -392,6 +447,7 @@ std::vector<ServerAddress> WonRuntime::masterList(const ListQuery& query) {
     }
 }
 
+
 bool WonRuntime::masterGameTypes(std::vector<std::string>& games, std::vector<std::string>& missions) {
     std::string address;
     if (!masterAddress(address)) return false;
@@ -417,6 +473,170 @@ std::string WonRuntime::loginIrc(const std::string& token) {
     } catch (const WonError&) {
     }
     return "ERROR";
+}
+
+namespace {
+std::string meshControlReply(const WonSettings& settings, const std::string& operation,
+                             const std::vector<std::string>& fields, int timeoutMs = 40000) {
+    std::string host = settings.directoryHost;
+    int port = settings.directoryPort;
+    const char* endpoints = std::getenv("T2LAUNCH_WON_ENDPOINTS");
+    if (endpoints && *endpoints) {
+        std::string first(endpoints);
+        const size_t end = first.find_first_of(",;");
+        if (end != std::string::npos) first.resize(end);
+        const size_t colon = first.rfind(':');
+        if (colon == std::string::npos) return "ERR:invalid_wonemu_endpoint";
+        host = first.substr(0, colon);
+        try { port = std::stoi(first.substr(colon + 1)); }
+        catch (...) { return "ERR:invalid_wonemu_endpoint"; }
+    }
+    if (host != "localhost" && host.rfind("127.", 0) != 0) return "ERR:local_wonemu_required";
+    try {
+        FrameSocket socket = FrameSocket::connectTo(host, port, timeoutMs);
+        socket.sendFrame(toBytes("T2LAUNCH-WONEMU/1 " + operation));
+        for (const std::string& field : fields) socket.sendFrame(toBytes(field));
+        Bytes response;
+        if (!socket.recvFrame(response)) return "ERR:wonemu_control_closed";
+        return toString(response);
+    } catch (const std::exception& e) {
+        return std::string("ERR:wonemu_control:") + e.what();
+    }
+}
+}
+
+std::string WonRuntime::meshAuthExchangeBegin(const std::string& peerId, const std::string& certificate,
+                                               const std::string& clientNonce) {
+    if (emulator_) {
+        Json response;
+        std::string error;
+        if (!emulator_->meshAuthBegin(peerId, certificate, clientNonce, response, error)) return "ERR:" + error;
+        const Json* challenge = response.find("challenge_id");
+        const Json* server = response.find("server_peer_id");
+        const Json* nonce = response.find("server_nonce");
+        const Json* ciphertext = response.find("ciphertext");
+        if (!challenge || !server || !nonce || !ciphertext || !challenge->isString() || !server->isString() ||
+            !nonce->isString() || !ciphertext->isString()) return "ERR:invalid_mesh_challenge";
+        return challenge->asString() + "\t" + server->asString() + "\t" + nonce->asString() + "\t" + ciphertext->asString();
+    }
+    std::string result = meshControlReply(settings_, "MESH_AUTH_BEGIN", {peerId, certificate, clientNonce});
+    if (result.rfind("ERR\t", 0) == 0) result = "ERR:" + result.substr(4);
+    return result;
+}
+
+std::string WonRuntime::meshAuthExchangeComplete(const std::string& challengeId, const std::string& proof) {
+    if (emulator_) {
+        Json response;
+        std::string error;
+        if (!emulator_->meshAuthComplete(challengeId, proof, response, error)) return "ERR:" + error;
+        const Json* username = response.find("username");
+        const Json* guid = response.find("guid");
+        const Json* fingerprint = response.find("fingerprint");
+        if (!username || !guid || !fingerprint || !username->isString() || !guid->isString() || !fingerprint->isString())
+            return "ERR:invalid_mesh_identity";
+        return username->asString() + "\t" + guid->asString() + "\t" + fingerprint->asString();
+    }
+    std::string result = meshControlReply(settings_, "MESH_AUTH_COMPLETE", {challengeId, proof});
+    if (result.rfind("ERR\t", 0) == 0) result = "ERR:" + result.substr(4);
+    return result;
+}
+
+std::string WonRuntime::meshLoginTicketPath() const {
+    if (!emulator_ || !settings_.meshAuth || settings_.stateDir.empty()) return {};
+    return settings_.stateDir + "/mesh-login-" + std::to_string(settings_.directoryPort) + ".json";
+}
+
+std::string WonRuntime::meshIdentityPublic() {
+    if (emulator_) {
+        Json response;
+        std::string error;
+        if (!emulator_->meshIdentityPublic(response, error)) return "ERR:" + error;
+        const Json* peer = response.find("peer_id");
+        const Json* key = response.find("public_key");
+        if (!peer || !key || !peer->isString() || !key->isString()) return "ERR:invalid_mesh_identity";
+        return peer->asString() + "\t" + key->asString();
+    }
+    std::string result = meshControlReply(settings_, "MESH_IDENTITY_PUBLIC", {}, 750);
+    if (result.rfind("ERR\t", 0) == 0) result = "ERR:" + result.substr(4);
+    return result;
+}
+
+std::string WonRuntime::meshIdentitySign(const std::string& transcript) {
+    static const std::string prefix = "wonemu-game-connection-v1\n";
+    if (transcript.size() <= prefix.size() || transcript.size() > 1024 ||
+        transcript.compare(0, prefix.size(), prefix) != 0) return "ERR:invalid_transcript";
+    if (emulator_) {
+        Json response;
+        std::string error;
+        if (!emulator_->meshIdentitySign(transcript, response, error)) return "ERR:" + error;
+        const Json* peer = response.find("peer_id");
+        const Json* signature = response.find("signature");
+        if (!peer || !signature || !peer->isString() || !signature->isString()) return "ERR:invalid_mesh_signature";
+        return peer->asString() + "\t" + signature->asString();
+    }
+    std::string result = meshControlReply(settings_, "MESH_IDENTITY_SIGN", {transcript}, 750);
+    if (result.rfind("ERR\t", 0) == 0) result = "ERR:" + result.substr(4);
+    return result;
+}
+
+std::string WonRuntime::meshIdentityNonce() {
+    if (emulator_) { Json response; std::string error; if (!emulator_->meshIdentityNonce(response, error)) return "ERR:" + error;
+        const Json* nonce = response.find("nonce"); return nonce && nonce->isString() ? nonce->asString() : "ERR:invalid_nonce"; }
+    std::string result = meshControlReply(settings_, "MESH_IDENTITY_NONCE", {}, 750);
+    if (result.rfind("ERR\t", 0) == 0) result = "ERR:" + result.substr(4); return result;
+}
+
+std::string WonRuntime::meshIdentityVerify(const std::string& peer, const std::string& key,
+                                           const std::string& transcript, const std::string& signature) {
+    static const std::string prefix = "wonemu-game-connection-v1\n";
+    if (transcript.size() <= prefix.size() || transcript.size() > 1024 || transcript.compare(0, prefix.size(), prefix) != 0)
+        return "ERR:invalid_transcript";
+    if (emulator_) { Json response; std::string error; if (!emulator_->meshIdentityVerify(peer, key, transcript, signature, response, error)) return "ERR:" + error;
+        const Json* verified = response.find("verified"); return verified && verified->type() == Json::Type::Bool && verified->asBool() ? "1" : "0"; }
+    std::string result = meshControlReply(settings_, "MESH_IDENTITY_VERIFY", {peer, key, transcript, signature}, 750);
+    if (result.rfind("ERR\t", 0) == 0) result = "ERR:" + result.substr(4); return result;
+}
+
+std::string WonRuntime::meshGameTunnel(const std::string& peerId, uint16_t port) {
+    if (emulator_) {
+        Json response;
+        std::string error;
+        if (!emulator_->meshGameTunnel(peerId, port, response, error)) return "ERR:" + error;
+        if (!port) return "1";
+        const Json* address = response.find("address");
+        const Json* route = response.find("game_route");
+        if (!address || !route || !address->isString() || !route->isString()) return "ERR:invalid game tunnel reply";
+        return address->asString() + "\t" + route->asString();
+    }
+    std::string result = port ? meshControlReply(settings_, "MESH_GAME_TUNNEL_OPEN", {peerId, std::to_string(port)}, 10500)
+                              : meshControlReply(settings_, "MESH_GAME_TUNNEL_CLOSE", {peerId}, 2000);
+    if (result.rfind("ERR\t", 0) == 0) result[3] = ':';
+    return result;
+}
+
+std::string WonRuntime::meshServerList() {
+    if (emulator_) return emulator_->meshServerListJson().dump();
+    return meshControlReply(settings_, "MESH_SERVERS", {});
+}
+
+std::map<std::string, std::string> WonRuntime::meshServerOwners() {
+    std::map<std::string, std::string> owners;
+    try {
+        const Json payload = Json::parse(meshServerList());
+        const Json* servers = payload.find("servers");
+        if (!servers || !servers->isArray()) return owners;
+        for (const Json& item : servers->items()) {
+            const Json* address = item.find("address");
+            const Json* peer = item.find("peer_id");
+            if (address && peer && address->isString() && peer->isString() &&
+                !address->asString().empty() && !peer->asString().empty()) {
+                auto [entry, inserted] = owners.emplace(address->asString(), peer->asString());
+                if (!inserted && entry->second != peer->asString()) entry->second.clear();
+            }
+        }
+    } catch (const WonError&) {
+    }
+    return owners;
 }
 
 std::string WonRuntime::ircServerList() {

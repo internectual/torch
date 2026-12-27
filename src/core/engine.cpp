@@ -337,7 +337,10 @@ bool Engine::init(int argc, char* argv[]) {
         if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stdout, "Torch v" TORCH_VERSION_STRING " — Tribes 2 Open Source Client\n");
             fprintf(stdout, "Usage: torch [options]\n");
-            fprintf(stdout, "       torch --replay-packet-fault DIRECTORY (offline)\n\n");
+            fprintf(stdout, "       torch --replay-packet-fault DIRECTORY (offline)\n");
+            fprintf(stdout, "       torch --mesh-files [file sharing options]\n");
+            fprintf(stdout, "       torch --mesh-identity [identity options]\n");
+            fprintf(stdout, "       torch --mesh-profiles [--port LOCAL_WON_PORT]\n\n");
             fprintf(stdout, "Options:\n");
              fprintf(stdout, "  -data <dir>        Tribes 2 data directory\n");
              fprintf(stdout, "  -output <dir>      Runtime output and console.log directory\n");
@@ -601,6 +604,12 @@ bool Engine::init(int argc, char* argv[]) {
                 if (key == "wonServerTribesNextAuth") wonCfg["serverTribesnextAuth"] = val;
                 if (key == "wonPublicAddress") wonCfg["publicAddress"] = val;
                 if (key == "wonMasterSources") wonCfg["masterSources"] = val;
+                if (key == "wonMeshAuth") wonCfg["meshAuth"] = val;
+                if (key == "wonMeshMaster") wonCfg["meshMaster"] = val;
+                if (key == "wonMeshCommunity") wonCfg["meshCommunity"] = val;
+                if (key == "wonMeshGameAuth") wonCfg["meshGameAuth"] = val;
+                if (key == "wonMeshSidecar") wonCfg["meshSidecar"] = val;
+                if (key == "wonMeshBootstrap") wonCfg["meshBootstrap"] = val;
                 if (key == "wonTribesNextMasterUrl") wonCfg["tribesnextMasterUrl"] = val;
                 // New rendering configuration options
                 if (key == "terrainLightmapResolution") {
@@ -869,8 +878,32 @@ bool Engine::init(int argc, char* argv[]) {
         // On by default: a local emulator, unless torch.cfg, the environment or -won says otherwise.
         ws.mode = mode == "remote" ? won::WonSettings::Mode::Remote
                 : mode == "off" ? won::WonSettings::Mode::Off : won::WonSettings::Mode::Local;
-        if (ws.mode != won::WonSettings::Mode::Off) {
-            ws.stateDir = outputDir + "/won";
+        const auto readMeshFlag = [&](const char* key, const char* env, bool& value) {
+            const std::string flag = pick(key, env);
+            if (!flag.empty()) {
+                ws.meshSettings = true;
+                value = flag == "1" || flag == "true";
+            }
+        };
+        readMeshFlag("meshAuth", "TORCH_WON_MESH_AUTH", ws.meshAuth);
+        readMeshFlag("meshMaster", "TORCH_WON_MESH_MASTER", ws.meshMaster);
+        readMeshFlag("meshCommunity", "TORCH_WON_MESH_COMMUNITY", ws.meshCommunity);
+        readMeshFlag("meshGameAuth", "TORCH_WON_MESH_GAME_AUTH", ws.meshGameAuth);
+        ws.meshSidecar = pick("meshSidecar", "TORCH_WON_MESH_SIDECAR");
+        ws.meshBootstrap = pick("meshBootstrap", "TORCH_WON_MESH_BOOTSTRAP");
+        #ifdef _WIN32
+        const char* meshExecutable = "/won-mesh.exe";
+#else
+        const char* meshExecutable = "/won-mesh";
+#endif
+        ws.meshDefaultSidecar = exeDir + meshExecutable;
+#ifdef TORCH_SOURCE_DIR
+        if (!std::filesystem::is_regular_file(ws.meshDefaultSidecar))
+            ws.meshDefaultSidecar = std::string(TORCH_SOURCE_DIR) + "/third_party/wonemu/p2p" + meshExecutable;
+#endif
+        ws.stateDir = outputDir + "/won";
+        if (ws.mode == won::WonSettings::Mode::Off) won::WonRuntime::instance().configure(ws);
+        else {
             const std::string endpoint = pick("endpoint", "TORCH_WON_ENDPOINT");
             if (!endpoint.empty()) {
                 size_t colon = endpoint.rfind(':');

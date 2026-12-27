@@ -1,4 +1,6 @@
 #include "sim/engine_classes.h"
+#include "won/game_mesh_auth.h"
+#include "won/won_runtime.h"
 #include "game/game.h"
 #include "sim/engine_crc.h"
 #include "game/live_move.h"
@@ -8802,6 +8804,23 @@ void World::renderWater(bool modernLighting) {
                    terrainBlock.worldOffset.z + blocks[3] * span});
     }
     waterShdr->setUniform("uUseShoreHeights", (int32_t)shoreHeights);
+    bool riverSceneReady = false;
+    if (modernWaterEnabled && shoreHeights && std::any_of(waterBodies.begin(), waterBodies.end(),
+        [&](const auto& body) {
+            return body.waterBankPreset == 0 && body.liquidType >= 0 && body.liquidType <= 3 &&
+                   std::clamp(body.opacity, 0.0f, 1.0f) > 0.0f && eye.z > body.level;
+        })) {
+        GLint viewport[4]{};
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glActiveTexture(GL_TEXTURE14);
+        riverSceneReady = waterSceneCopy.capture(viewport[0], viewport[1], viewport[2], viewport[3]);
+        if (riverSceneReady) {
+            waterShdr->setUniform("uRiverScene", (int32_t)14);
+            waterShdr->setUniform("uRiverSceneReady", (int32_t)1);
+        }
+        glActiveTexture(GL_TEXTURE0);
+    }
+    waterShdr->setUniform("uRiverSceneReady", (int32_t)riverSceneReady);
     glActiveTexture(GL_TEXTURE0);
     for (int i = 0; i < 3; ++i) {
         ColorF packed{};
@@ -14791,6 +14810,24 @@ void Game::dispatchClientCommand(const std::vector<std::string>& raw, const std:
     // function clientCmd<name> with its arguments, tags expanded.
     const std::vector<std::string> args = RemoteCommand::scriptArguments(raw, tagged);
     if (args.empty()) return;
+    if (args[0] == won::game_mesh::Challenge) {
+        if (demoPlaying) return;
+        auto* connection = EngineObjects::get<GameConnection>("ServerConnection");
+        if (!connection || connection->isServer || connection->local || connection->meshProofSent)
+            return;
+        auto& runtime = won::WonRuntime::instance();
+        auto proof = won::game_mesh::answer(connection->meshExpectedPeer, args,
+            [&] { return runtime.meshIdentityPublic(); },
+            [&](const std::string& tx) { return runtime.meshIdentitySign(tx); });
+        if (proof.empty()) connection->packetError = "Mesh game challenge rejected.";
+        else {
+            connection->meshProofSent = true;
+            proof.insert(proof.begin(), NetStrings::literal(won::game_mesh::Proof));
+            connection->sendRemoteCommand(proof);
+        }
+        return;
+    }
+    if (args[0] == won::game_mesh::Admitted) return;
     if (commandTap) commandTap(args);
     if (auto* ts = Engine::instance().script().ts()) {
         if (!ts->dispatchClientCommand(args))
@@ -14814,7 +14851,7 @@ int Game::getObservedGhostIndex() const {
     return control && control->className == "Camera" ? demoOrbitGhost : -1;
 }
 
-void Game::connectToServer(const char* host, uint16_t port) {
+void Game::connectToServer(const char* host, uint16_t port, std::string expectedMeshPeer) {
     if (!host || !host[0] || port == 0) {
         Console::instance().printf(LogLevel::Warn, "Invalid server address");
         return;
@@ -15554,7 +15591,7 @@ void Game::connectToServer(const char* host, uint16_t port) {
               playNativeAudioProfile(audio, nativeDatablocks,
                                      static_cast<uint32_t>(event.audioProfileId), position);
           });
-        if (!activeConn->connect(host, port)) {
+        if (!activeConn->connect(host, port, std::move(expectedMeshPeer))) {
             Console::instance().printf(LogLevel::Error, "Unable to connect to %s:%d", host, port);
             disconnectedCleanup();
         }

@@ -1,4 +1,6 @@
 #include "core/hook_options.h"
+#include "platform/paths.h"
+#include "platform/process.h"
 #include "postfx/postfx_runtime.h"
 #include "core/dev_panel.h"
 #include "render/world_post.h"
@@ -30,7 +32,11 @@
 #include <sstream>
 #include <string_view>
 #include <functional>
+#include <cerrno>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -1765,6 +1771,8 @@ struct DevPanel::WonUi {
     int policy = 1;    // 0 strict, 1 optional, 2 off
     bool autoEnroll = true, refreshTn = true, allowCreate = false, serverAuth = false;
     std::string storeDirs, endpoint, verifier, bind, advertise, basePort, sources, tnUrl, product, motdEditors;
+    bool meshAuth = false, meshMaster = false, meshCommunity = false, meshGameAuth = false;
+    std::string meshSidecar, meshBootstrap;
     std::string build, demoTag, dsoMarker;
     std::string cdKey, message;
     float scroll = 0;
@@ -1772,6 +1780,31 @@ struct DevPanel::WonUi {
 
 DevPanel::DevPanel() = default;
 DevPanel::~DevPanel() = default;
+
+static bool openMeshProfiles(int port) {
+#ifdef _WIN32
+    const auto executable = torch_executable_path();
+    return !executable.empty() &&
+        torch_spawn({executable, "--mesh-profiles", "--port", std::to_string(port)}, false) == 0;
+#else
+    char program[] = "torch";
+    char panel[] = "--mesh-profiles";
+    char flag[] = "--port";
+    std::string number = std::to_string(port);
+    char* args[] = {program, panel, flag, number.data(), nullptr};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return false;
+    int error = posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1);
+    pid_t child;
+    if (!error) error = posix_spawn(&child, "/proc/self/exe", &actions, nullptr, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error) return false;
+    std::thread([child] {
+        while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+    }).detach();
+    return true;
+#endif
+}
 
 static std::string hex32(uint32_t v) {
     char b[16];
@@ -1798,6 +1831,12 @@ void DevPanel::drawWonTab(const Rect& area) {
         u.advertise = s.advertise;
         u.basePort = std::to_string(s.basePort);
         u.sources = s.masterSources;
+        u.meshAuth = s.meshAuth;
+        u.meshMaster = s.meshMaster;
+        u.meshCommunity = s.meshCommunity;
+        u.meshGameAuth = s.meshGameAuth;
+        u.meshSidecar = s.meshSidecar;
+        u.meshBootstrap = s.meshBootstrap;
         u.tnUrl = s.tribesnextMasterUrl;
         u.product = s.cdKeyProduct;
         for (const std::string& e : s.motdEditors) u.motdEditors += (u.motdEditors.empty() ? "" : ",") + e;
@@ -1826,7 +1865,7 @@ void DevPanel::drawWonTab(const Rect& area) {
     // ---- Emulator ----
     {
         const float labelW = 112;
-        const float h = pad * 2 + radioStep * 7 + fieldStep * 10 + 6;  // mode, 4 checkboxes, CD key, Apply row
+        const float h = pad * 2 + radioStep * 14 + fieldStep * 12 + 6;
         group({gx, y, gw, h}, "WON emulator");
         float cy = y + pad + 6;
         const float third = (gw - pad * 2) / 3.0f;
@@ -1860,6 +1899,23 @@ void DevPanel::drawWonTab(const Rect& area) {
         radio({gx + pad + labelW + pw, cy, pw, rowH}, "Optional", u.policy, 1);
         radio({gx + pad + labelW + pw * 2, cy, pw, rowH}, "Off", u.policy, 2);
         cy += radioStep;
+        text(ui, "P2P mesh backend (Local WON)", gx + pad, cy, kDim.r, kDim.g, kDim.b);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Auth: local mesh identity sign-in", u.meshAuth);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Master: discover and advertise mesh games", u.meshMaster);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Community: mesh IRC and local database", u.meshCommunity);
+        cy += radioStep;
+        checkbox({gx + pad, cy, gw - pad * 2, rowH}, "Hosted servers require mesh identity proof", u.meshGameAuth);
+        cy += radioStep;
+        field(cy, "won-mesh", "won-mesh-sidecar", u.meshSidecar, "bundled binary or won-mesh on PATH", labelW);
+        field(cy, "Bootstrap peers", "won-mesh-peers", u.meshBootstrap, "peer multiaddresses, comma separated", labelW);
+        const std::string ticket = rt.meshLoginTicketPath();
+        if (!ticket.empty())
+            text(ui, fit(ui, "Private sign-in ticket: " + ticket, gw - pad * 2),
+                 gx + pad, cy, kDim.r, kDim.g, kDim.b);
+        cy += radioStep;
         if (button({gx + pad, cy, 130, rowH + 4}, "Apply and save")) {
             won::WonSettings s = rt.settings();
             s.mode = u.mode == 1 ? won::WonSettings::Mode::Local : u.mode == 2 ? won::WonSettings::Mode::Remote
@@ -1873,6 +1929,13 @@ void DevPanel::drawWonTab(const Rect& area) {
             s.advertise = u.advertise.empty() ? s.bind : u.advertise;
             s.basePort = atoi(u.basePort.c_str());
             s.masterSources = u.sources.empty() ? "lan" : u.sources;
+            s.meshSettings = true;
+            s.meshAuth = u.meshAuth;
+            s.meshMaster = u.meshMaster;
+            s.meshCommunity = u.meshCommunity;
+            s.meshGameAuth = u.meshGameAuth;
+            s.meshSidecar = u.meshSidecar;
+            s.meshBootstrap = u.meshBootstrap;
             s.tribesnextMasterUrl = u.tnUrl.empty() ? won::kTribesNextMasterUrl : u.tnUrl;
             s.cdKeyProduct = u.product.empty() ? "Tribes2" : u.product;
             s.cdKeyPolicy = u.policy == 0 ? won::CdKeyPolicy::Strict : u.policy == 2 ? won::CdKeyPolicy::Off
@@ -1902,29 +1965,49 @@ void DevPanel::drawWonTab(const Rect& area) {
                 p = c + 1;
             }
             std::string err;
-            u.message = rt.configure(s, &err) ? (u.mode == 0 ? "WON emulator off" : "Applied") : "Failed: " + err;
-            persist("wonMode", u.mode == 1 ? "local" : u.mode == 2 ? "remote" : "off");
-            persist("wonEndpoint", u.endpoint);
-            if (!u.verifier.empty()) persist("wonVerifier", u.verifier);
-            persist("wonBind", s.bind);
-            persist("wonAdvertise", s.advertise);
-            persist("wonBasePort", u.basePort);
-            persist("wonMasterSources", s.masterSources);
-            persist("wonTribesNextMasterUrl", s.tribesnextMasterUrl);
-            persist("wonCdKeyProduct", s.cdKeyProduct);
-            persist("wonCdKeyPolicy", won::cdKeyPolicyName(s.cdKeyPolicy));
-            persist("wonAutoEnroll", u.autoEnroll ? "1" : "0");
-            persist("wonRefreshTribesnext", u.refreshTn ? "1" : "0");
-            persist("wonServerTribesNextAuth", u.serverAuth ? "1" : "0");
-            persist("wonAccountCreation", u.allowCreate ? "1" : "0");
-            persist("wonMotdEditors", u.motdEditors);
-            persist("wonStoreDirs", u.storeDirs);
+            const auto previous = rt.settings();
+            if (rt.configure(s, &err)) {
+                u.message = u.mode == 0 ? "WON emulator off" : "Applied";
+                persist("wonMode", u.mode == 1 ? "local" : u.mode == 2 ? "remote" : "off");
+                persist("wonEndpoint", u.endpoint);
+                if (!u.verifier.empty()) persist("wonVerifier", u.verifier);
+                persist("wonBind", s.bind);
+                persist("wonAdvertise", s.advertise);
+                persist("wonBasePort", u.basePort);
+                persist("wonMasterSources", s.masterSources);
+                persist("wonTribesNextMasterUrl", s.tribesnextMasterUrl);
+                persist("wonCdKeyProduct", s.cdKeyProduct);
+                persist("wonCdKeyPolicy", won::cdKeyPolicyName(s.cdKeyPolicy));
+                persist("wonAutoEnroll", u.autoEnroll ? "1" : "0");
+                persist("wonRefreshTribesnext", u.refreshTn ? "1" : "0");
+                persist("wonServerTribesNextAuth", u.serverAuth ? "1" : "0");
+                persist("wonAccountCreation", u.allowCreate ? "1" : "0");
+                persist("wonMotdEditors", u.motdEditors);
+                persist("wonStoreDirs", u.storeDirs);
+                persist("wonMeshAuth", u.meshAuth ? "1" : "0");
+                persist("wonMeshMaster", u.meshMaster ? "1" : "0");
+                persist("wonMeshCommunity", u.meshCommunity ? "1" : "0");
+                persist("wonMeshGameAuth", u.meshGameAuth ? "1" : "0");
+                persist("wonMeshSidecar", u.meshSidecar);
+                persist("wonMeshBootstrap", u.meshBootstrap);
+            } else {
+                std::string restored;
+                const bool ok = rt.configure(previous, &restored);
+                u.message = "Failed: " + err + (ok ? "" : "; previous settings: " + restored);
+            }
         }
         if (!u.message.empty()) {
             const bool failed = u.message.rfind("Failed", 0) == 0;
             text(ui, fit(ui, u.message, gw - pad * 2 - 150), gx + pad + 140, cy + (rowH - ui->charHeight) * 0.5f + 2,
                  failed ? kBad.r : kOk.r, failed ? kBad.g : kOk.g, failed ? kBad.b : kOk.b);
         }
+        cy += radioStep;
+        const auto& active = rt.settings();
+        const bool profilesAvailable = active.mode == won::WonSettings::Mode::Local &&
+                                       active.meshCommunity && active.directoryPort > 0;
+        if (button({gx + pad, cy, 155, rowH + 4}, "Mesh Profiles...", profilesAvailable) &&
+            !openMeshProfiles(active.directoryPort))
+            u.message = "Failed to open Mesh Profiles.";
         y += h + pad;
     }
 

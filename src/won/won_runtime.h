@@ -12,6 +12,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -41,6 +42,9 @@ struct WonSettings {
     uint32_t passwordIterations = 310000;  // PBKDF2 cost for new native accounts
     std::string masterSources = "tribesnext,lan";  // "tribesnext,lan,torque=host:port"
     std::string backends;               // ordered JSON backend list (overrides masterSources); "" = default
+    bool meshSettings = false;         // explicit choices from the WON panel or torch.cfg
+    bool meshAuth = false, meshMaster = false, meshCommunity = false, meshGameAuth = false;
+    std::string meshSidecar, meshBootstrap, meshDefaultSidecar;
     std::string tribesnextMasterUrl = kTribesNextMasterUrl;
     CdKeyPolicy cdKeyPolicy = CdKeyPolicy::Optional;
     std::string cdKeyProduct = "Tribes2";
@@ -63,6 +67,7 @@ public:
     // What configure() did beyond the plain mode, e.g. that a WON service already running on the ports
     // (t2launch's wonemu) is used instead of starting one. Empty when nothing to say.
     const std::string& note() const { return note_; }
+    std::string meshLoginTicketPath() const;
     void shutdown();
     WonSettings::Mode mode() const { return settings_.mode; }
     bool enabled() const { return settings_.mode != WonSettings::Mode::Off; }
@@ -102,6 +107,19 @@ public:
     bool masterGameTypes(std::vector<std::string>& games, std::vector<std::string>& missions);
     // WONLoginIRC([token]): the CERT token, the answer to a challenge, or "OK"/"ERROR" for the reply.
     std::string loginIrc(const std::string& token);
+    // Local-only wonemu control bridge for the P2P TribesNext proof exchange.
+    std::string meshAuthExchangeBegin(const std::string& peerId, const std::string& certificate,
+                                      const std::string& clientNonce);
+    std::string meshAuthExchangeComplete(const std::string& challengeId, const std::string& proof);
+    std::string meshIdentityPublic();
+    std::string meshIdentitySign(const std::string& transcript);
+    std::string meshIdentityNonce();
+    std::string meshIdentityVerify(const std::string& peerId, const std::string& publicKey,
+                                   const std::string& transcript, const std::string& signature);
+    std::string meshGameTunnel(const std::string& peerId, uint16_t port);
+    std::string meshServerList();
+    // A present address with an empty owner is ambiguous.
+    std::map<std::string, std::string> meshServerOwners();
     // GetIRCServerList(0): records "host:port".
     std::string ircServerList();
 

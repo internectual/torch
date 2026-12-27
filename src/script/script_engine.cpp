@@ -12531,6 +12531,8 @@ bool ScriptEngine::init() {
             q.version = T2Version::build();  // what the 0x80 "current version" flag matches
             std::string body;
             for (const won::ServerAddress& a : won::WonRuntime::instance().masterList(q)) body += a.toString() + "\n";
+            Engine::instance().network().setMeshServerOwners(
+                won::WonRuntime::instance().meshServerOwners());
             Console::instance().setVariable("serverQuerySource", "master");
             Console::instance().printf(LogLevel::Info, "queryMasterServer (WON): %zu servers", (size_t)std::count(body.begin(), body.end(), '\n'));
             Engine::instance().network().queryMasterResults(body, (q.infoFlags & 0x80) != 0);
@@ -14101,6 +14103,27 @@ bool ScriptEngine::init() {
         if (!parseConsoleHostPort(args[0].toString(), host, port)) return VMValue(0);
         Engine::instance().game().connectToServer(host.c_str(), port);
         return VMValue(1);
+    });
+    tsInstance->registerNative("t2launch_joinMeshTunnel", [](const auto& args) -> VMValue {
+        if (args.size() != 2) return VMValue(0);
+        std::string host;
+        uint16_t port = 0;
+        if (!parseConsoleHostPort(args[0].toString(), host, port)) return VMValue(0);
+        const std::string peer = args[1].toString();
+        const std::string path = won::WonRuntime::instance().meshGameTunnel(peer, port);
+        const auto separator = path.find('\t');
+        if (separator == std::string::npos || path.rfind("ERR:", 0) == 0 ||
+            !parseConsoleHostPort(path.substr(0, separator), host, port) || host != "127.0.0.1" ||
+            (path.substr(separator+1) != "direct" && path.substr(separator+1) != "relay")) {
+            Console::instance().printf(LogLevel::Warn, "Could not open mesh game tunnel: %s", path.c_str());
+            return VMValue(0);
+        }
+        Console::instance().printf(LogLevel::Info, "Mesh game path: %s", path.c_str() + separator + 1);
+        Engine::instance().game().connectToServer(host.c_str(), port, peer);
+        return VMValue(1);
+    });
+    tsInstance->registerNative("mesh_game_tunnel_close", [](const auto& args) -> VMValue {
+        return VMValue(args.size() == 1 && won::WonRuntime::instance().meshGameTunnel(args[0].toString(), 0) == "1" ? 1 : 0);
     });
     tsInstance->registerNative("watchSelectedServer", [](const auto&) -> VMValue {
         auto* browser = Engine::instance().guiRenderer().findControl("GMJ_Browser");

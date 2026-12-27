@@ -1,5 +1,7 @@
-#include "platform/windows_compat.h"
 #include "net/network.h"
+#include "platform/windows_compat.h"
+#include "won/game_mesh_auth.h"
+#include "won/won_runtime.h"
 #include "net/observer_demo_recording.h"
 #include "net/observer_score_hud.h"
 #include "net/observer_replay_control.h"
@@ -53,6 +55,10 @@ static bool parseMessageIndex(const std::string& text, int& value) {
 // ─── Connection ───────────────────────────────────────────────────
 
 struct Connection::Impl {
+    std::string meshExpectedPeer;
+    bool meshProofSent = false;
+    bool meshProofRejected = false;
+    bool meshAdmitted = false;
     int sock = -1;
     sockaddr_in addr{};
 
@@ -306,7 +312,9 @@ void Connection::sendVoiceEvent(uint8_t sequence, uint8_t codec, uint8_t stream,
     impl->flushNativeMove();
 }
 
-bool Connection::connect(const char* host, uint16_t port) {
+bool Connection::connect(const char* host, uint16_t port, std::string expectedMeshPeer) {
+    impl->meshExpectedPeer = std::move(expectedMeshPeer);
+    impl->meshProofSent = impl->meshProofRejected = impl->meshAdmitted = false;
     if (impl->sock >= 0) {
         torch_close_socket(impl->sock);
         impl->sock = -1;
@@ -766,6 +774,34 @@ void Connection::update() {
                                              uint32_t(1) << targetGroup}] = event.sensorColors[targetGroup];
                                  }
                              }
+                            if (event.classId == 9 && event.guaranteed && !event.arguments.empty()) {
+                                const auto& args = event.arguments;
+                                if (args[0] == won::game_mesh::Challenge) {
+                                    if (!impl->meshProofSent && !impl->meshProofRejected) {
+                                        auto& runtime = won::WonRuntime::instance();
+                                        const auto proof = won::game_mesh::answer(impl->meshExpectedPeer, args,
+                                            [&] { return runtime.meshIdentityPublic(); },
+                                            [&](const std::string& tx) { return runtime.meshIdentitySign(tx); });
+                                        impl->meshProofRejected = proof.empty();
+                                        if (!proof.empty()) {
+                                            impl->meshProofSent = true;
+                                            impl->queueNativeCommand(won::game_mesh::Proof, proof);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if (args[0] == won::game_mesh::Admitted) {
+                                    if (args.size() == 1 && impl->meshProofSent && !impl->meshAdmitted) {
+                                        impl->meshAdmitted = true;
+                                        // The first observer setup ran on transport accept, while
+                                        // the mesh server was still ignoring game commands.
+                                        impl->queueNativeCommand("setPlayerTeam", {"0"});
+                                        impl->queueNativeCommand("ScopeCommanderMap", {"1"});
+                                        impl->queueNativeCommand("WatchOnly", {"ImaWatcher"});
+                                    }
+                                    continue;
+                                }
+                            }
                             impl->acknowledgeMissionPhase(event);
                             if (event.classId == 9 && commandCb)
                                 commandCb(event.message);
@@ -1157,6 +1193,14 @@ void Connection::update() {
         }
     }
 
+    if (impl->meshProofRejected) {
+        impl->meshProofRejected = false;
+        Console::instance().printf(LogLevel::Warn, "Mesh game challenge rejected.");
+        if (connectCb) connectCb(false);
+        disconnect();
+        return;
+    }
+
     // ── Timeout ──────────────────────────────────────────────────
     if ((connState == Connecting || connState == Challenging) &&
         (now - impl->connectTime) > 10.0) {
@@ -1440,6 +1484,11 @@ void NetworkManager::update() {
                     continue;
                 }
                 const std::string key = info.addr.toString();
+                const auto meshOwner = meshOwners_.find(key);
+                if (meshOwner != meshOwners_.end()) {
+                    info.meshPeerId = meshOwner->second;
+                    info.meshOwnerAmbiguous = meshOwner->second.empty();
+                }
                 if (impl->seenServers.find(key) == impl->seenServers.end()) {
                     info.query = ServerInfo::Query::Querying;
                     impl->seenServers[key] = info;
@@ -1529,6 +1578,7 @@ void NetworkManager::destroyConnection(Connection* conn) {
 }
 
 void NetworkManager::queryLanServers() {
+    meshOwners_.clear();
     impl->matchBuild = true;  // LAN lists only what this build can join
     Console::instance().setVariable("serverQuerySource", "lan");
     Console::instance().setVariable("serverQueryDemoMode",
@@ -1573,6 +1623,7 @@ void NetworkManager::queryLanServers() {
 }
 
 void NetworkManager::queryMasterServer(const char* masterUrl) {
+    meshOwners_.clear();
     if (!masterUrl || !*masterUrl) {
         Console::instance().printf(LogLevel::Warn,
             "Master query skipped: no master URL configured; falling back to LAN discovery");

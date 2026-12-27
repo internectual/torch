@@ -64,6 +64,10 @@ public:
     // or the client's ServerConnection.
     bool isServer = true;
     bool local = false;
+    bool meshAdmissionPending = false;
+    std::vector<std::string> meshProof;
+    std::string meshExpectedPeer;
+    bool meshProofSent = false;
     // GameConnection::setBlackOut / getBlackOut (the local connection's
     // fade to or from black, drawn by GameRenderFilters).
     bool fadeToBlack = false;

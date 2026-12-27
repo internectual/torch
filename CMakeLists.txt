@@ -322,6 +322,11 @@ add_custom_target(vision_assets ALL
     COMMENT "Vision page files")
 add_dependencies(torch vision_assets)
 install(DIRECTORY assets/vision/web DESTINATION share/torch/assets/vision)
+configure_file(third_party/wonemu/python/mesh_files_gui.py mesh_files_gui.py COPYONLY)
+configure_file(third_party/wonemu/python/mesh_identity_gui.py mesh_identity_gui.py COPYONLY)
+configure_file(third_party/wonemu/python/mesh_profiles_gui.py mesh_profiles_gui.py COPYONLY)
+install(FILES third_party/wonemu/python/mesh_files_gui.py third_party/wonemu/python/mesh_identity_gui.py
+              third_party/wonemu/python/mesh_profiles_gui.py DESTINATION share/torch)
 
 # Dedicated server runtime; it shares the engine source set but runs headless.
 add_executable(torch_server
@@ -548,6 +553,12 @@ torch_add_engine_test(torch_network_loopback_test torch_network_loopback
     tests/network_loopback_test.cpp
     ${TORCH_INTEGRATION_ENGINE_SOURCES}
 )
+# Runs with a disposable local wonemu and a separately built Go mesh sidecar.
+add_executable(torch_mesh_game_admission_probe EXCLUDE_FROM_ALL
+    tests/mesh_game_admission_probe.cpp
+    ${TORCH_ENGINE_SOURCES}
+)
+torch_configure_engine_test(torch_mesh_game_admission_probe)
 
 torch_add_engine_test(torch_nav_graph_test torch_nav_graph
     tests/nav_graph_test.cpp
@@ -901,7 +912,6 @@ if(BUILD_TESTING)
 
     torch_add_unit_test(torch_postfx_preset_test torch_postfx_preset tests/postfx_preset_test.cpp)
 endif()
-
 
 if(MINGW)
     target_compile_options(torch_reshadefx PRIVATE -fno-char8_t)
