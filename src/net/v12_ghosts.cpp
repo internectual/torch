@@ -463,7 +463,11 @@ static bool readStaticShapePayload(V12BitStream& stream, bool initial,
             state->rotationW = transform.w;
             state->hasRotation = true;
         }
-        stream.readPoint3F();
+        const auto scale = stream.readPoint3F();
+        if (state) {
+            state->staticScale = scale;
+            state->hasStaticScale = true;
+        }
     }
     stream.readFlag(); // powered
     return !stream.failed();
@@ -1277,6 +1281,10 @@ PlayerGhostState mergePlayerGhostState(const PlayerGhostState& base,
         merged.headPitch = update.headPitch;
         merged.headYaw = update.headYaw;
         merged.hasHeadAngles = true;
+    }
+    if (update.hasStaticScale) {
+        merged.staticScale = update.staticScale;
+        merged.hasStaticScale = true;
     }
     if (update.hasRotation) {
         merged.rotation = update.rotation;

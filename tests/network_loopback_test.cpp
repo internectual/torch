@@ -5327,7 +5327,11 @@ int main() {
         client.isServer = false;
         DemoParser parser;
         int packetIndex = 0;
-        server->deliver = [&](const std::vector<uint8_t>& packet) { client.receivePacket(packet.data(), packet.size()); };
+        bool dropNext = false;
+        server->deliver = [&](const std::vector<uint8_t>& packet) {
+            if (dropNext) { dropNext = false; return; }
+            client.receivePacket(packet.data(), packet.size());
+        };
         client.onServerPacket = [&](const std::vector<uint8_t>& packet) {
             PacketData data = parser.parsePacket(packet.data(), packet.size(), packetIndex++);
             for (const auto& event : data.events)
@@ -5336,7 +5340,10 @@ int main() {
                                               (uint32_t)event.ghostCount);
         };
         client.deliver = [&](const std::vector<uint8_t>& packet) {
-            parser.onSendPacketTrigger();
+            V12BitStream stream(packet.data(), packet.size());
+            V12::DnetHeader header;
+            assert(V12::readDnetHeader(stream, header));
+            if (header.packetType == V12::PacketType::Data) parser.onSendPacketTrigger();
             server->receivePacket(packet.data(), packet.size());
         };
         server->activateGhosting();
@@ -5354,6 +5361,24 @@ int main() {
         const std::string farTarget = ScriptEngine::instance().objectKey(
             ScriptEngine::instance().findObject("NoSkyScopeTarget"));
         assert(server->ghostIndex(farTarget) >= 0);
+
+        // Loading pauses normal client sends. Lose the first packet carrying
+        // a new ghost and verify the server resends its creation before it
+        // considers the object known, even across a full receive window.
+        script.ts()->execute("new Camera(LoadingScopeTarget) { position = \"0 10 0\"; };");
+        const auto loadingTarget = script.objectKey(script.findObject("LoadingScopeTarget"));
+        const auto clientSeq = client.protocolState().lastSent();
+        const auto serverSeq = server->protocolState().lastSent();
+        dropNext = true;
+        server->checkPacketSend(now);
+        assert(!dropNext && server->ghostIndex(loadingTarget) < 0);
+        for (int i = 1; i <= 40; ++i) server->checkPacketSend(now + i * 0.2);
+        assert(client.protocolState().lastSent() == clientSeq);
+        assert(server->protocolState().lastSent() == serverSeq + 41);
+        const int recovered = server->ghostIndex(loadingTarget);
+        assert(recovered >= 0 && parser.getParseFault().empty());
+        const auto* target = parser.getGhostTracker().getGhost(recovered);
+        assert(target && target->className == "Camera" && target->position.y == 10.0f);
     }
     {
         // activateGhosting sends the ScopeAlways scene as GhostAlwaysObject

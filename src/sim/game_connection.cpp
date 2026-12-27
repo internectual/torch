@@ -824,6 +824,7 @@ void GameConnection::receivePacket(const uint8_t* data, size_t size) {
     if (!isServer) FrameTelemetry::get().clientPacketReceived(Timer::now());
     if (!isServer) {
         clientReadPacket(stream, data, size);
+        if (result.ackDue && deliver) transmit(protocol.buildPacket(V12::PacketType::Ack));
         return;
     }
     readRates(stream);

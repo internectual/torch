@@ -6,6 +6,15 @@
 #include <cmath>
 
 int main() {
+    // Stock lobby at 640x480 and 800x600, 7px frame on each edge.
+    const int history = 50 * 12 + 4;
+    for (int pane : {164, 284}) {
+        assert(guiLobbyChatY(pane, history, 0) + history == pane);
+        assert(guiLobbyChatY(pane, history + 12, 0) + history + 12 == pane);
+        assert(guiLobbyChatY(pane, history, 30) + history == pane + 30);
+        assert(guiLobbyChatY(pane, history, 1000) == 0);
+        assert(guiLobbyChatY(pane, 16, 0) == 0);
+    }
     const GuiViewport wide = guiViewport(1920, 1080, 640, 480);
     assert(wide.x == 240 && wide.y == 0 && wide.width == 1440 && wide.height == 1080);
     float x = 0, y = 0;

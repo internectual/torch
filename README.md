@@ -43,6 +43,18 @@ cmake --build build --parallel
 
 `torch.cfg` is read from the current directory (or the executable directory). Set `dataDir` there for a persistent config. The default output directory is `~/.torch` and logs go to `outputDir/console.log`.
 
+### Replaying a live packet fault
+
+On the first game-state, event or ghost parse fault in a live connection, Torch saves a private directory under `outputDir/packet-faults/` and prints its path in `console.log`. Keep both files together. `packet.bin` is the exact incoming datagram. `context.bin` contains earlier incoming game packets from that connection and timing markers for sends and moves. It omits outgoing payloads and movement inputs. **Incoming packets can contain private chat and player information.** Keep dumps local, delete them when finished, or set `TORCH_PACKET_DUMPS=0` before launching to disable capture.
+
+Run the command printed in the log with the Torch executable you want to test. For example, from the source tree run
+
+```sh
+./build/torch --replay-packet-fault "$HOME/.torch/packet-faults/<directory-name>"
+```
+
+Replace `<directory-name>` with the saved folder name. Replay runs offline without launching the game. Exit status 0 means the same section failed at the saved block, 1 means the result changed, and 2 indicates invalid input.
+
 ## Requirements & build
 
 ### Dependencies

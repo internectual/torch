@@ -10,6 +10,15 @@
 
 namespace TextLayout {
 
+// A literal '<' in a name must not consume a later tag or message.
+inline size_t richTagEnd(std::string_view text, size_t start) {
+    if (start + 1 >= text.size()) return std::string_view::npos;
+    const auto first = static_cast<unsigned char>(text[start + 1]);
+    if (!std::isalpha(first) && first != '/') return std::string_view::npos;
+    const auto end = text.find_first_of("<>\r\n", start + 1);
+    return end != std::string_view::npos && text[end] == '>' ? end : std::string_view::npos;
+}
+
 inline bool isInlineWhitespace(char value) {
     return std::isspace(static_cast<unsigned char>(value)) && value != '\n';
 }

@@ -713,7 +713,9 @@ void Connection::update() {
                     impl->sendRaw(impl->nativeProtocol.buildPacket(V12::PacketType::Ack));
                 if (result.accepted && result.dispatchData &&
                     header.packetType == V12::PacketType::Data) {
-                    nativeDataReceived = true;
+                    if (result.ackDue)
+                        impl->sendRaw(impl->nativeProtocol.buildPacket(V12::PacketType::Ack));
+                    nativeDataReceived = !result.ackDue;
                     std::vector<V12::ServerEvent> events;
                     V12::ServerGameState gameState;
                     V12Vec3 compressionPoint = impl->nativeCompressionPoint;

@@ -791,6 +791,7 @@ struct GhostEntry {
     Vec3 cameraEuler{};
     Vec4 renderRotation{};
     bool hasRotation{};
+    Vec3 staticScale{1, 1, 1};
     bool hasCameraEuler{};
     bool hasVelocity{};
     bool hasSteering{};
@@ -1291,6 +1292,8 @@ public:
     // connection produces them (server packets, move ticks, sends).
     // A live connection's stream; connectSequence as the connection has it.
     void beginLiveStream(uint32_t connectSequence = 0);
+    void setFaultDumpRoot(const std::string& root) { faultDumpRoot_ = root; }
+    static int replayPacketFault(const std::string& directory);
     void appendLiveBlock(int type, const uint8_t* data, size_t size);
     bool isLiveStream() const { return live_; }
     // Log prefix: the reader decodes both recordings and live connections.
@@ -1360,6 +1363,8 @@ private:
     // Decompressed block stream
     uint8_t* decompressed{};
     bool live_ = false;
+    std::string faultDumpRoot_;
+    void dumpPacketFault(const char* stage, int blockIndex) const;
     bool liveRecordingFirstPerson_ = true;
     float liveRecordingFov_ = 90.f;
     V12::ObserverDemoRecording liveRecorder_{};

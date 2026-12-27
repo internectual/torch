@@ -65,6 +65,8 @@ struct PlayerGhostState {
     bool hasTargetId = false;
     V12Vec3 position{};
     V12Vec3 rotation{};
+    V12Vec3 staticScale{1, 1, 1};
+    bool hasStaticScale = false;
     float rotationW = 1.0f;
     float health = 100.0f;
     float maxHealth = 100.0f;

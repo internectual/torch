@@ -10578,6 +10578,14 @@ Vec3 Game::demoGhostRenderPosition(GhostEntry& ghost, int index) {
     return ghost.renderPos;
 }
 
+// Scale in object space so rotation and the world-space anchor stay intact.
+// The same model also places the static collision hull.
+static MatrixF applyStaticScale(const MatrixF& model, const GhostEntry& ghost) {
+    const auto& s = ghost.staticScale;
+    if (s.x == 1 && s.y == 1 && s.z == 1) return model;
+    return model * Math::torqueScaleToYUp({s.x, s.y, s.z});
+}
+
 MatrixF Game::demoGhostModel(const GhostEntry& ghost, int index, const DTSShape& shape,
                              const Vec3& pos, bool projectile) const {
     MatrixF model;
@@ -10596,6 +10604,7 @@ MatrixF Game::demoGhostModel(const GhostEntry& ghost, int index, const DTSShape&
     } else {
         model.identity();
     }
+    model = applyStaticScale(model, ghost);
     if (shape.nativeDTS) model = model * Math::nativeDtsFrame();
     if (projectile && ghost.hasProjectileScale)
         model.setScale({ghost.projectileScale.x, ghost.projectileScale.y, ghost.projectileScale.z});
@@ -13944,6 +13953,7 @@ void Game::render(float dt) {
                     QuatF q(g->renderRotation.x, g->renderRotation.y, g->renderRotation.z, g->renderRotation.w);
                     model = Math::torqueQuaternionToYUp(q);
                 }
+              model = applyStaticScale(model, *g);
               if (g->shape->nativeDTS) {
                     model = model * Math::nativeDtsFrame();
               }
@@ -15237,6 +15247,10 @@ void Game::connectToServer(const char* host, uint16_t port) {
                   ghost->position = {state->position.x, state->position.y, state->position.z};
                   ghost->hasPosition = true;
               }
+              if (state->hasStaticScale) {
+                  const auto& s = state->staticScale;
+                  ghost->staticScale = {s.x, s.y, s.z};
+              }
               if (state->hasRotation) {
                   ghost->rotation = {state->rotation.x, state->rotation.y,
                                      state->rotation.z, state->rotationW};
@@ -16352,6 +16366,9 @@ void Game::startLiveClient(GameConnection& connection) {
     if (demoParser) delete demoParser;
     demoParser = new DemoParser;
     demoParser->beginLiveStream(connection.getConnectSequence());
+    const char* dumps = std::getenv("TORCH_PACKET_DUMPS");
+    if (!dumps || std::strcmp(dumps, "0") != 0)
+        demoParser->setFaultDumpRoot(Console::instance().getStringVariable("outputDir", ""));
     // SimDataBlockEvent::process: clientReceivedDataBlock(index, total)
     // drives the loading screen's datablock progress.
     demoParser->onSimDataBlock = [](uint32_t index, uint32_t total) {

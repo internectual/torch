@@ -1,5 +1,8 @@
 #include "core/t2_version.h"
 #include <set>
+#include <filesystem>
+#include <fstream>
+#include <chrono>
 #include "game/demo.h"
 #include "net/remote_command.h"
 #include "net/v12_datablocks.h"
@@ -3081,7 +3084,8 @@ static void readStaticShapeData(BitStream& bs, bool isInitial, const Vec3& cp, G
         float qw = sqrtf(fmaxf(0, 1.0f - (qx*qx + qy*qy + qz*qz)));
         if (qwNeg) qw = -qw;
         if (entry) { entry->rotation = {qx, qy, qz, qw}; entry->hasRotation = true; }
-        bs.readPoint3F(); // scale
+        const Vec3 scale = bs.readPoint3F();
+        if (entry) entry->staticScale = scale;
     }
     bs.readFlag(); // powered
 }
@@ -3110,7 +3114,7 @@ static void readItemData(BitStream& bs, bool isInitial, const Vec3&, GhostEntry*
         const bool atRest = bs.readFlag();
         const Vec3 velocity = atRest ? Vec3{} : bs.readPoint3F();
         const bool warp = bs.readFlag();
-        if (entry) {
+        if (entry && !bs.isError()) {
             entry->position = position;
             entry->itemAtRest = atRest;
             entry->itemVelocity = velocity;
@@ -4200,7 +4204,9 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
         GhostUpdate gu{};
         gu.index = bs.readInt(idSize);
         if (bs.isError()) break;
-        if (bs.readFlag()) {
+        const bool deleted = bs.readFlag();
+        if (bs.isError()) break;
+        if (deleted) {
             gu.type = GhostUpdate::Delete;
             noteLifetime(gu.index, recordStart, Operation::Delete);
             ghostTracker.deleteGhost(gu.index);
@@ -4211,6 +4217,7 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
         if (isNew) {
             gu.type = GhostUpdate::Create;
             gu.classId = readDemoGhostClass(bs);
+            if (bs.isError()) break;
             if (!V12::ghostClassName((size_t)gu.classId))
                 Console::instance().printf(LogLevel::Error,
                     "%s: first unknown packet ghost seq=%d index=%d class=%d bit=%d", logTag(),
@@ -4249,11 +4256,23 @@ void DemoParser::readGhosts(BitStream& bs, std::vector<GhostUpdate>& outGhosts, 
             bs.fail();
             break;
         }
+        // A class reader can recognize the class but run out of bits in
+        // its fields. Never count that record as a completed update.
+        if (bs.isError()) {
+            if (isNew) ghostTracker.deleteGhost(gu.index);
+            s_pendingBlowUps.resize(blowUpsBefore);
+            break;
+        }
         gu.updateBitsEnd = bs.getCurPos();
         noteLifetime(gu.index, recordStart, isNew ? Operation::Create : Operation::Update);
         // A TargetMask update may have moved the ghost off its target.
         if (entry) applyTarget(*entry);
         outGhosts.push_back(gu);
+        // A live Item update can end on the last bit of the datagram,
+        // without a separate "more" flag. Only infer that boundary after
+        // the entire known payload, never for creates or other classes.
+        if (live_ && !isNew && bs.getRemainingBits() == 0 && entry && entry->className == "Item")
+            break;
     }
     if (bs.isError()) {
         const bool known = failIndex >= 0 && failIndex < 1024;
@@ -4300,7 +4319,8 @@ bool DemoParser::applyProtocolHeader(const DnetHeader& dnet, bool& dispatchData)
     recvAckMask <<= shift;
     if (dnet.packetType == 0) recvAckMask |= 1;
     for (uint32_t ackSeq = highestAckedSeq + 1; ackSeq <= highestAck; ++ackSeq) {
-        if (dnet.ackMask & (1u << ((highestAck - ackSeq) & 0x1f))) {
+        const uint32_t age = highestAck - ackSeq;
+        if (age < 32 && (dnet.ackMask & (1u << age))) {
             lastRecvAckAck = lastSeqRecvdAtSend[ackSeq & 0x1f];
             connectionEstablished = true;
         }
@@ -4314,9 +4334,117 @@ bool DemoParser::applyProtocolHeader(const DnetHeader& dnet, bool& dispatchData)
     return true;
 }
 
+// context.bin starts with a versioned ASCII header, followed by live block
+// headers and incoming bytes up to (but excluding) packet.bin. A move needs
+// only its tick, never the player's inputs. Send markers advance the ACK window.
+void DemoParser::dumpPacketFault(const char* stage, int blockIndex) const {
+    namespace fs = std::filesystem;
+    const auto save = [&]() -> fs::path {
+        if (blockIndex < 0 || blockIndex != blockCursor_ - 1 || blockStreamOffset < 2 ||
+            size_t(blockStreamOffset) > decompressedSize) return {};
+        const fs::path root = fs::path(faultDumpRoot_) / "packet-faults";
+        std::error_code ec;
+        fs::create_directories(root, ec);
+        if (ec) return {};
+        const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto dir = root / (std::to_string(timestamp) + "-" + stage + "-" + std::to_string(blockIndex));
+        if (!fs::create_directory(dir, ec)) return {};
+#ifndef _WIN32
+        fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+        if (ec) return {};
+#endif
+        std::ofstream context(dir / "context.bin", std::ios::binary);
+        context << "TORCHFAULT1 " << (connectSequence & 1u) << ' ' << blockIndex << ' ' << stage << '\n';
+        const auto* cursor = decompressed;
+        const auto* end = decompressed + blockStreamOffset;
+        for (int index = 0; index <= blockIndex; ++index) {
+            if (end - cursor < 2) return {};
+            const int header = cursor[0] | (cursor[1] << 8);
+            const int type = header >> 12, length = header & 0xfff;
+            cursor += 2;
+            if (end - cursor < length) return {};
+            if (index == blockIndex) {
+                if (type != T2Demo::BlockTypePacket || cursor + length != end) return {};
+                std::ofstream packet(dir / "packet.bin", std::ios::binary);
+                packet.write(reinterpret_cast<const char*>(cursor), length);
+                packet.close();
+                context.close();
+                if (!packet || !context) return {};
+                return dir;
+            }
+            if (type == T2Demo::BlockTypePacket) {
+                context.write(reinterpret_cast<const char*>(cursor - 2), length + 2);
+            } else {
+                context.put(0);
+                context.put(static_cast<char>(type << 4));
+            }
+            cursor += length;
+        }
+        return {};
+    };
+    const auto path = save();
+    if (path.empty())
+        Console::instance().printf(LogLevel::Error, "Net: could not save packet fault under %s", faultDumpRoot_.c_str());
+    else
+        Console::instance().printf(LogLevel::Info, "Net: saved private packet dump. Replay: torch --replay-packet-fault \"%s\"",
+                                   path.string().c_str());
+}
+
+int DemoParser::replayPacketFault(const std::string& directory) {
+    namespace fs = std::filesystem;
+    const auto invalid = [] {
+        std::fprintf(stderr, "Invalid or incomplete Torch packet dump. Expected context.bin and packet.bin.\n");
+        return 2;
+    };
+    std::ifstream context(fs::path(directory) / "context.bin", std::ios::binary);
+    std::ifstream packet(fs::path(directory) / "packet.bin", std::ios::binary | std::ios::ate);
+    char line[96];
+    if (!context.getline(line, sizeof(line)) || !packet) return invalid();
+    const auto length = packet.tellg();
+    if (length <= 0 || length > 4095) return invalid();
+    packet.seekg(0);
+    std::istringstream header(line);
+    std::string magic, stage;
+    int parity, target;
+    if (!(header >> magic >> parity >> target >> stage) || magic != "TORCHFAULT1" ||
+        (parity != 0 && parity != 1) || target < 0 ||
+        (stage != "gameState" && stage != "event" && stage != "ghost")) return invalid();
+
+    auto parser = std::make_unique<DemoParser>();
+    parser->beginLiveStream(parity);
+    std::array<uint8_t, 4095> bytes;
+    for (int i = 0; i < target; ++i) {
+        const int lo = context.get(), hi = context.get();
+        if (lo < 0 || hi < 0) return invalid();
+        const int type = hi >> 4, size = lo | ((hi & 15) << 8);
+        if (type == T2Demo::BlockTypePacket) {
+            if (!size || !context.read(reinterpret_cast<char*>(bytes.data()), size)) return invalid();
+            parser->parsePacket(bytes.data(), size, i);
+            if (!parser->getParseFault().empty()) {
+                std::fprintf(stderr, "Replay diverged before block %d: %s\n", target, parser->getParseFault().c_str());
+                return 1;
+            }
+            parser->consumeExplosions();
+            parser->consumeBlowUps();
+        } else if (type == T2Demo::BlockTypeSendPacket && !size) {
+            parser->onSendPacketTrigger();
+        } else if (type != T2Demo::BlockTypeMove || size) return invalid();
+        parser->moveTicksBefore_.push_back(parser->moveTicksBefore_.back() + (type == T2Demo::BlockTypeMove));
+    }
+    if (context.peek() != EOF || !packet.read(reinterpret_cast<char*>(bytes.data()), length)) return invalid();
+    const auto decoded = parser->parsePacket(bytes.data(), length, target);
+    const bool reproduced = parser->getParseFault() == stage + " section failed at block " + std::to_string(target);
+    std::printf("%s %s fault at block %d (sequence %d, %ld bytes, %zu complete ghost updates)\n",
+                reproduced ? "Reproduced" : "Did not reproduce", stage.c_str(), target,
+                decoded.dnetHeader.seqNumber, static_cast<long>(length), decoded.ghosts.size());
+    return reproduced ? 0 : 1;
+}
+
 void DemoParser::recordParseFault(const char* stage, int blockIndex) {
     if (!parseFault_.empty()) return;
     parseFault_ = std::string(stage) + " section failed at block " + std::to_string(blockIndex);
+    if (live_ && !faultDumpRoot_.empty()) dumpPacketFault(stage, blockIndex);
     Console::instance().printf(LogLevel::Error,
         "%s: parse fault (%s); later packets are dropped", logTag(), parseFault_.c_str());
 }
@@ -4551,7 +4679,16 @@ PacketData DemoParser::parsePacket(const uint8_t* data, size_t size, int blockIn
         const auto& gs = pd.gameState;
         if (gs.cameraFov > 0) liveRecordingFov_ = gs.cameraFov;
         const bool wasReady = liveRecorder_.ready(), wasWaiting = liveRecorder_.needsSeed();
-        liveRecorder_.livePacket({data, size}, payloadStart, liveRecordingStrings,
+        // Record an explicit end flag for strict demo readers even if the
+        // datagram ended exactly on the last complete update.
+        std::span<const uint8_t> recordingPacket(data, size);
+        std::vector<uint8_t> terminated;
+        if (!lifetime.empty() && lifetime.back().end == size * 8) {
+            terminated.assign(data, data + size);
+            terminated.push_back(0);
+            recordingPacket = terminated;
+        }
+        liveRecorder_.livePacket(recordingPacket, payloadStart, liveRecordingStrings,
             initialBlock.taggedStrings, dbs, ghosts, ghostTracker.size(),
             gs.compressionPoint.x == 0 && gs.compressionPoint.y == 0 && gs.compressionPoint.z == 0,
             liveRecordingNextEvent_, epoch, startupComplete,

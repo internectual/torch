@@ -3,6 +3,9 @@
 #include "net/v12_ghosts.h"
 
 #include <bit>
+#include <filesystem>
+#include <chrono>
+#include <fstream>
 
 #include <algorithm>
 #include <cstdarg>
@@ -68,7 +71,125 @@ static bool sameBlocks(const std::vector<DemoBlock>& left,
 }
 
 int main(int argc, char** argv) {
-    CHECK(argc == 2);
+    const bool keepDump = argc == 3 && std::string(argv[1]) == "--write-packet-fixture";
+    CHECK(argc == 2 || keepDump);
+
+    {
+        // Two existing Items. Align the second payload to a byte boundary
+        // and exercise the 288-bit final update seen in the Firestorm log.
+        auto packet = [](unsigned seq, bool create) {
+            V12BitWriter w;
+            w.writeFlag(true);
+            w.writeFlag(false);
+            w.writeUnsigned(seq, 9);
+            w.writeUnsigned(0, 14); // highest ACK, type, ACK bytes
+            w.writeUnsigned(0, 2); // rate flags
+            w.writeUnsigned(0, 32); // move ACK
+            w.writeFlag(false); // flash
+            w.writeFlag(true); // lock flags present
+            w.writeUnsigned(0, 8); // locks, seeker, ping, jam, control, visibility, FOV
+            w.writeUnsigned(0, 2); // no events
+            w.writeFlag(true);
+            w.writeUnsigned(6, 3); // nine-bit indices
+            for (int index : {105, 106}) {
+                w.writeFlag(true);
+                w.writeUnsigned(index, 9);
+                w.writeFlag(false);
+                if (create) w.writeUnsigned(16, 7);
+                if (create || index == 105) {
+                    w.writeUnsigned(0, 7); // empty GameBase, ShapeBase and Item masks
+                    continue;
+                }
+                w.writeFlag(true);
+                w.writeUnsigned(7, 11); // datablock
+                w.writeFlag(false); // target
+                w.writeFlag(true); // ShapeBase masks
+                w.writeFlag(true);
+                w.writeUnsigned(0, 26); // damage
+                w.writeUnsigned(0, 4); // sound, threads, images, cloak
+                w.writeFlag(true);
+                w.writeFlag(false); // unmount
+                w.writeFlag(false); // initial appearance
+                w.writeFlag(true);
+                w.writeUnsigned(3, 10); // thrower
+                w.writeFlag(true);
+                w.writeFlag(false);
+                w.writeUnsigned(0, 32); // rotation
+                w.writeFlag(true);
+                for (float v : {1.f, 2.f, 3.f}) w.writeUnsigned(std::bit_cast<uint32_t>(v), 32);
+                w.writeFlag(false); // moving
+                for (float v : {4.f, 5.f, 6.f}) w.writeUnsigned(std::bit_cast<uint32_t>(v), 32);
+                w.writeFlag(true); // warp
+            }
+            if (create) w.writeFlag(false);
+            return w;
+        };
+        const auto create = packet(1, true);
+        const auto tail = packet(2, false);
+        CHECK(tail.sizeBits() == 104 + 288);
+        {
+            namespace fs = std::filesystem;
+            const auto root = keepDump ? fs::path(argv[2]) : fs::temp_directory_path() /
+                ("torch-fault-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            CHECK(fs::create_directory(root));
+            auto live = std::make_unique<DemoParser>();
+            live->beginLiveStream();
+            live->setFaultDumpRoot(root.string());
+            std::array<uint8_t, 64> movement;
+            movement.fill(0xab);
+            live->appendLiveBlock(T2Demo::BlockTypePacket, create.data().data(), create.data().size());
+            live->appendLiveBlock(T2Demo::BlockTypeMove, movement.data(), movement.size());
+            live->appendLiveBlock(T2Demo::BlockTypeSendPacket, nullptr, 0);
+            auto bad = tail.data();
+            bad.pop_back();
+            bad[1] |= 8; // highestAck = 1, requires replaying the send marker
+            live->appendLiveBlock(T2Demo::BlockTypePacket, bad.data(), bad.size());
+            live->appendLiveBlock(T2Demo::BlockTypePacket, tail.data().data(), tail.data().size());
+            while (std::unique_ptr<DemoBlock> block{live->nextBlock()}) {
+                if (block->index < 3) CHECK(!fs::exists(root / "packet-faults"));
+                if (block->type == T2Demo::BlockTypeSendPacket) live->onSendPacketTrigger();
+                if (block->type == T2Demo::BlockTypePacket)
+                    live->parsePacket(block->data.data(), block->data.size(), block->index);
+            }
+            CHECK(live->getParseFault() == "ghost section failed at block 3");
+            auto it = fs::directory_iterator(root / "packet-faults");
+            CHECK(it != fs::directory_iterator{});
+            const auto dir = it->path();
+            CHECK(++it == fs::directory_iterator{});
+            std::ifstream raw(dir / "packet.bin", std::ios::binary);
+            const std::vector<uint8_t> saved(std::istreambuf_iterator<char>{raw}, {});
+            CHECK(saved == bad);
+            raw.close();
+            CHECK(fs::file_size(dir / "context.bin") < movement.size());
+            CHECK(DemoParser::replayPacketFault(dir.string()) == 0);
+            if (keepDump) {
+                std::cout << dir.string() << "\n";
+                return 0;
+            }
+            fs::resize_file(dir / "context.bin", 3);
+            CHECK(DemoParser::replayPacketFault(dir.string()) == 2);
+            fs::remove_all(root);
+        }
+        for (bool truncated : {false, true}) {
+            auto live = std::make_unique<DemoParser>();
+            live->beginLiveStream();
+            CHECK(live->parsePacket(create.data().data(), create.data().size()).ghosts.size() == 2);
+            const auto decoded = live->parsePacket(tail.data().data(), tail.data().size() - truncated);
+            const auto* item = live->getGhostTracker().getGhost(106);
+            CHECK(item);
+            if (truncated) {
+                CHECK(!live->getParseFault().empty());
+                CHECK(decoded.ghosts.size() == 1 && !item->itemPositionUpdates);
+                continue;
+            }
+            CHECK(live->getParseFault().empty() && decoded.ghosts.size() == 2);
+            CHECK(item->itemWarp && item->itemVelocity.z == 6.f);
+            auto next = packet(3, false);
+            next.writeFlag(false); // conventional terminator
+            CHECK(live->parsePacket(next.data().data(), next.data().size()).ghosts.size() == 2);
+            CHECK(live->getParseFault().empty() && item->itemPositionUpdates == 2);
+        }
+    }
 
     {
         // WayPoint names, team, and hidden state are independent of the

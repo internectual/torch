@@ -5,6 +5,14 @@
 #include <string>
 
 int main() {
+    constexpr std::string_view kill = "<3 killed someone<just:left>\nnext message";
+    assert(TextLayout::richTagEnd(kill, 0) == std::string_view::npos);
+    assert(TextLayout::richTagEnd(kill, kill.find("<just")) == kill.find('>'));
+    assert(TextLayout::richTagEnd("<3>", 0) == std::string_view::npos);
+    assert(TextLayout::richTagEnd("<name\nnext>", 0) == std::string_view::npos);
+    assert(TextLayout::richTagEnd("<name</a>", 0) == std::string_view::npos);
+    assert(TextLayout::richTagEnd("</a>", 0) == 3);
+
     const auto lines = TextLayout::wrapLines(
         "one two three\nfour", 56.0f,
         [](std::string_view s) { return (float)s.size() * 8.0f; });

@@ -3,6 +3,13 @@
 #include <algorithm>
 #include <cmath>
 
+// Lobby scrollY measures distance from the newest line. Recompute from
+// the current viewport even when only the pane (not the text) changed.
+inline int guiLobbyChatY(int viewport, int content, float fromBottom) {
+    const int overflow = std::max(0, content - viewport);
+    return std::clamp((int)fromBottom, 0, overflow) - overflow;
+}
+
 struct GuiViewport {
     int x = 0;
     int y = 0;

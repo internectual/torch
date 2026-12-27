@@ -336,7 +336,8 @@ bool Engine::init(int argc, char* argv[]) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-help") == 0 || strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stdout, "Torch v" TORCH_VERSION_STRING " — Tribes 2 Open Source Client\n");
-            fprintf(stdout, "Usage: torch [options]\n\n");
+            fprintf(stdout, "Usage: torch [options]\n");
+            fprintf(stdout, "       torch --replay-packet-fault DIRECTORY (offline)\n\n");
             fprintf(stdout, "Options:\n");
              fprintf(stdout, "  -data <dir>        Tribes 2 data directory\n");
              fprintf(stdout, "  -output <dir>      Runtime output and console.log directory\n");

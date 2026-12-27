@@ -5,6 +5,7 @@
 #include "sim/client_targets.h"
 #include <strings.h>
 #include "render/gui_renderer.h"
+#include "render/text_layout.h"
 #include "render/gui_menu_bar.h"
 #include "render/object_tree.h"
 #include "render/commander_map.h"
@@ -2175,6 +2176,12 @@ float GuiRenderer::textListRowHeightForControl(const GuiControl* ctl) {
     return ctl ? textListRowHeight(*ctl) : 14.0f;
 }
 
+// LobbyMessageScroll.scrollToBottom() sets scrollY to zero. The in-game
+// chat HUD instead pages by moving its message vector directly.
+static bool isLobbyChatScroll(const GuiControl* ctl) {
+    return ctl && ctl->name == "LobbyMessageScroll";
+}
+
 static void computeContentExtent(GuiControl* ctl) {
     float maxX = 0, maxY = 0;
     auto* font = Engine::instance().renderer().getFont();
@@ -2207,7 +2214,11 @@ static void computeContentExtent(GuiControl* ctl) {
                 measure(gc, gw, gh, gCon);
                 if (gCon) hasConsole = true;
                 if (gc->posX + gw > cw) cw = gc->posX + gw;
-                if (gc->posY + gh > ch) ch = gc->posY + gh;
+                // The lobby offsets the vector to show the newest messages.
+                // Measure its full height, including the scroll frame insets.
+                if (isLobbyChatScroll(ctl) && gc->className == "GuiMessageVectorCtrl")
+                    ch = std::max(ch, gh + ctl->extentY - n->extentY - n->posY);
+                else if (gc->posY + gh > ch) ch = gc->posY + gh;
             }
             if (cw > w) w = cw;
             if (ch > h) h = ch;
@@ -3179,7 +3190,9 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 saved.restore();
             }
         } mlClip{r, {}, false};
-        if (ctl->parent && ctl->parent->className == "GuiControl" && ctl->parent->extentX > 0 && ctl->parent->extentY > 0) {
+        if (ctl->parent && (ctl->parent->className == "GuiControl" ||
+                            isLobbyChatScroll(ctl->parent->parent)) &&
+            ctl->parent->extentX > 0 && ctl->parent->extentY > 0) {
             const auto [px, py] = guiControlAbsolutePosition(ctl->parent, canvas);
             float cx = px + scrollOfsX, cy = py + scrollOfsY, cxe = cx + ctl->parent->extentX, cye = cy + ctl->parent->extentY;
             if (clip) {
@@ -3265,8 +3278,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             size_t i = 0;
             while (i < src.size()) {
                 if (src[i] == '<') {
-                    size_t ce = src.find('>', i);
-                    if (ce == std::string::npos) { cur.text += src.substr(i); break; }
+                    const size_t ce = TextLayout::richTagEnd(src, i);
+                    if (ce == std::string::npos) { cur.text += src[i++]; continue; }
                     std::string tag = src.substr(i+1, ce-i-1);
                     i = ce + 1;
                     if (tag == "just:center") { flushSpan(spans, cur); cur.justify = Justify::Center; }
@@ -3354,6 +3367,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     flushSpan(spans, cur);
                     RichSpan mark = cur;
                     mark.text.clear(); mark.bitmap.clear(); mark.isLink = false;
+                    if (src[i] == '\n' && cn == "GuiMessageVectorCtrl")
+                        cur.justify = Justify::Left;
                     mark.kind = src[i] == '\n' ? 1 : 2;
                     spans.push_back(mark);
                     i++;
@@ -3486,7 +3501,16 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
         // its wrapped lines, and a view scrolled to the bottom stays there as
         // lines arrive (lineInserted) -- its position inside the scroll
         // content is the scroll offset pageUp/DownMessageHud adjust.
-        if (cn == "GuiMessageVectorCtrl" && prof &&
+        GuiControl* scroll = ctl->parent ? ctl->parent->parent : nullptr;
+        if (cn == "GuiMessageVectorCtrl" && isLobbyChatScroll(scroll)) {
+            const int height = std::max((int)ctl->minExtentY,
+                (ctl->text.empty() ? 0 : (int)mlLines.size()) * font->charHeight + 4);
+            const int newY = guiLobbyChatY((int)ctl->parent->extentY, height, scroll->scrollY);
+            if (newY != ctl->posY || height != ctl->extentY) {
+                y += newY - ctl->posY;
+                GuiRenderer::resizeControl(ctl, (int)ctl->posX, newY, (int)ctl->extentX, height);
+            }
+        } else if (cn == "GuiMessageVectorCtrl" && prof &&
             VMValue(prof->fields.count("autoSizeHeight") ? prof->fields.at("autoSizeHeight").toString() : "").toBool()) {
             const int lineCount = ctl->text.empty() ? 0 : (int)mlLines.size();
             const int contentH = lineCount * font->charHeight + 4;
@@ -4658,7 +4682,8 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
             const int cx = commanderScroll ? 4 : (int)child->posX;
             const int cy = commanderScroll ? 4 : (int)child->posY;
             const int innerW = (int)ctl->extentX - cx - (vBar ? 20 : 0);
-            const int innerH = (int)ctl->extentY - cy - (hBar ? 20 : 0);
+            const int bottomInset = isLobbyChatScroll(ctl) ? cy : 0;
+            const int innerH = (int)ctl->extentY - cy - bottomInset - (hBar ? 20 : 0);
             if (cx != child->posX || cy != child->posY ||
                 innerW != (int)child->extentX || innerH != (int)child->extentY)
                 GuiRenderer::resizeControl(child, cx, cy, innerW, innerH);
@@ -4778,9 +4803,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                 float scrollPath = ctl->scrollY / maxScroll;
                 if (scrollPath < 0) scrollPath = 0;
                 if (scrollPath > 1) scrollPath = 1;
-                // Console content is bottom-anchored (scrollY=0 = newest lines),
-                // so its thumb runs bottom-up; every other control is
-                // top-anchored (scrollY=0 = first rows) and runs top-down.
+                // Console and lobby chat count from the newest line at the bottom.
                 std::function<bool(GuiControl*)> hasConsoleChild = [&](GuiControl* c) {
                     for (auto* ch : c->children) {
                         if (ch->className.find("Console") != std::string::npos) return true;
@@ -4788,7 +4811,7 @@ static void renderControlRec(GuiRenderer* gr, GuiControl* ctl, GuiControl* canva
                     }
                     return false;
                 };
-                if (hasConsoleChild(ctl)) scrollPath = 1.0f - scrollPath;
+                if (isLobbyChatScroll(ctl) || hasConsoleChild(ctl)) scrollPath = 1.0f - scrollPath;
                 float thumbW = vBar.cell(0, 0) ? (float)vBar.cell(0, 0)->w : thickness + 8.0f;
                 float thumbPos = trackTop + scrollPath * (trackLen - thumbH);
                 if (thumbPos < trackTop) thumbPos = trackTop;
@@ -7274,6 +7297,7 @@ static std::string scrollBarHit(GuiControl* ctl, float ax, float ay, int mx, int
         float sPath = maxScroll > 0 ? ctl->scrollY / maxScroll : 0.0f;
         if (sPath < 0) sPath = 0;
         if (sPath > 1) sPath = 1;
+        if (isLobbyChatScroll(ctl)) sPath = 1.0f - sPath;
         float thumbPos = trackTop + sPath * (trackLen - thumbH);
         if (thumbPos < trackTop) thumbPos = trackTop;
         if (thumbPos + thumbH > downArrowY) thumbPos = downArrowY - thumbH;
@@ -7352,7 +7376,7 @@ bool GuiRenderer::handleScroll(int x, int y, int wheelDelta) {
             scrollCtrl->scrollY = guiScrollAfterWheel(scrollCtrl->scrollY,
                                                        scrollCtrl->contentH,
                                                        scrollCtrl->extentY,
-                                                       wheelDelta);
+                                                       isLobbyChatScroll(scrollCtrl) ? -wheelDelta : wheelDelta);
             return true;
         }
         scrollCtrl = scrollCtrl->parent;
@@ -8084,7 +8108,7 @@ bool GuiRenderer::handleDrag(int x, int y) {
             if (thumbH > trackLen) thumbH = trackLen;
             float trackRange = trackLen - thumbH;
             float scrollRange = maxScroll;
-            // Check for console child (bottom-anchored: invert)
+            // Invert dragging for bottom-anchored views.
             std::function<bool(GuiControl*)> hasConsoleChild = [&](GuiControl* c) {
                 for (auto* ch : c->children) {
                     if (ch->className.find("Console") != std::string::npos) return true;
@@ -8092,7 +8116,7 @@ bool GuiRenderer::handleDrag(int x, int y) {
                 }
                 return false;
             };
-            bool invert = hasConsoleChild(ctl);
+            bool invert = isLobbyChatScroll(ctl) || hasConsoleChild(ctl);
             float dragScale = (trackRange > 0 && scrollRange > 0) ? scrollRange / trackRange : 0;
             float scrollDelta = delta * dragScale;
             if (invert) scrollDelta = -scrollDelta;

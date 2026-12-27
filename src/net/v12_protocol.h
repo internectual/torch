@@ -194,6 +194,8 @@ private:
 struct ProtocolResult {
     bool accepted = false;
     bool dispatchData = false;
+    // Send an ACK without waiting for the next client move or render frame.
+    bool ackDue = false;
     struct AckNotification {
         uint32_t sequence = 0;
         bool acknowledged = false;
@@ -208,6 +210,7 @@ struct ProtocolStateSnapshot {
     uint32_t lastSent = 0;
     uint32_t receiveAckMask = 0;
     bool established = false;
+    uint32_t lastAckSent = 0;
 };
 
 struct ClientMove {
@@ -298,7 +301,7 @@ private:
     uint32_t highestAcked = 0;
     uint32_t lastSentSequence = 0;
     uint32_t receiveMask = 0;
-    uint32_t lastReceivedAckAck = 0;
+    uint32_t lastAckSent = 0;
     bool connectionEstablished = false;
 };
 

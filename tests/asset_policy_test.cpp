@@ -354,6 +354,62 @@ int main() {
     assert(gapResult.accepted && gapResult.acknowledgements.size() == 2 &&
            gapResult.acknowledgements[0].sequence == 3 && gapResult.acknowledgements[0].acknowledged &&
            gapResult.acknowledgements[1].sequence == 4 && !gapResult.acknowledgements[1].acknowledged);
+    {
+        // FrozenGlory: moves at 248 and 283, missing server packets 247
+        // and 249. Drop the first standalone ACK for 249 as well.
+        V12::ProtocolState client, server;
+        unsigned reports = 0, losses = 0;
+        for (unsigned seq = 1; seq <= 283; ++seq) {
+            const auto data = server.buildPacket(V12::PacketType::Data);
+            if (seq == 247 || seq == 249) continue;
+            V12BitStream payload(data.data(), data.size());
+            V12::DnetHeader incoming;
+            assert(V12::readDnetHeader(payload, incoming));
+            auto result = client.processReceived(incoming);
+            assert(result.dispatchData);
+            if (seq == 248 || seq == 250) assert(result.ackDue);
+            if (seq == 258) {
+                V12::ProtocolState restored;
+                restored.restore(client.snapshot());
+                assert(restored.snapshot().lastAckSent == 250);
+            }
+            const bool normalSend = seq <= 246 || seq == 248 || seq == 283;
+            if (!normalSend && !result.ackDue) continue;
+            const auto ack = client.buildPacket(normalSend ? V12::PacketType::Data : V12::PacketType::Ack);
+            V12BitStream stream(ack.data(), ack.size());
+            V12::DnetHeader h;
+            assert(V12::readDnetHeader(stream, h) && h.highestAck == seq);
+            if (!normalSend) {
+                assert(h.sequence == 247);
+                ++reports;
+                if (seq == 250) continue;
+            }
+            const auto feedback = server.processReceived(h);
+            assert(feedback.accepted && !feedback.ackDue);
+            for (const auto& note : feedback.acknowledgements) {
+                const bool missing = note.sequence == 247 || note.sequence == 249;
+                assert(note.acknowledged == !missing);
+                if (missing) {
+                    assert(seq <= 258);
+                    ++losses;
+                }
+            }
+        }
+        assert(losses == 2 && reports == 5 && server.highestAcknowledged() == 283);
+
+        // Beyond the 32-bit window a newer packet's bit must not be reused.
+        V12::ProtocolState delayed;
+        for (int i = 0; i < 35; ++i) delayed.noteSentDataPacket();
+        V12::DnetHeader ack{};
+        ack.packetType = V12::PacketType::Ack;
+        ack.highestAck = 35;
+        ack.ackByteCount = 4;
+        ack.ackMask = 0xffffffffu;
+        const auto result = delayed.processReceived(ack);
+        assert(result.acknowledgements.size() == 35);
+        for (const auto& note : result.acknowledgements)
+            assert(note.acknowledged == (note.sequence > 3));
+    }
     V12::ProtocolState ordering(0);
     V12::DnetHeader ordered = received;
     ordered.highestAck = 0;
@@ -1127,12 +1183,23 @@ int main() {
     staticShapeWriter.writeFlag(false); // GameBase datablock
     staticShapeWriter.writeFlag(false); // GameBase target
     staticShapeWriter.writeFlag(false); // ShapeBase masks
-    staticShapeWriter.writeFlag(false); // StaticShape position
+    staticShapeWriter.writeFlag(true); // StaticShape transform
+    const float transform[] = {390.018f, 57.5468f, 155.306f, 0, 0, 0};
+    staticShapeWriter.writeBits(reinterpret_cast<const uint8_t*>(transform), sizeof(transform) * 8);
+    staticShapeWriter.writeFlag(false); // quaternion W sign
+    const float padScale[] = {0.5f, 0.5f, 0.5f};
+    staticShapeWriter.writeBits(reinterpret_cast<const uint8_t*>(padScale), sizeof(padScale) * 8);
     staticShapeWriter.writeFlag(true);  // powered
     staticShapeWriter.writeUnsigned(0x15, 5);
     V12BitStream staticShapeStream(staticShapeWriter.data().data(),
                                    staticShapeWriter.data().size());
-    assert(V12::readGhostPayload(staticShapeStream, 39, false, {}));
+    V12::PlayerGhostState pad;
+    assert(V12::readGhostPayload(staticShapeStream, 39, false, {}, &pad));
+    assert(pad.hasStaticScale && pad.staticScale.x == 0.5f &&
+           pad.staticScale.y == 0.5f && pad.staticScale.z == 0.5f);
+    auto mergedPad = V12::mergePlayerGhostState({}, pad);
+    mergedPad = V12::mergePlayerGhostState(mergedPad, {});
+    assert(mergedPad.hasStaticScale && mergedPad.staticScale.z == 0.5f);
     assert(staticShapeStream.readUnsigned(5) == 0x15 && !staticShapeStream.failed());
 
     V12BitWriter aiObjectiveWriter;

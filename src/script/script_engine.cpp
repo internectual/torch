@@ -9,6 +9,7 @@
 #include "script/dso_source_cache.h"
 #include "sim/client_targets.h"
 #include "render/commander_map.h"
+#include "render/text_layout.h"
 #include "sim/game_connection.h"
 #include "sim/torque_math.h"
 #include "sim/engine_classes.h"
@@ -9133,7 +9134,7 @@ bool ScriptEngine::init() {
             };
             for (size_t i=0;i<markerAt;) {
                 if (ctl->text[i]=='<') {
-                    const size_t close=ctl->text.find('>',i+1);
+                    const size_t close=TextLayout::richTagEnd(ctl->text,i);
                     if (close!=std::string::npos&&close<markerAt) {
                         const std::string rawTag=ctl->text.substr(i+1,close-i-1);
                         const std::string tag=lowerName(rawTag);
@@ -9197,7 +9198,8 @@ bool ScriptEngine::init() {
                     pen=next!=tabStops.end()?*next:pen+measure(" ");
                     ++i; continue;
                 }
-                size_t end=i;
+                // A literal '<' must advance just like any other text.
+                size_t end=i+1;
                 while (end<markerAt&&ctl->text[end]!='<'&&ctl->text[end]!='\n'&&ctl->text[end]!='\t') ++end;
                 placeText(ctl->text.substr(i,end-i));
                 i=end;

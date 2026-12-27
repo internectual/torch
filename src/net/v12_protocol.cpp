@@ -10,7 +10,7 @@ namespace V12 {
 
 ProtocolStateSnapshot ProtocolState::snapshot() const {
     return {connectSequence, lastSeqReceived, highestAcked, lastSentSequence,
-            receiveMask, connectionEstablished};
+            receiveMask, connectionEstablished, lastAckSent};
 }
 
 void ProtocolState::restore(const ProtocolStateSnapshot& state) {
@@ -20,6 +20,7 @@ void ProtocolState::restore(const ProtocolStateSnapshot& state) {
     lastSentSequence = state.lastSent;
     receiveMask = state.receiveAckMask;
     connectionEstablished = state.established;
+    lastAckSent = state.lastAckSent;
 }
 
 bool readDnetHeader(V12BitStream& stream, DnetHeader& header) {
@@ -379,7 +380,7 @@ void ProtocolState::reset(uint32_t newConnectSequence) {
     highestAcked = 0;
     lastSentSequence = 0;
     receiveMask = 0;
-    lastReceivedAckAck = 0;
+    lastAckSent = 0;
     connectionEstablished = false;
 }
 
@@ -424,6 +425,7 @@ void ProtocolState::writePacketHeader(V12BitWriter& writer, PacketType packetTyp
     header.ackMask = mask;
 
     writeDnetHeader(writer, header);
+    lastAckSent = lastSeqReceived;
     dnetLog("build hdr %d %d", (int)lastSentSequence, (int)packetType);
 }
 
@@ -683,16 +685,21 @@ ProtocolResult ProtocolState::processReceived(const DnetHeader& header) {
     for (uint32_t sent = highestAcked + 1; sent <= ack; ++sent) {
         // Bit (highestAck - sent) of the peer's mask, bit 0 included: a
         // packet the peer never saw is reported lost, not delivered.
-        const bool acknowledged = ((header.ackMask >> ((ack - sent) & 0x1f)) & 1u) != 0;
+        // Older packets have fallen out of the mask. Wrapping the bit index
+        // would acknowledge a lost ghost creation using a newer packet.
+        const uint32_t age = ack - sent;
+        const bool acknowledged = age < 32 && ((header.ackMask >> age) & 1u) != 0;
         result.acknowledgements.push_back({sent, acknowledged});
         dnetLog("Ack %d %d", (int)sent, acknowledged ? 1 : 0);
         if (acknowledged)
             connectionEstablished = true;
     }
-    if (sequence > lastReceivedAckAck + 0x20)
-        lastReceivedAckAck = sequence - 0x20;
     highestAcked = ack;
     result.dispatchData = sequenceDelta > 0 && header.packetType == PacketType::Data;
+    // A load stall can leave more than 32 datagrams queued for one frame.
+    // Report gaps immediately and repeat the mask every quarter window so
+    // losing one ACK still leaves multiple chances to report a missing create.
+    result.ackDue = result.dispatchData && (sequenceDelta > 1 || sequence - lastAckSent >= 8);
     lastSeqReceived = sequence;
     return result;
 }
