@@ -455,7 +455,23 @@ void GhostTracker::createGhost(int index, int classId, const std::string& cn) {
     if (ObserverParity::isVehicleClass(e.className)) e.energy = 0.0f;
     ghosts[index] = e;
 }
-void GhostTracker::deleteGhost(int index) { ghosts.erase(index); }
+void GhostTracker::deleteGhost(int index) {
+    ghosts.erase(index);
+    // A parent can leave scope without sending a separate dismount mask.
+    // Do not attach its riders to a future ghost that reuses the index.
+    for (auto& [id, rider] : ghosts) {
+        if (rider.mountObject != index) continue;
+        rider.liveDismountRevision = rider.liveActionRevision;
+        rider.liveNextContactProbe = 0.0f;
+        rider.liveLastContact = -1.0f;
+        rider.moveAnimValid = false;
+        rider.animLastIndex = rider.animPrevIndex = -1;
+        rider.mountObject = -1;
+        rider.mountNode = 0;
+        rider.hasRendered = false;
+        rider.hasRenderModel = false;
+    }
+}
 void GhostTracker::clear() { ghosts.clear(); }
 int GhostTracker::size() const { return (int)ghosts.size(); }
 std::vector<int> GhostTracker::getAllIndices() const {

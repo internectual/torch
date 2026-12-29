@@ -187,10 +187,13 @@ struct SoundSource {
     bool pcmStreamDrained = false;
     SoundBuffer* scheduledBuffer = nullptr;
     bool loopScheduleActive = false;
+    bool loopScheduleConfigured = false;
+    int32_t loopRepeatCount = 0;
     int32_t loopRepeatsRemaining = 0;
     int32_t loopGapMinMs = 0;
     int32_t loopGapMaxMs = 0;
     uint32_t loopRandomState = 1;
+    uint32_t loopInitialRandomState = 1;
     double scheduledElapsed = 0.0;
     double scheduledGap = 0.0;
 
@@ -202,6 +205,13 @@ struct SoundSource {
     }
 
     void play(SoundBuffer* buffer);
+    // Stop the scheduler as well as the backend source. A later explicit
+    // play can restart the configured schedule.
+    void cancelScheduledLoop() {
+        loopScheduleActive = false;
+        scheduledElapsed = 0.0;
+        scheduledGap = 0.0;
+    }
     void stop();
     void pause();
     void resume();

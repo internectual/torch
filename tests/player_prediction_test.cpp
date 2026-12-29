@@ -1,4 +1,5 @@
 #include "game/player_prediction.h"
+#include "game/player_animation.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -25,6 +26,21 @@ static Data lightArmor() {
 int main() {
     Collision collision;
     const Data d = lightArmor();
+    // A raised static pad supports the footprint even when the center is
+    // beyond its edge. A player above it must still be considered airborne.
+    {
+        Collision pad;
+        pad.triangles = {
+            {{-2, -2, 4}, {2, -2, 4}, {2, 2, 4}, {0, 0, 1}},
+            {{-2, -2, 4}, {2, 2, 4}, {-2, 2, 4}, {0, 0, 1}}
+        };
+        Point3F normal{};
+        assert(pad.findContact({2.3f, 0, 4}, d.boxSize, normal));
+        assert(PlayerAnimation::isRunSurface(normal.z, d.runSurfaceAngle));
+        assert(!pad.findContact({2.7f, 0, 4}, d.boxSize, normal));
+        assert(!pad.findContact({0, 0, 4.2f}, d.boxSize, normal));
+        assert(!pad.findContact({0, 0, 3.8f}, d.boxSize, normal));
+    }
     State s;
     Update u;
     u.hasPosition = true;

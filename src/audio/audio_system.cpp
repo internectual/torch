@@ -1198,6 +1198,11 @@ void SoundBuffer::destroy() {
 // SoundSource
 void SoundSource::play(SoundBuffer* buffer) {
     if (!buffer || !buffer->loaded) return;
+    if (loopScheduleConfigured) {
+        loopScheduleActive = true;
+        loopRepeatsRemaining = loopRepeatCount;
+        loopRandomState = loopInitialRandomState;
+    }
     // Replaying a reusable source must first leave AL_INITIAL/AL_STOPPED with
     // its old buffer detached; assigning AL_BUFFER while playing is invalid.
     alSourceStop(source);
@@ -1215,8 +1220,7 @@ void SoundSource::stop() {
     alSourceStop(source);
     playing = false;
     paused = false;
-    scheduledElapsed = 0.0;
-    scheduledGap = 0.0;
+    cancelScheduledLoop();
 }
 
 void SoundSource::pause() {
@@ -1358,18 +1362,22 @@ void SoundSource::setOffsetSeconds(float seconds) {
 
 void SoundSource::setLooping(bool loop) {
     looping = loop;
-    if (!loop) loopScheduleActive = false;
+    if (!loop) {
+        loopScheduleActive = false;
+        loopScheduleConfigured = false;
+    }
     alSourcei(source, AL_LOOPING, loop ? AL_TRUE : AL_FALSE);
 }
 
 void SoundSource::setLoopSchedule(int32_t loopCount, int32_t minGapMs,
                                   int32_t maxGapMs, uint32_t deterministicSeed) {
     loopScheduleActive = true;
+    loopScheduleConfigured = true;
     looping = true;
-    loopRepeatsRemaining = loopCount;
+    loopRepeatsRemaining = loopRepeatCount = loopCount;
     loopGapMinMs = std::max(0, minGapMs);
     loopGapMaxMs = std::max(loopGapMinMs, maxGapMs);
-    loopRandomState = deterministicSeed ? deterministicSeed : 1;
+    loopRandomState = loopInitialRandomState = deterministicSeed ? deterministicSeed : 1;
     alSourcei(source, AL_LOOPING, AL_FALSE);
 }
 

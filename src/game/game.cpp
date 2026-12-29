@@ -901,24 +901,26 @@ static bool mountedImageModel(const MatrixF& ownerModel, const DTSShape& owner,
     return true;
 }
 
-static bool hasPlayerRunContact(const World& world, const Vec3& position,
-                                float halfX, float halfY, float runSurfaceAngle) {
-    const Point3F feet = Math::torquePointToYUp({position.x, position.y, position.z});
-    // Player::findContact uses a footprint. The uphill edge can touch before
-    // the center; getFloorHeight includes mission interior collision.
-    const float probe = feet.y + 0.5f;
-    const float spacing = std::max(0.25f, std::max(halfX, halfY));
-    float floor = world.getFloorHeight(feet.x, probe, feet.z);
-    if (halfX > 0.0f || halfY > 0.0f)
-        for (float sx : {-halfX, halfX})
-            for (float sz : {-halfY, halfY})
-                floor = std::max(floor, world.getFloorHeight(feet.x + sx, probe, feet.z + sz));
-    const Point3F normal = terrainNormalFromHeights(
-        world.getFloorHeight(feet.x - spacing, probe, feet.z),
-        world.getFloorHeight(feet.x + spacing, probe, feet.z),
-        world.getFloorHeight(feet.x, probe, feet.z - spacing),
-        world.getFloorHeight(feet.x, probe, feet.z + spacing), spacing);
-    return PlayerAnimation::hasRunContact(feet.y, floor, normal.y, runSurfaceAngle);
+bool Game::hasObservedPlayerRunContact(const Vec3& position, float halfX, float halfY,
+                                      float runSurfaceAngle) const {
+    if (!w || !std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
+        return false;
+    // Use the same footprint and face normals as Player::findContact. Height
+    // samples miss static-shape hulls and invent slopes at platform edges.
+    const Point3F feet{position.x, position.y, position.z};
+    const Point3F size{halfX * 2, halfY * 2, 1};
+    const Point3F lo{feet.x - halfX, feet.y - halfY, feet.z - 0.03f};
+    const Point3F hi{feet.x + halfX, feet.y + halfY, feet.z + 0.03f};
+    PlayerPrediction::Collision collision;
+    w->playerTrianglesInBox(lo, hi, collision.triangles);
+    for (const auto& [index, hull] : staticShapeHulls) {
+        if (hull.hi.x < lo.x || hull.lo.x > hi.x || hull.hi.y < lo.y || hull.lo.y > hi.y ||
+            hull.hi.z < lo.z || hull.lo.z > hi.z) continue;
+        collision.triangles.insert(collision.triangles.end(), hull.tris.begin(), hull.tris.end());
+    }
+    Point3F normal{};
+    return collision.findContact(feet, size, normal) &&
+           PlayerAnimation::isRunSurface(normal.z, runSurfaceAngle);
 }
 
 static void applyPlayerPoseTransition(DTSShape& shape, GhostEntry& player, int index,
@@ -13085,10 +13087,14 @@ void Game::render(float dt) {
                                 (1.0f - (g->actionAtEnd ? 1.0f : g->actionAnimPos));
                             const bool holds = g->actionHoldAtEnd || g->mountObject >= 0 ||
                                 g->damageState >= 1;
-                            if (position < 1.0f || holds) {
+                            const bool releasedSeat = PlayerAnimation::releasedMountAction(
+                                g->mountObject >= 0, g->damageState == 0, clip.name);
+                            if (!releasedSeat && (position < 1.0f || holds)) {
                                 animation = &clip;
                                 animationPosition = position;
                                 animationPhase = position;
+                            } else if (releasedSeat) {
+                                actionEnd = -1.0f;
                             }
                         }
                     }
@@ -13861,6 +13867,8 @@ void Game::render(float dt) {
     // Render live network ghosts (multiplayer)
     if (!demoPlaying) w->beginProjectileTrailSync();
     if (!demoPlaying && liveGhosts.size() > 0 && activeConn && activeConn->isConnected()) {
+        // The previous render supplies static ghost transforms and shapes.
+        refreshStaticShapeHulls(liveGhosts);
         auto* defShader = ShaderManager::getDefaultShader();
         if (defShader) defShader->bind();
 
@@ -14040,12 +14048,10 @@ void Game::render(float dt) {
                             (float)Timer::now(), clip.duration);
                         const bool holds = g->actionHoldAtEnd || g->mountObject >= 0 ||
                                            g->damageState >= 1;
-                        // The retail dismount may arrive with no replacement
-                        // ActionMask. End only that seat action, not a new
-                        // action or a held pose such as a death animation.
+                        // A seat ActionMask may remain after dismount or arrive
+                        // after it. Resume movement for unmounted players.
                         const bool releasedSeat = PlayerAnimation::releasedMountAction(
-                            g->mountObject >= 0, g->liveActionRevision, g->liveDismountRevision,
-                            clip.name);
+                            g->mountObject >= 0, g->damageState == 0, clip.name);
                         if (releasedSeat && getenv("TORCH_LIVE_ORBIT_TRACE"))
                             fprintf(stderr, "LIVE SEAT RELEASE rider=%d action=%d clip=%s\n",
                                     idx, g->actionAnim, clip.name.c_str());
@@ -14068,7 +14074,7 @@ void Game::render(float dt) {
                                 ? nativeDatablocks.find((uint32_t)g->datablockId) : nativeDatablocks.end();
                             if (block != nativeDatablocks.end() && block->second.decoded.isPlayerData) {
                                 const auto& armor = block->second.decoded;
-                                if (hasPlayerRunContact(*w, g->position,
+                                if (hasObservedPlayerRunContact(g->position,
                                         std::max(0.0f, armor.playerBoxSize[0] * 0.5f),
                                         std::max(0.0f, armor.playerBoxSize[1] * 0.5f),
                                         armor.playerRunSurfaceAngle))
@@ -15184,19 +15190,6 @@ void Game::connectToServer(const char* host, uint16_t port, std::string expected
                      liveFollowCenterInit = false;
                  }
                  liveGhosts.deleteGhost((int)update.index);
-                 for (int index : liveGhosts.getAllIndices()) {
-                     auto* rider = liveGhosts.getMutableGhost(index);
-                     if (rider->mountObject != update.index) continue;
-                     rider->liveDismountRevision = rider->liveActionRevision;
-                     rider->liveNextContactProbe = 0.0f;
-                     rider->liveLastContact = -1.0f;
-                     rider->moveAnimValid = false;
-                     rider->animLastIndex = rider->animPrevIndex = -1;
-                     rider->mountObject = -1;
-                     rider->mountNode = 0;
-                     rider->hasRendered = false;
-                     rider->hasRenderModel = false;
-                 }
                 return;
             }
             if (update.operation == V12::GhostUpdate::Operation::Create ||
@@ -15930,7 +15923,7 @@ void Game::updateDemoPlayerAnimation(float tickTime, bool silent) {
             // leave the recorder in Root even while ground motion is active.
             contact = g->prediction.contactTimer == 0;
         } else if (w) {
-            contact = hasPlayerRunContact(*w, g->position, halfX, halfY, runSurfaceAngle);
+            contact = hasObservedPlayerRunContact(g->position, halfX, halfY, runSurfaceAngle);
         }
         g->contactTimer = ownBody ? g->prediction.contactTimer
             : contact ? 0 : std::min(g->contactTimer + 1, 1 << 20);
@@ -17006,43 +16999,26 @@ int Game::latencyTicks(const char* maxTicksVariable) const {
     return std::clamp(std::min(ticks, (int)limit), 0, PlayerPrediction::MaxPredictionTicks);
 }
 
-void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
-    if (!demoParser || !w || demoMatchEnded) return;
-    struct SlowTickLog {
-        double start = Timer::now();
-        ~SlowTickLog() {
-            const double ms = (Timer::now() - start) * 1000.0;
-            if (ms > 25.0 && getenv("TORCH_NET_TRACE"))
-                Console::instance().printf(LogLevel::Info, "NET slow player tick: %.1f ms", ms);
-        }
-    } slowTickLog;
-    syncInterpolationVariables();
-    PlayerPrediction::Move recorderMove;
-    bool haveRecorderMove = false;
-    // A recording's move queue follows collectMove's admission limit; a live
-    // connection's moves are the local client's own (GameConnection queues
-    // and acknowledges them).
-    if (moveBlock.size >= 64) {
-        const DemoMove move = demoParser->readRawMove(moveBlock.data.data(), moveBlock.data.size());
-        recorderMove.x = move.x; recorderMove.y = move.y; recorderMove.z = move.z;
-        recorderMove.yaw = move.yaw; recorderMove.pitch = move.pitch; recorderMove.roll = move.roll;
-        recorderMove.freeLook = move.freeLook;
-        for (int i = 0; i < 6; ++i) recorderMove.trigger[i] = move.trigger[i];
-        haveRecorderMove = demoLive || demoParser->moveQueue().admit(recorderMove);
-    }
-    const auto& blocks = demoParser->getInitialBlock().dataBlocks;
-    auto& tracker = demoParser->getGhostTracker();
+void Game::refreshStaticShapeHulls(const GhostTracker& tracker) {
     // Static shapes are in the player's collision mask (StaticShapeObjectType
     // | StaticTSObjectType). Their hulls are rebuilt only when a ghost's shape,
     // placement or collision meshes' pose changes.
-    std::vector<const StaticShapeHull*> hulls;
     for (auto it = staticShapeHulls.begin(); it != staticShapeHulls.end();)
         it = tracker.getGhost(it->first) ? std::next(it) : staticShapeHulls.erase(it);
     for (int index : tracker.getAllIndices()) {
         const GhostEntry* g = tracker.getGhost(index);
         if (!g || !g->shape || !g->hasRenderModel) continue;
-        if (!ghostClassIs(g->className, "StaticShape") && !ghostClassIs(g->className, "ScopeAlwaysShape") &&
-            !ghostClassIs(g->className, "TSStatic") && !isTurretGhostClass(g->className)) continue;
+        // These ghost classes use the StaticShape network representation.
+        const bool staticShape = ghostClassIs(g->className, "StaticShape") ||
+            ghostClassIs(g->className, "ScopeAlwaysShape") || ghostClassIs(g->className, "TSStatic") ||
+            ghostClassIs(g->className, "Vehicle Pad") || ghostClassIs(g->className, "Teleport Station") ||
+            ghostClassIs(g->className, "Generator") || ghostClassIs(g->className, "Sensor") ||
+            ghostClassIs(g->className, "Deployed") || ghostClassIs(g->className, "transfer pad") ||
+            ghostClassIs(g->className, "VehicleDrop") || isTurretGhostClass(g->className);
+        if (!staticShape) {
+            staticShapeHulls.erase(index);
+            continue;
+        }
         // The ghost's live threads at this time, as rendered.
         std::vector<std::pair<int, float>> threads;
         for (int ti = 0; ti < 4; ++ti) {
@@ -17059,7 +17035,6 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
         StaticShapeHull& hull = staticShapeHulls[index];
         const bool placed = hull.shape == g->shape && std::memcmp(hull.model.m, g->renderModel.m, sizeof(hull.model.m)) == 0;
         if (placed && hull.threads == threads) {
-            if (!hull.tris.empty()) hulls.push_back(&hull);
             continue;
         }
         hull.threads = threads;
@@ -17102,8 +17077,39 @@ void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
                 }
             hullTriCount = hull.tris.size();
         }
-        if (!hull.tris.empty()) hulls.push_back(&hull);
     }
+}
+
+void Game::tickDemoPlayers(const DemoBlock& moveBlock) {
+    if (!demoParser || !w || demoMatchEnded) return;
+    struct SlowTickLog {
+        double start = Timer::now();
+        ~SlowTickLog() {
+            const double ms = (Timer::now() - start) * 1000.0;
+            if (ms > 25.0 && getenv("TORCH_NET_TRACE"))
+                Console::instance().printf(LogLevel::Info, "NET slow player tick: %.1f ms", ms);
+        }
+    } slowTickLog;
+    syncInterpolationVariables();
+    PlayerPrediction::Move recorderMove;
+    bool haveRecorderMove = false;
+    // A recording's move queue follows collectMove's admission limit; a live
+    // connection's moves are the local client's own (GameConnection queues
+    // and acknowledges them).
+    if (moveBlock.size >= 64) {
+        const DemoMove move = demoParser->readRawMove(moveBlock.data.data(), moveBlock.data.size());
+        recorderMove.x = move.x; recorderMove.y = move.y; recorderMove.z = move.z;
+        recorderMove.yaw = move.yaw; recorderMove.pitch = move.pitch; recorderMove.roll = move.roll;
+        recorderMove.freeLook = move.freeLook;
+        for (int i = 0; i < 6; ++i) recorderMove.trigger[i] = move.trigger[i];
+        haveRecorderMove = demoLive || demoParser->moveQueue().admit(recorderMove);
+    }
+    const auto& blocks = demoParser->getInitialBlock().dataBlocks;
+    auto& tracker = demoParser->getGhostTracker();
+    refreshStaticShapeHulls(tracker);
+    std::vector<const StaticShapeHull*> hulls;
+    for (const auto& [index, hull] : staticShapeHulls)
+        if (!hull.tris.empty()) hulls.push_back(&hull);
     // ForceFieldBare::isPermiableTo: a closed field lets a player through
     // when its datablock is permeable to the player's team (sensor group).
     const auto& targets = demoParser->getTargets();

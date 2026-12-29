@@ -45,18 +45,15 @@ static void testPickMoveAnimation() {
 }
 
 static void testContactAndActionPosition() {
-    assert(hasRunContact(10.02f, 10.0f, 1.0f, 70.0f));
-    assert(!hasRunContact(10.2f, 10.0f, 1.0f, 70.0f));
-    assert(hasRunContact(9.5f, 10.0f, 1.0f, 70.0f)); // penetrating the floor
-    assert(!hasRunContact(10.0f, 10.0f, 0.2f, 70.0f)); // too steep
-    assert(!hasRunContact(10.0f, -1e9f, 1.0f, 70.0f));
+    assert(isRunSurface(1.0f, 70.0f));
+    assert(!isRunSurface(0.2f, 70.0f));
+    assert(!isRunSurface(0.0f, 70.0f));
 
-    assert(releasedMountAction(false, 17, 17, "sitting"));
-    assert(releasedMountAction(false, 17, 17, "ScoutRoot"));
-    assert(!releasedMountAction(true, 17, 17, "sitting"));
-    assert(!releasedMountAction(false, 17, 16, "sitting"));
-    assert(!releasedMountAction(false, 17, 17, "death7"));
-    assert(!releasedMountAction(false, 0, 0, "sitting"));
+    assert(releasedMountAction(false, true, "sitting"));
+    assert(releasedMountAction(false, true, "ScoutRoot"));
+    assert(!releasedMountAction(true, true, "sitting"));
+    assert(!releasedMountAction(false, false, "sitting"));
+    assert(!releasedMountAction(false, true, "death7"));
 
     assert(sampleActionPosition(0.25f, false, 1.0f, 2.0f, 4.0f) == 0.5f);
     assert(sampleActionPosition(0.25f, true, 1.0f, 2.0f, 4.0f) == 1.0f);

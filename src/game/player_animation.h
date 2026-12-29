@@ -75,22 +75,16 @@ inline MoveAnimation pickMoveAnimation(float vx, float vy, float bodyYaw,
     return {Side, -1.0f};
 }
 
-// Player::findContact: a surface within 0.03 m of the feet whose normal is
-// within runSurfaceAngle (degrees) of vertical counts as run contact.
-inline bool hasRunContact(float feetHeight, float floorHeight, float normalUp,
-                          float runSurfaceAngleDeg) {
-    if (!std::isfinite(floorHeight) || floorHeight < -1e8f) return false;
-    if (std::fabs(feetHeight - floorHeight) > 0.03f && feetHeight > floorHeight)
-        return false;
+// Player::findContact supplies the face normal from the foot overlap.
+inline bool isRunSurface(float normalUp, float runSurfaceAngleDeg) {
     return normalUp > std::cos(runSurfaceAngleDeg * 3.14159265358979323846f / 180.0f);
 }
 
-// The dismount may have no ActionMask. Only release the held seat pose
-// from that mount, never a newer action or a held death sequence.
-inline bool releasedMountAction(bool mounted, uint32_t revision,
-                                uint32_t dismountRevision, const std::string& clip) {
-    return !mounted && revision != 0 && revision == dismountRevision &&
-           (sameName(clip, "sitting") || sameName(clip, "scoutroot"));
+// Seat poses can outlive the MountedMask, including when a ghost first
+// becomes visible after dismount. Living, unmounted players use movement
+// animation until another applicable action arrives.
+inline bool releasedMountAction(bool mounted, bool alive, const std::string& clip) {
+    return !mounted && alive && (sameName(clip, "sitting") || sameName(clip, "scoutroot"));
 }
 
 // Normalized position of a wired action at `now`: the packed position plus

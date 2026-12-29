@@ -1121,6 +1121,9 @@ public:
     // One 32 ms client tick of every demo Player ghost's simulation (the
     // recorder's with this Move block's move).
     void tickDemoPlayers(const DemoBlock& moveBlock);
+    void refreshStaticShapeHulls(const GhostTracker& tracker);
+    bool hasObservedPlayerRunContact(const Vec3& position, float halfX, float halfY,
+                                     float runSurfaceAngle) const;
     // Collision-N hulls of static shape ghosts (Torque space), by ghost index.
     struct StaticShapeHull {
         const DTSShape* shape = nullptr;

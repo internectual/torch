@@ -38,6 +38,12 @@ int main() {
     assert(source.environmentSend == 0);
     assert(source.offsetSeconds == 0.0f);
     assert(!source.persistent && !source.paused);
+    source.loopScheduleConfigured = source.loopScheduleActive = true;
+    source.scheduledElapsed = 0.5;
+    source.scheduledGap = 0.25;
+    source.cancelScheduledLoop();
+    assert(!source.loopScheduleActive && source.loopScheduleConfigured);
+    assert(source.scheduledElapsed == 0.0 && source.scheduledGap == 0.0);
     assert(SoundSource::clampOffsetSeconds(-1.0f, 1000) == 0.0f);
     assert(SoundSource::clampOffsetSeconds(0.25f, 1000) == 0.25f);
     assert(SoundSource::clampOffsetSeconds(2.0f, 1000) == 1.0f);
