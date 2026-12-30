@@ -566,6 +566,11 @@ static const DTSShape::Animation* findAnimation(const DTSShape& shape,
     return nullptr;
 }
 
+static const DTSShape::Animation* findSeatedPlayerAnimation(const DTSShape& shape) {
+    const auto* clip = findAnimation(shape, "sitting");
+    return clip ? clip : findAnimation(shape, "scoutroot");
+}
+
 // Renders a mounted image with its state machine's threads: the state
 // sequence, the flash visibility sequence, and the always-running "ambient"
 // and "spin" threads (ShapeBaseImageData::preload).
@@ -13098,6 +13103,15 @@ void Game::render(float dt) {
                             }
                         }
                     }
+                    const auto* parent = g->mountObject >= 0 ? gt.getGhost(g->mountObject) : nullptr;
+                    if (PlayerAnimation::needsSeatPose(parent && ObserverParity::isVehicleClass(parent->className),
+                                                       g->damageState == 0, animation != nullptr)) {
+                        animation = findSeatedPlayerAnimation(*shape);
+                        if (animation) {
+                            animationPosition = 0.0f;
+                            animationPhase = 0.0f;
+                        }
+                    }
                     if (!animation) {
                         const int action = g->moveAnimValid ? g->moveAction
                                                             : (int)PlayerAnimation::Root;
@@ -14037,6 +14051,7 @@ void Game::render(float dt) {
                     if (thread.atEnd) animationPosition = thread.forward ? 1.0f : 0.0f;
                     break;
                 }
+                bool hasPlayerAction = false;
                 if (player && !g->shape->actionTable.empty() && g->actionAnim >= 0 &&
                     (g->actionAnim >= PlayerAnimation::NumTableActions || g->damageState >= 1)) {
                     const int index = g->actionAnim < (int)g->shape->actionTable.size()
@@ -14059,7 +14074,17 @@ void Game::render(float dt) {
                             animation = &clip;
                             animationIndex = index;
                             animationPosition = position;
+                            hasPlayerAction = true;
                         }
+                    }
+                }
+                const auto* parent = g->mountObject >= 0 ? liveGhosts.getGhost(g->mountObject) : nullptr;
+                if (player && PlayerAnimation::needsSeatPose(parent && ObserverParity::isVehicleClass(parent->className),
+                                                            g->damageState == 0, hasPlayerAction)) {
+                    if (const auto* clip = findSeatedPlayerAnimation(*g->shape)) {
+                        animation = clip;
+                        animationIndex = (int)(clip - g->shape->animations.data());
+                        animationPosition = 0.0f;
                     }
                 }
                 if (player && !animation && g->damageState == 0 && g->mountObject < 0) {

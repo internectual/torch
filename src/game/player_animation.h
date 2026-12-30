@@ -87,6 +87,10 @@ inline bool releasedMountAction(bool mounted, bool alive, const std::string& cli
     return !mounted && alive && (sameName(clip, "sitting") || sameName(clip, "scoutroot"));
 }
 
+inline bool needsSeatPose(bool mountedOnVehicle, bool alive, bool hasAction) {
+    return mountedOnVehicle && alive && !hasAction;
+}
+
 // Normalized position of a wired action at `now`: the packed position plus
 // the time elapsed since the update, clamped to the clip.
 inline float sampleActionPosition(float packedPosition, bool atEnd, float updateTime,

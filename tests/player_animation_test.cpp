@@ -54,6 +54,10 @@ static void testContactAndActionPosition() {
     assert(!releasedMountAction(true, true, "sitting"));
     assert(!releasedMountAction(false, false, "sitting"));
     assert(!releasedMountAction(false, true, "death7"));
+    assert(needsSeatPose(true, true, false));
+    assert(!needsSeatPose(false, true, false));
+    assert(!needsSeatPose(true, false, false));
+    assert(!needsSeatPose(true, true, true));
 
     assert(sampleActionPosition(0.25f, false, 1.0f, 2.0f, 4.0f) == 0.5f);
     assert(sampleActionPosition(0.25f, true, 1.0f, 2.0f, 4.0f) == 1.0f);
